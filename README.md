@@ -110,6 +110,9 @@ exFAT. An encrypted home folder with eCryptfs (for example Linux Mint's "encrypt
 put the working folder elsewhere with `--work` (or "Working directory" in the TUI settings), e.g. `/var/tmp`.
 lean11 checks this before it starts.
 
+Choose an ISO output directory you control on a file system that supports hard links. If publication fails
+after the ISO is written and verified, lean11 reports where it kept the completed image.
+
 ```sh
 lean11 tui                                   # wizard: mode, source/download, edition, components, privacy, custom, software, settings
 lean11 download --lang de-DE --out ~/iso          # latest Windows 11 ISO from Microsoft (x64; --arch arm64 for ARM PCs)

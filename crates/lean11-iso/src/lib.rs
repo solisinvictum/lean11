@@ -5,7 +5,7 @@ pub mod udf;
 pub mod writer;
 
 pub use reader::{Entry, UdfReader};
-pub use writer::{WriteOptions, write_iso};
+pub use writer::{WriteOptions, write_iso, write_iso_to_file};
 
 /// Default boot images of Windows installation media, relative to the media root.
 pub const BIOS_BOOT: &str = "boot/etfsboot.com";
