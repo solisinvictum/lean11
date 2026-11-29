@@ -1,6 +1,6 @@
 use super::*;
 use std::io::Write;
-use std::sync::Barrier;
+use std::sync::mpsc::{self, Receiver, Sender};
 
 const SENTINEL: &[u8] = b"unrelated file";
 
@@ -8,9 +8,15 @@ struct Lab(PathBuf);
 
 impl Lab {
     fn new() -> Self {
+        let mut lab = Self::new_raw();
+        lab.0 = fs::canonicalize(&lab.0).unwrap();
+        lab
+    }
+
+    fn new_raw() -> Self {
         let root = std::env::temp_dir().join(format!("lean11-iso-test-{}", Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
-        Self(fs::canonicalize(root).unwrap())
+        Self(root)
     }
 
     fn entries(&self) -> Vec<PathBuf> {
@@ -84,6 +90,16 @@ fn rejects_directory_style_output_paths() {
     assert!(lab.entries().is_empty());
 }
 
+#[cfg(windows)]
+#[test]
+fn publishes_to_the_normal_windows_spelling() {
+    let lab = Lab::new_raw();
+    let out = lab.0.join("output.iso.");
+    write_and_publish(&out, |mut file| Ok(file.write_all(&image(1))?)).unwrap();
+    assert_eq!(fs::read(lab.0.join("output.iso")).unwrap(), image(1));
+    assert!(require_absent(&out, "choose another name").is_err());
+}
+
 #[test]
 fn destination_created_after_preflight_is_preserved() {
     let lab = Lab::new();
@@ -107,18 +123,21 @@ fn destination_created_after_preflight_is_preserved() {
 fn concurrent_publishers_never_overwrite_each_other() {
     let lab = Lab::new();
     let out = lab.0.join("output.iso");
-    let barrier = Barrier::new(2);
     let results = std::thread::scope(|scope| {
-        let run = |marker| {
+        let (first_ready, wait_for_first) = mpsc::channel();
+        let (second_ready, wait_for_second) = mpsc::channel();
+        let run = |marker, ready: Sender<()>, wait_for_peer: Receiver<()>| {
             require_absent(&out, "choose another name").unwrap();
             write_and_publish(&out, |mut file| {
-                let written = file.write_all(&image(marker));
-                barrier.wait();
-                Ok(written?)
+                file.write_all(&image(marker))?;
+                // A failure before either publisher gets here disconnects its peer.
+                ready.send(())?;
+                wait_for_peer.recv()?;
+                Ok(())
             })
         };
-        let first = scope.spawn(move || run(1));
-        let second = scope.spawn(move || run(2));
+        let first = scope.spawn(move || run(1, first_ready, wait_for_second));
+        let second = scope.spawn(move || run(2, second_ready, wait_for_first));
         [first.join().unwrap(), second.join().unwrap()]
     });
     assert_ne!(results[0].is_ok(), results[1].is_ok());
@@ -134,6 +153,14 @@ fn staging_directory_and_file_are_created_exclusively() {
     let lab = Lab::new();
     let collision = Uuid::from_u128(1);
     let first = create_staging_dir(&lab.0, || collision).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&first).unwrap().permissions().mode() & 0o077,
+            0
+        );
+    }
     let mut ids = [collision, Uuid::from_u128(2)].into_iter();
     let second = create_staging_dir(&lab.0, || ids.next().unwrap()).unwrap();
     assert_ne!(first, second);
@@ -195,15 +222,40 @@ fn cleanup_failure_preserves_unexpected_files_and_reports_success() {
 }
 
 #[test]
-fn publication_io_failure_keeps_staged_data() {
-    let lab = Lab::new();
-    let staged = lab.0.join("staged.iso");
-    fs::write(&staged, image(1)).unwrap();
-    let out = lab.0.join("missing-parent").join("output.iso");
-    let error = publish(&staged, &out).unwrap_err().to_string();
-    assert!(error.contains("cannot publish") && error.contains(&staged.display().to_string()));
-    assert!(!out.exists());
-    assert_eq!(fs::read(staged).unwrap(), image(1));
+fn unsupported_hard_links_keep_the_iso_and_preserve_any_late_destination() {
+    for late_destination in [false, true] {
+        let lab = Lab::new();
+        let out = lab.0.join("output.iso");
+        require_absent(&out, "choose another name").unwrap();
+        let error = write_and_publish_with(
+            &out,
+            |mut file| Ok(file.write_all(&image(1))?),
+            |_, out| {
+                if late_destination {
+                    fs::write(out, SENTINEL)?;
+                }
+                Err(ErrorKind::Unsupported.into())
+            },
+        )
+        .err()
+        .unwrap();
+        let retained = lab
+            .entries()
+            .into_iter()
+            .find(|p| p.is_dir())
+            .unwrap()
+            .join("image.iso");
+        let message = error.to_string();
+        assert!(
+            message.contains("cannot publish") && message.contains(&retained.display().to_string())
+        );
+        assert_eq!(fs::read(retained).unwrap(), image(1));
+        if late_destination {
+            assert_eq!(fs::read(&out).unwrap(), SENTINEL);
+        } else {
+            assert!(!out.exists());
+        }
+    }
 }
 
 #[cfg(unix)]

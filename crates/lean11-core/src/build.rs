@@ -641,10 +641,22 @@ impl<'a> Builder<'a> {
     }
 
     fn save(&self) -> Result<()> {
-        let tmp = self.dir.join("job.json.new");
-        write_private(&tmp, &serde_json::to_vec_pretty(&self.job)?)?;
-        fs::rename(tmp, self.dir.join("job.json"))?;
-        Ok(())
+        let saved = (|| -> Result<()> {
+            let tmp = self.dir.join("job.json.new");
+            write_private(&tmp, &serde_json::to_vec_pretty(&self.job)?)?;
+            fs::rename(tmp, self.dir.join("job.json"))?;
+            Ok(())
+        })();
+        if self.job.stage >= Stage::Iso && !self.job.recipe.no_iso && self.job.sha256.is_some() {
+            saved.with_context(|| {
+                format!(
+                    "The ISO was published at {}. Could not save the job checkpoint",
+                    self.job.recipe.output.display()
+                )
+            })
+        } else {
+            saved
+        }
     }
 
     fn media(&self) -> PathBuf {

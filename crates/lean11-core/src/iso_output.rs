@@ -26,22 +26,29 @@ pub(super) fn write_and_publish(
     out: &Path,
     write: impl FnOnce(&File) -> Result<()>,
 ) -> Result<PublishedIso> {
-    let absolute = std::path::absolute(out)?;
-    // Preserve the requested filename when resolving its parent. A trailing separator or `/.`
-    // would otherwise turn a directory-style path into a file path.
-    let name = out
-        .file_name()
+    write_and_publish_with(out, write, |staged, out| fs::hard_link(staged, out))
+}
+
+fn write_and_publish_with(
+    out: &Path,
+    write: impl FnOnce(&File) -> Result<()>,
+    link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<PublishedIso> {
+    // Inspect the original spelling before normalization can discard a directory-style suffix.
+    out.file_name()
         .filter(|name| {
             let name = name.as_encoded_bytes();
             !matches!(name, b"." | b"..") && out.as_os_str().as_encoded_bytes().ends_with(name)
         })
         .with_context(|| format!("invalid ISO output path: {}", out.display()))?;
-    let parent = absolute
+    let out = std::path::absolute(out)?;
+    let parent = out
         .parent()
         .with_context(|| format!("invalid ISO output path: {}", out.display()))?;
     let parent = fs::canonicalize(parent)
         .with_context(|| format!("cannot resolve ISO output directory {}", parent.display()))?;
-    let out = parent.join(name);
+    // Use the absolute destination as returned by the platform. Rejoining its original basename
+    // onto a canonical Windows parent would apply verbatim rules to a non-verbatim filename.
     let dir = create_staging_dir(&parent, Uuid::new_v4)?;
     let staged = dir.join("image.iso");
     let mut file = match open_staging_file(&staged) {
@@ -63,7 +70,7 @@ pub(super) fn write_and_publish(
     };
 
     // The completed staging file is retained on any publication error.
-    publish(&staged, &out)?;
+    publish(&staged, &out, link)?;
     let cleanup_warning = remove_staging(&dir, &staged).err().map(|error| {
         format!(
             "The ISO was published at {}, but cleanup failed: {error:#}",
@@ -111,9 +118,13 @@ fn open_staging_file(path: &Path) -> Result<File> {
         .with_context(|| format!("cannot create staged ISO {}", path.display()))
 }
 
-fn publish(staged: &Path, out: &Path) -> Result<()> {
+fn publish(
+    staged: &Path,
+    out: &Path,
+    link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<()> {
     // A hard link creates the destination only if its name is vacant, including on Windows.
-    match fs::hard_link(staged, out) {
+    match link(staged, out) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {
             bail!(
