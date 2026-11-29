@@ -187,6 +187,27 @@ fn padded(s: &[u8], len: usize, fill: u8) -> Vec<u8> {
 
 /// Writes `src` as a bootable ISO to `out`. `progress` gets (bytes written, total bytes).
 pub fn write_iso(src: &Path, out: &Path, opts: &WriteOptions, progress: &mut dyn FnMut(u64, u64)) -> Result<()> {
+    write_iso_inner(src, opts, progress, || {
+        File::create(out).with_context(|| format!("cannot create {}", out.display()))
+    })
+}
+
+/// Writes an ISO to an already-open, empty file positioned at its start.
+pub fn write_iso_to_file(
+    src: &Path,
+    out: &File,
+    opts: &WriteOptions,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<()> {
+    write_iso_inner(src, opts, progress, || Ok(out.try_clone()?))
+}
+
+fn write_iso_inner(
+    src: &Path,
+    opts: &WriteOptions,
+    progress: &mut dyn FnMut(u64, u64),
+    open: impl FnOnce() -> Result<File>,
+) -> Result<()> {
     let mut tree = Tree::scan(src)?;
     let t = Time::now();
 
@@ -233,7 +254,10 @@ pub fn write_iso(src: &Path, out: &Path, opts: &WriteOptions, progress: &mut dyn
     let bios = boot_sector(&opts.bios_image)?;
     let uefi = boot_sector(&opts.uefi_image)?;
 
-    let mut o = Out { w: BufWriter::with_capacity(8 << 20, File::create(out).with_context(|| format!("cannot create {}", out.display()))?), sector: 0 };
+    let mut o = Out {
+        w: BufWriter::with_capacity(8 << 20, open()?),
+        sector: 0,
+    };
     let label = if opts.label.is_empty() { "LEAN11".to_string() } else { opts.label.clone() };
 
     // ---- ISO 9660 primary volume descriptor ----

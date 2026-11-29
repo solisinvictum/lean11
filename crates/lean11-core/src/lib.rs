@@ -6,6 +6,7 @@ pub mod build;
 pub mod cbs;
 pub mod catalog;
 pub mod inventory;
+mod iso_output;
 pub mod knowledge;
 pub mod names;
 pub mod offline;

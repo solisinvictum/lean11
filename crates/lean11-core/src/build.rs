@@ -14,6 +14,7 @@ use lean11_hive::{Hive, RegData};
 use lean11_wim::{Compression, ImageInfo, Mount};
 
 use crate::catalog::{self, Hive as H, Kind, Mode, RegOp, Value};
+use crate::iso_output;
 use crate::ssh;
 use crate::{appx, cbs, inventory, offline, unattend};
 
@@ -495,9 +496,7 @@ pub fn lacks_privileges() -> bool {
 impl<'a> Builder<'a> {
     pub fn new(work: &Path, recipe: Recipe, sink: &'a mut dyn FnMut(&str)) -> Result<Self> {
         recipe.validate()?;
-        if recipe.output.exists() {
-            bail!("{} already exists; choose another output name", recipe.output.display());
-        }
+        iso_output::require_absent(&recipe.output, "choose another output name")?;
         // preflight: the edition, its build and the room it needs
         fs::create_dir_all(work)?;
         let images = source_images(&recipe.source)?;
@@ -566,8 +565,8 @@ impl<'a> Builder<'a> {
         let iso_done = job.stage == Stage::Iso
             && !renamed
             && job.sha256.as_ref().is_some_and(|want| file_digest(&job.recipe.output).is_ok_and(|(_, got)| &got == want));
-        if !job.recipe.no_iso && !iso_done && job.recipe.output.exists() {
-            bail!("{} already exists; resume with --out <new name>", job.recipe.output.display());
+        if !job.recipe.no_iso && !iso_done {
+            iso_output::require_absent(&job.recipe.output, "resume with --out <new name>")?;
         }
         // the ISO stage finished but its output is not there (new name or removed): write it again
         if job.stage == Stage::Iso && !iso_done {
@@ -642,10 +641,22 @@ impl<'a> Builder<'a> {
     }
 
     fn save(&self) -> Result<()> {
-        let tmp = self.dir.join("job.json.new");
-        write_private(&tmp, &serde_json::to_vec_pretty(&self.job)?)?;
-        fs::rename(tmp, self.dir.join("job.json"))?;
-        Ok(())
+        let saved = (|| -> Result<()> {
+            let tmp = self.dir.join("job.json.new");
+            write_private(&tmp, &serde_json::to_vec_pretty(&self.job)?)?;
+            fs::rename(tmp, self.dir.join("job.json"))?;
+            Ok(())
+        })();
+        if self.job.stage >= Stage::Iso && !self.job.recipe.no_iso && self.job.sha256.is_some() {
+            saved.with_context(|| {
+                format!(
+                    "The ISO was published at {}. Could not save the job checkpoint",
+                    self.job.recipe.output.display()
+                )
+            })
+        } else {
+            saved
+        }
     }
 
     fn media(&self) -> PathBuf {
@@ -1628,32 +1639,29 @@ impl<'a> Builder<'a> {
             uefi_image: rel(uefi),
         };
         let out = self.job.recipe.output.clone();
-        let tmp = out.with_extension("iso.part");
         let mut last = Instant::now();
-        lean11_iso::write_iso(&media, &tmp, &opts, &mut |d, t| {
-            if last.elapsed().as_secs() >= 10 {
-                last = Instant::now();
-                self.log(&format!("   ISO {:.1} / {:.1} GiB", d as f64 / 1073741824.0, t as f64 / 1073741824.0));
-            }
+        let iso = iso_output::write_and_publish(&out, |file| {
+            lean11_iso::write_iso_to_file(&media, file, &opts, &mut |d, t| {
+                if last.elapsed().as_secs() >= 10 {
+                    last = Instant::now();
+                    self.log(&format!(
+                        "   ISO {:.1} / {:.1} GiB",
+                        d as f64 / GIB as f64,
+                        t as f64 / GIB as f64
+                    ));
+                }
+            })
         })?;
-        validate_iso(&tmp)?;
-        let hash = sha256(&tmp)?;
-        if out.exists() {
-            bail!("{} appeared during the build; the finished ISO is kept at {}", out.display(), tmp.display());
+        if let Some(warning) = iso.cleanup_warning {
+            self.warn(warning);
         }
-        // publish without overwriting a file that appeared meanwhile (hard link fails if `out` exists)
-        match fs::hard_link(&tmp, &out) {
-            Ok(()) => {
-                let _ = fs::remove_file(&tmp);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                bail!("{} appeared during the build; the finished ISO is kept at {}", out.display(), tmp.display())
-            }
-            // file systems without hard links (exFAT, some network shares): plain rename
-            Err(_) => fs::rename(&tmp, &out)?,
-        }
-        self.log(&format!("ISO: {} ({:.2} GiB)\nSHA-256: {hash}", out.display(), fs::metadata(&out)?.len() as f64 / 1073741824.0));
-        self.job.sha256 = Some(hash);
+        self.log(&format!(
+            "ISO: {} ({:.2} GiB)\nSHA-256: {}",
+            out.display(),
+            iso.len as f64 / GIB as f64,
+            iso.sha256
+        ));
+        self.job.sha256 = Some(iso.sha256);
         Ok(())
     }
 }
@@ -1718,24 +1726,6 @@ fn copy_tree(src: &Path, dst: &Path, rel: &str, skip: &dyn Fn(&str) -> bool) -> 
     Ok(())
 }
 
-/// ISO structure check: ISO-sized and a CD001/BEA01/NSR02/NSR03 descriptor from sector 16.
-fn validate_iso(p: &Path) -> Result<()> {
-    use std::io::{Read, Seek, SeekFrom};
-    let len = fs::metadata(p)?.len();
-    if len < 34816 || len % 2048 != 0 {
-        bail!("The file is not a valid ISO-sized image.");
-    }
-    let mut f = fs::File::open(p)?;
-    f.seek(SeekFrom::Start(2048 * 16))?;
-    let mut buf = vec![0u8; 2048 * 16];
-    let n = f.read(&mut buf)?;
-    let ok = (0..n / 2048).any(|i| matches!(&buf[i * 2048 + 1..i * 2048 + 6], b"CD001" | b"BEA01" | b"NSR02" | b"NSR03"));
-    if !ok {
-        bail!("The file has no recognized ISO/UDF volume descriptor.");
-    }
-    Ok(())
-}
-
 /// Current UTC time as RFC 3339 (`2026-10-23T19:50:57Z`).
 fn chrono_now() -> String {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) as i64;
@@ -1754,11 +1744,7 @@ fn chrono_now() -> String {
 }
 
 pub fn sha256(p: &Path) -> Result<String> {
-    use sha2::{Digest, Sha256};
-    let mut f = fs::File::open(p)?;
-    let mut h = Sha256::new();
-    std::io::copy(&mut f, &mut h)?;
-    Ok(hex::encode(h.finalize()))
+    iso_output::sha256_reader(&mut fs::File::open(p)?)
 }
 
 /// Writes a file only its owner can read (Unix 0600, also when it exists): recipes and job state may hold an
