@@ -2388,7 +2388,9 @@ mod tests {
         fs::write(root.join("sources/setup.exe"), b"MZ").unwrap();
         std::os::unix::fs::symlink(&outside, root.join("sources/setuphost.exe")).unwrap();
         std::os::unix::fs::symlink(&base, root.join("Windows/Boot/EFI")).unwrap();
-        assert_eq!(image_entry(&root, "Sources/Setup.exe", false).unwrap(), Some(root.join("sources/setup.exe")));
+        // case-insensitive file systems (macOS) keep the asked spelling, so compare without case
+        let lower = |p: Option<PathBuf>| p.map(|p| p.to_string_lossy().to_lowercase());
+        assert_eq!(lower(image_entry(&root, "Sources/Setup.exe", false).unwrap()), lower(Some(root.join("sources/setup.exe"))));
         assert!(image_entry(&root, "sources/setuphost.exe", false).is_err());
         // a linked folder: the entry below it resolves outside the image
         fs::write(base.join("bootmgfw.efi"), b"x").unwrap();

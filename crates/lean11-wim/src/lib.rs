@@ -661,11 +661,13 @@ mod tests {
         std::fs::write(root.join("Windows/hosts"), b"x").unwrap();
         std::os::unix::fs::symlink(base.join("host"), root.join("Windows/Setup/Files")).unwrap();
         std::os::unix::fs::symlink(base.join("host/key"), root.join("Windows/winpeshl.ini")).unwrap();
-        assert_eq!(resolve_ci(&root, "windows/HOSTS"), Some(root.join("Windows/hosts")));
+        // case-insensitive file systems (macOS) keep the asked spelling, so compare without case
+        let lower = |p: &Path| p.to_string_lossy().to_lowercase();
+        assert_eq!(resolve_ci(&root, "windows/HOSTS").as_deref().map(lower), Some(lower(&root.join("Windows/hosts"))));
         assert_eq!(resolve_ci(&root, "Windows/Setup/Files/key"), None);
         assert_eq!(resolve_ci(&root, "Windows/winpeshl.ini"), None);
         assert_eq!(resolve_ci(&root, "Windows/../../host/key"), None);
-        assert_eq!(resolve_or_new(&root, "WINDOWS/setup/Scripts/x.cmd").unwrap(), root.join("Windows/Setup/Scripts/x.cmd"));
+        assert_eq!(lower(&resolve_or_new(&root, "WINDOWS/setup/Scripts/x.cmd").unwrap()), lower(&root.join("Windows/Setup/Scripts/x.cmd")));
         assert!(resolve_or_new(&root, "Windows/Setup/Files/OpenSSH.msi").is_err());
         assert!(resolve_or_new(&root, "Windows/winpeshl.ini").is_err());
         assert!(resolve_or_new(&root, "Windows/new/../../../host/key").is_err());
