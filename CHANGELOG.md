@@ -3,6 +3,14 @@
 Release notes of every version, newest first. The release workflow publishes the section of a tag as its
 GitHub release text (a tag without a section fails the release).
 
+## v0.4.1
+
+### Fixed
+- Writing the ISO never replaces or deletes an existing file: a file with the output name, a leftover `<name>.iso.part` of another build, or a file that appears at the output path while the build runs. The ISO is written into a hidden folder beside the destination, verified and only then published under its name; if that fails, lean11 reports where the finished ISO was kept. Contributed by [@grassified](https://github.com/grassified) ([#16](https://github.com/solisinvictum/lean11/pull/16)).
+- The output folder may be on exFAT or FAT32 (no hard links): the ISO is then published by a rename that refuses to overwrite.
+
+**Full Changelog**: https://github.com/solisinvictum/lean11/compare/v0.4.0...v0.4.1
+
 ## v0.4.0
 
 ### New: current Windows updates built into the image ([#13](https://github.com/solisinvictum/lean11/issues/13))

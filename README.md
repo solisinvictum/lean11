@@ -115,6 +115,12 @@ exFAT. An encrypted home folder with eCryptfs (for example Linux Mint's "encrypt
 put the working folder elsewhere with `--work` (or "Working directory" in the TUI settings), e.g. `/var/tmp`.
 lean11 checks this before it starts.
 
+lean11 writes the ISO into a hidden folder beside the destination, verifies it and then publishes it without ever
+replacing an existing file: by a hard link, or where the volume has none (exFAT, FAT32) by a rename that refuses to
+overwrite. A volume that supports neither (some network shares) cannot take the ISO directly: build to a local
+folder and copy it. If publication fails after verification, lean11 reports where it kept the completed image. Use an output directory you control with restricted access if the ISO contains
+unattended setup passwords. On Windows, staging inherits permissions from the output directory.
+
 ```sh
 lean11 tui                                   # wizard: mode, source/download, edition, components, privacy, custom, software, settings
 lean11 download --lang de-DE --out ~/iso          # latest Windows 11 ISO from Microsoft (x64; --arch arm64 for ARM PCs)
