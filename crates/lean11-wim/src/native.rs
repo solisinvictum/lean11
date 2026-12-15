@@ -27,6 +27,8 @@ pub fn pe(e: impl std::fmt::Debug) -> anyhow::Error {
 
 /// Unbuffered: resource reads seek for every chunk, and a read buffer would be refilled each time.
 type Reader = File;
+/// Open file view of an image (see [`Wim::view`]).
+pub type WimView = FileArchive<Reader>;
 
 /// An opened WIM/ESD: header and blob table, shared by worker views.
 pub struct Wim {
@@ -223,6 +225,58 @@ fn threads() -> usize {
 }
 
 /// Extracts image `index` of `wim` into `dir` (created; must not exist or be empty).
+/// A regular file of an image (path with `/`, relative to the image root).
+#[derive(Debug, Clone)]
+pub struct FileEntry {
+    pub path: String,
+    pub hash: [u8; 20],
+    pub size: u64,
+}
+
+/// All regular files of an image (no directories, reparse points or alternate streams).
+pub fn files(wim: &Wim, index: u32) -> Result<Vec<FileEntry>> {
+    let raw = wim.metadata(index)?;
+    let meta = Metadata::parse(&raw).map_err(pe).context("cannot parse the image metadata")?;
+    let mut out = Vec::new();
+    let mut stack = vec![(0usize, String::new())];
+    while let Some((i, prefix)) = stack.pop() {
+        for &c in &meta.nodes[i].children {
+            let e = &meta.nodes[c].entry;
+            let name = wim_name(e.name)?;
+            let path = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
+            if e.attributes & ATTR_REPARSE_POINT != 0 {
+                continue;
+            }
+            if e.is_directory() {
+                stack.push((c, path));
+                continue;
+            }
+            let ie = meta.inode_entry(meta.nodes[c].inode).ok_or_else(|| anyhow!("missing inode entry"))?;
+            let hash = ie.streams.iter().find(|s| s.name.is_empty()).map(|s| s.hash).unwrap_or([0; 20]);
+            let size = if hash == [0; 20] { 0 } else { wim.lookup.find(&hash).map(|b| b.size).ok_or_else(|| anyhow!("blob of {path} missing"))? };
+            out.push(FileEntry { path, hash, size });
+        }
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(out)
+}
+
+/// The content of a file (hash-checked).
+pub fn read_file(view: &FileArchive<Reader>, f: &FileEntry) -> Result<Vec<u8>> {
+    if f.size == 0 {
+        return Ok(Vec::new());
+    }
+    read_blob(view, &f.hash, f.size).with_context(|| format!("reading {}", f.path))
+}
+
+/// Part of a file (no hash check: for slices of large files such as a PSF).
+pub fn read_file_range(view: &FileArchive<Reader>, f: &FileEntry, range: std::ops::Range<u64>) -> Result<Vec<u8>> {
+    if range.end > f.size {
+        bail!("{}: range {range:?} beyond its {} bytes", f.path, f.size);
+    }
+    read_blob_range(view, &f.hash, range).with_context(|| format!("reading {}", f.path))
+}
+
 pub fn extract(wim: &Wim, index: u32, dir: &Path, log: Log) -> Result<Extracted> {
     if dir.exists() && std::fs::read_dir(dir)?.next().is_some() {
         bail!("extraction directory {} is not empty", dir.display());

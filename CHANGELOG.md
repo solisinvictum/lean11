@@ -1,0 +1,120 @@
+# Changelog
+
+Release notes of every version, newest first. The release workflow publishes the section of a tag as its
+GitHub release text (a tag without a section fails the release).
+
+## v0.4.0
+
+### New: current Windows updates built into the image ([#13](https://github.com/solisinvictum/lean11/issues/13))
+A fresh install starts on the current patch level instead of downloading the month's updates first.
+- `lean11 build ... --updates` (TUI: Settings, "Integrate current updates") integrates the newest cumulative update with its servicing stack and the checkpoint update it needs, the .NET Framework cumulative update, Microsoft Defender platform/engine/signatures, the Malicious Software Removal Tool and the Windows Security app. Defender parts are left out when Defender is disabled.
+- The recovery environment (WinRE) gets the Safe OS dynamic update, the installer (boot.wim, `sources`) the Setup dynamic update.
+- Before the build lean11 shows what it integrates and downloads; downloads come from Microsoft (Update Catalog), are verified by SHA-256 and cached for the next build. `lean11 updates list <build>` shows the current set of a build line.
+- No DISM or Windows needed: the offline servicing (component store, CBS, registry hives, FileMaps, WMI repository, advanced installers) is reimplemented natively and checked against DISM. For 24H2, 25H2 and 26H2 the serviced images equal DISM's result apart from values DISM itself varies between runs (times, session ids, random GUIDs). Test installs pass `sfc /scannow`, `DISM /ScanHealth` and Windows Update.
+- x64 images only for now.
+
+### Changed
+- README: how to run lean11 on macOS when Gatekeeper hangs on a downloaded binary (`xattr -dr com.apple.quarantine`, or install with `curl`) ([#15](https://github.com/solisinvictum/lean11/issues/15)).
+- README: on Windows, exclude the working folder from Defender scanning for builds with updates (3.8 h instead of 12.4 h in a test VM).
+- Release notes for every version are kept in CHANGELOG.md and published with each release.
+
+### Fixed
+- Windows: resuming a partial ISO download failed with "os error 5".
+
+### Other
+- The MSDelta library ([jlevere/msdelta](https://github.com/jlevere/msdelta)) is included in `vendor/msdelta` with the changes the update servicing needs (patch application fixes, encoders identical to Windows).
+
+**Full Changelog**: https://github.com/solisinvictum/lean11/compare/v0.3.0...v0.4.0
+
+## v0.3.0
+
+### New: Windows setup questions answered automatically ([#12](https://github.com/solisinvictum/lean11/issues/12))
+After the first reboot Windows setup no longer asks its series of questions by default.
+- Region, formats and keyboard follow the ISO's language; `--locale` and `--keyboard` change them.
+- The network page is skipped, the privacy pages are answered with No / Required only.
+- `--account NAME` creates a local administrator account (no password, or one from `--account-password-file`), so the account pages are skipped too. The password is readable in `autounattend.xml` on the media, templates never carry it.
+- `--ask-setup-questions` keeps the old behaviour (setup asks everything).
+- The same options are in the TUI settings and in recipes/templates.
+
+**Full Changelog**: https://github.com/solisinvictum/lean11/compare/v0.2.0...v0.3.0
+
+## v0.2.0
+
+### New: bootable USB sticks ([#5](https://github.com/solisinvictum/lean11/issues/5))
+No Rufus or Ventoy needed anymore.
+- `lean11 usb <ISO>` writes any Windows 11 ISO (also an untouched one from Microsoft) or a lean11 build to a stick; `--image` writes a disk image instead.
+- `lean11 build ... --usb [DEVICE]` writes the stick right after the build, `--usb-only` skips the ISO file. After a build in a terminal lean11 also asks.
+- TUI: Settings, Output (ISO file / USB stick only / both) and USB stick; after an ISO build `u` writes it.
+- The stick boots on UEFI (Secure Boot stays on) and on legacy BIOS. A large install image is split into `install.swm` parts automatically (FAT32 4 GiB limit).
+- Everything written is read back and verified by SHA-256.
+- Only USB/removable drives are offered, never the system disk, and lean11 asks before erasing. Only the writing step asks for administrator rights.
+- A mounted Ventoy stick is recognized: lean11 offers to copy the ISO onto it instead.
+
+### Changed
+- Downloads default to x64 (the PC you install, not the machine lean11 runs on). `--arch arm64` and the TUI select the ARM image ([#10](https://github.com/solisinvictum/lean11/issues/10)).
+
+### Fixed
+- Loading a recipe whose ISO is missing (for example made on another machine): lean11 now takes the same file from its downloads folder or offers to download it, with language and architecture from the file name. `lean11 build NEW.iso --recipe recipe.json` uses another ISO ([#11](https://github.com/solisinvictum/lean11/issues/11)).
+
+**Full Changelog**: https://github.com/solisinvictum/lean11/compare/v0.1.4...v0.2.0
+
+## v0.1.4
+
+### New
+- SSH access: `--ssh-key` can be given more than once, and a key file may hold several keys (one per line, `#` comments allowed). The TUI takes such files too ([#9](https://github.com/solisinvictum/lean11/issues/9)).
+- Software: Vibepollo added to the optional software ([#8](https://github.com/solisinvictum/lean11/issues/8)).
+
+### Fixed
+- SSH access was not set up on PCs with an OEM product key in the firmware (most laptops and branded PCs): Windows skips `SetupComplete.cmd` there. The OpenSSH server is now set up at the first sign-in in that case ([#7](https://github.com/solisinvictum/lean11/issues/7)).
+
+**Full Changelog**: https://github.com/solisinvictum/lean11/compare/v0.1.3...v0.1.4
+
+## v0.1.3
+
+### New
+- Containerfile: run lean11 in Docker or Podman, see the new README section ([#2](https://github.com/solisinvictum/lean11/issues/2)).
+- GitHub workflow `build-iso`: build a trimmed ISO on a GitHub runner from your fork, no local machine needed ([#2](https://github.com/solisinvictum/lean11/issues/2)).
+
+### Fixed
+- Windows Setup stopped with `Windows cannot read the <ProductKey> setting from the unattend answer file` ([#6](https://github.com/solisinvictum/lean11/issues/6)).
+
+### Other
+- README: a note from the author and why lean11 is written in Rust.
+
+**Full Changelog**: https://github.com/solisinvictum/lean11/compare/v0.1.2...v0.1.3
+
+## v0.1.2
+
+### Fixed
+- Builds in a working folder that does not allow 255-character file names (for example eCryptfs-encrypted home folders, which allow 143) no longer fail halfway with "file name too long". lean11 now checks the folder first and stops with a clear message and a hint to choose another working folder ([#4](https://github.com/solisinvictum/lean11/issues/4)).
+
+**Full Changelog**: https://github.com/solisinvictum/lean11/compare/v0.1.1...v0.1.2
+
+## v0.1.1
+
+### Fixed
+- TUI: `~` in paths is expanded again.
+- TUI: multi-line messages in the build log are shown completely.
+- TUI: the footer after a finished build shows the right keys.
+- macOS binary: built on the current macOS runner with macOS 11 as the explicit minimum version.
+
+### Other
+- README: demo clip and screenshots.
+
+**Full Changelog**: https://github.com/solisinvictum/lean11/compare/v0.1.0...v0.1.1
+
+## v0.1.0
+
+First public release.
+
+### Highlights
+- Build trimmed, private Windows 11 ISOs on Linux, macOS (Apple silicon) and Windows, without DISM, a VM or root rights. The DISM, CBS and Appx operations lean11 needs are reimplemented natively (servicing store, component manifests, provisioned apps, offline registry, Task Scheduler cache).
+- Three modes: **Lean** (serviceable, Windows Update keeps working), **Core** (smallest, not serviceable) and **Custom** (pick everything yourself from the image's full inventory: apps, features, capabilities, packages, services).
+- Catalog of more than 160 privacy, telemetry and hardening settings, each one checked against the image's ADMX templates, Microsoft's documentation or a test install.
+- Every removable entry is rated (safe / limits a function / breaks Windows or setup); breaking choices need an explicit confirmation.
+- Optional software installed during setup (browsers, VLC, GIMP, package managers and more), taken from the official installers with hash checks.
+- SSH access: `--ssh-key` sets up an OpenSSH server on the installed Windows.
+- ISO download straight from Microsoft (`lean11 download`), templates and recipes to reuse a choice, resumable builds.
+- CLI and terminal wizard (`lean11 tui`), one self-contained binary per platform.
+
+**Full Changelog**: https://github.com/solisinvictum/lean11/commits/v0.1.0

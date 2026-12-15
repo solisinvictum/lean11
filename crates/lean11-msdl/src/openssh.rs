@@ -39,7 +39,7 @@ pub(crate) fn sha256_file(path: &Path) -> Result<String> {
     Ok(hex::encode(h.finalize()))
 }
 
-pub(crate) fn cache_dir() -> PathBuf {
+pub fn cache_dir() -> PathBuf {
     if cfg!(windows)
         && let Some(x) = std::env::var("LOCALAPPDATA").ok().filter(|v| !v.is_empty())
     {

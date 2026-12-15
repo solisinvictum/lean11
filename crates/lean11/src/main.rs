@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use lean11_core::catalog::{self, Mode};
+use lean11_core::update_apply::*;
 use lean11_msdl::{Arch, Catalog};
 
 mod picker;
@@ -69,6 +70,165 @@ enum Cmd {
     /// Developer tool: split a (non-solid) WIM into SWM parts of at most <MIB> MiB
     #[command(hide = true)]
     WimSplit { src: PathBuf, first: PathBuf, #[arg(default_value_t = 3800)] mib: u64 },
+    /// Developer tool: list an update package (MSU/CAB) and check its PSF payload (#13)
+    #[command(hide = true)]
+    UpdatePkg {
+        pkg: PathBuf,
+        /// Unpack every PSF entry and check its hashes
+        #[arg(long)]
+        check_psf: bool,
+        /// Write the PSF entries whose name contains this text into --out
+        #[arg(long)]
+        filter: Option<String>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Developer tool: f-deltas of an update against components the image already has in that version:
+    /// base = r(full), f(base) must give the full file again (#13)
+    #[command(hide = true)]
+    UpdateHydrateTest {
+        wim: PathBuf,
+        index: u32,
+        pkg: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        limit: usize,
+        /// Write every failing case (full file, r and f delta) into this directory
+        #[arg(long)]
+        dump: Option<PathBuf>,
+        /// Checkpoint cumulative update the package builds on (its f-deltas are the middle step)
+        #[arg(long)]
+        checkpoint: Option<PathBuf>,
+        /// Output directory of `update-plan`: phase 2 only checks the planned components
+        #[arg(long)]
+        plan: Option<PathBuf>,
+    },
+    /// Developer tool: which packages and components of an update apply to an image (#13 M3).
+    /// ROOT = image directory (hives, servicing\Packages, WinSxS manifests and servicing stack),
+    /// META = extracted metadata WIM of the update
+    #[command(hide = true)]
+    UpdatePlan {
+        root: PathBuf,
+        meta: PathBuf,
+        /// Write packages.txt, deployments.txt, components.txt, kept.txt, skipped.txt here
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Only decode every component manifest of META into this directory (plain XML) and exit
+        #[arg(long)]
+        decode_to: Option<PathBuf>,
+        /// Further session root staged after the update (package identity, its .mum in META)
+        #[arg(long)]
+        stage: Vec<String>,
+    },
+    /// Developer tool: hydrate the payload of every planned component into OUT/<component>/ (#13 M4)
+    #[command(hide = true)]
+    UpdatePayload {
+        root: PathBuf,
+        pkg: PathBuf,
+        /// Output directory of `update-plan`
+        plan: PathBuf,
+        out: PathBuf,
+        #[arg(long)]
+        checkpoint: Option<PathBuf>,
+    },
+    /// Developer tool: install a cumulative update (MSU) into an extracted image directory in place
+    /// (plan, payload, merge; plans and reports stay in WORK) (#13 M6)
+    #[command(hide = true)]
+    UpdateInstall {
+        root: PathBuf,
+        pkg: PathBuf,
+        #[arg(long)]
+        checkpoint: Option<PathBuf>,
+        #[arg(long)]
+        work: PathBuf,
+    },
+    /// Developer tool: the update stage on a WIM image (native workspace): optional cumulative update
+    /// (+ checkpoint), .NET CU and Defender kit, then commit; for security descriptor checks (#13)
+    #[command(hide = true)]
+    UpdateWim {
+        wim: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        index: u32,
+        #[arg(long)]
+        lcu: Option<PathBuf>,
+        #[arg(long)]
+        checkpoint: Option<PathBuf>,
+        #[arg(long)]
+        ndp: Option<PathBuf>,
+        #[arg(long)]
+        defender: Option<PathBuf>,
+        #[arg(long)]
+        msrt: Option<PathBuf>,
+        /// SecurityHealthSetup.exe (Windows Security app update)
+        #[arg(long)]
+        secapp: Option<PathBuf>,
+        /// Safe OS Dynamic Update CAB (for winre.wim, after --lcu)
+        #[arg(long)]
+        safeos: Option<PathBuf>,
+        /// WinPE images: component cleanup /ResetBase (Microsoft's media procedure) at the end
+        #[arg(long)]
+        reset_base: bool,
+        #[arg(long)]
+        work: PathBuf,
+    },
+    /// Developer tool: copy a Setup Dynamic Update cabinet over the sources folder of extracted media
+    #[command(hide = true)]
+    SetupDuAdd {
+        media: PathBuf,
+        cab: PathBuf,
+        #[arg(long)]
+        work: PathBuf,
+    },
+    /// Developer tool: add the Malicious Software Removal Tool (KB890830 installer) to an extracted image
+    #[command(hide = true)]
+    MsrtAdd {
+        root: PathBuf,
+        exe: PathBuf,
+        #[arg(long)]
+        work: PathBuf,
+    },
+    /// Developer tool: apply the Microsoft Defender image kit (KB4568292 zip) to an extracted image
+    /// directory like DefenderUpdateWinImage.ps1 -Action AddUpdate (#13 M5)
+    #[command(hide = true)]
+    DefenderAdd {
+        root: PathBuf,
+        kit: PathBuf,
+        #[arg(long, default_value = "amd64")]
+        arch: String,
+        #[arg(long)]
+        work: PathBuf,
+    },
+    /// Developer tool: give every key of HIVE that REFERENCE also has the reference's security
+    /// descriptor (diagnosis of key security differences, #13)
+    #[command(hide = true)]
+    HiveCopySd { hive: PathBuf, reference: PathBuf },
+    /// Developer tool: generate the DriverDatabase configurations of every package of an image
+    /// from its INF and compare them with the image's SYSTEM/DRIVERS hives
+    #[command(hide = true)]
+    DrvdbCheck {
+        root: PathBuf,
+        /// only packages whose name contains this
+        filter: Option<String>,
+        /// examples per category
+        #[arg(long, default_value_t = 3)]
+        examples: usize,
+    },
+    /// Developer tool: compile the configuration schemas of an image's components and compare them
+    /// with its SMI SCHEMA.DAT
+    #[command(hide = true)]
+    SmiCheck {
+        root: PathBuf,
+        /// only roots whose name contains this
+        filter: Option<String>,
+        /// examples per category
+        #[arg(long, default_value_t = 2)]
+        examples: usize,
+    },
+    /// Developer tool: parse and rebuild every FileMap (*.cdf-ms) of DIR byte for byte
+    #[command(hide = true)]
+    FilemapCheck { dir: PathBuf },
+    /// Developer tool: TaskCache encoding of every task in the manifests of DIR (TSV on stdout)
+    #[command(hide = true)]
+    TaskDump { dir: PathBuf },
     /// Developer tool: extract an image, run a shell command on it ($WS = directory), commit it back
     #[command(hide = true)]
     WimEdit { wim: PathBuf, index: u32, dir: PathBuf, command: String },
@@ -149,11 +309,35 @@ enum Cmd {
         #[command(subcommand)]
         cmd: SoftwareCmd,
     },
+    /// The current Windows updates of a build line from Microsoft (Update Catalog), e.g. 26300 or 10.0.26300.9457
+    Updates {
+        #[command(subcommand)]
+        cmd: UpdatesCmd,
+    },
     /// List the removal and settings catalog
     Catalog {
         /// Show which options a mode selects
         #[arg(long, value_enum)]
         mode: Option<ModeArg>,
+    },
+}
+
+#[derive(Subcommand)]
+enum UpdatesCmd {
+    /// Show the newest updates (cumulative incl. checkpoints and previews, .NET, Setup and Safe OS dynamic updates)
+    List {
+        build: String,
+        /// x64 or arm64 (default x64)
+        #[arg(long)]
+        arch: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Download them into the lean11 cache (hash checked, reused, older ones removed)
+    Download {
+        build: String,
+        #[arg(long)]
+        arch: Option<String>,
     },
 }
 
@@ -346,6 +530,10 @@ struct BuildArgs {
     /// Only write the USB stick, no ISO file (with --usb)
     #[arg(long)]
     usb_only: bool,
+    /// Integrate the current cumulative update with its servicing stack (x64; downloaded from
+    /// Microsoft into the cache)
+    #[arg(long)]
+    updates: bool,
     /// Do not ask before erasing the USB stick
     #[arg(long)]
     yes: bool,
@@ -412,7 +600,12 @@ fn main() -> Result<()> {
                 "recovery" => lean11_wim::Compression::Recovery,
                 o => anyhow::bail!("unknown compression {o}"),
             };
-            lean11_wim::write::export(&src, index, &dest, c, &mut |l| eprintln!("{l}"))?;
+            // (index 0: every image, boot index kept)
+            if index == 0 {
+                lean11_wim::write::export_images(&src, &[], &dest, c, &mut |l| eprintln!("{l}"))?;
+            } else {
+                lean11_wim::write::export(&src, index, &dest, c, &mut |l| eprintln!("{l}"))?;
+            }
             eprintln!("{:.1} s, {} bytes", t.elapsed().as_secs_f64(), std::fs::metadata(&dest)?.len());
             Ok(())
         }
@@ -558,6 +751,79 @@ fn main() -> Result<()> {
         }
         Cmd::Privacy { cmd } => privacy_cmd(cmd),
         Cmd::Software { cmd } => software_cmd(cmd),
+        Cmd::Updates { cmd } => updates_cmd(cmd),
+        Cmd::DrvdbCheck { root, filter, examples } => drvdb_check(&root, filter.as_deref(), examples),
+        Cmd::SmiCheck { root, filter, examples } => smi_check(&root, filter.as_deref(), examples),
+        Cmd::FilemapCheck { dir } => filemap_check(&dir),
+        Cmd::UpdatePayload { root, pkg, plan, out, checkpoint } => update_payload_cmd(&root, &pkg, &plan, &out, checkpoint.as_deref()),
+        Cmd::HiveCopySd { hive, reference } => hive_copy_sd(&hive, &reference),
+        Cmd::UpdateWim { wim, index, lcu, checkpoint, ndp, defender, msrt, secapp, safeos, reset_base, work } => (|| -> anyhow::Result<()> {
+            let mut log = |l: &str| eprintln!("{l}");
+            let mut mount = lean11_wim::Mount::rw(&wim, index, &work.join("mount"), &mut log)?;
+            let mut run = || -> anyhow::Result<()> {
+                if let Some(l) = &lcu {
+                    // (with a Safe OS update the image is WinRE: only the servicing stack, as the build does)
+                    println!("{}", lean11_core::update_apply::install_update_ext(&mount.dir, l, checkpoint.as_deref(), &work.join("lcu-work"), safeos.is_some())?);
+                    lean11_core::filesec::apply_security_plan(&mut mount, lean11_core::filesec::read_security_plan(&work.join("lcu-work")));
+                }
+                if let Some(n) = &ndp {
+                    println!("{}", install_update(&mount.dir, n, None, &work.join("ndp-work"))?);
+                    lean11_core::filesec::apply_security_plan(&mut mount, lean11_core::filesec::read_security_plan(&work.join("ndp-work")));
+                }
+                if let Some(d) = &defender {
+                    println!("{}", lean11_core::defender::add_defender_kit(&mount.dir, d, "amd64", &work.join("def-work"))?);
+                }
+                if let Some(s) = &safeos {
+                    println!("{}", install_update(&mount.dir, s, None, &work.join("safeos-work"))?);
+                    if let Some(rev) = lean11_core::dynamic::safeos_revision(&work.join("safeos-work").join("lcu")) {
+                        mount.set_service_pack_build(rev);
+                    }
+                    lean11_core::filesec::apply_security_plan(&mut mount, lean11_core::filesec::read_security_plan(&work.join("safeos-work")));
+                }
+                if let Some(m) = &msrt {
+                    println!("{}", lean11_core::defender::add_msrt(&mount.dir, m, &work.join("msrt-work"))?);
+                }
+                if reset_base {
+                    println!("{}", lean11_core::update_apply::reset_base_winpe(&mount.dir)?.unwrap_or_else(|| "reset base: nothing to do".into()));
+                }
+                if let Some(s) = &secapp {
+                    match lean11_core::secapp::update_security_app(&mount.dir, s, "x64")? {
+                        lean11_core::secapp::SecAppOutcome::Replaced(r) => {
+                            let sd = lean11_core::secapp::apply_security(&mut mount, &r)?;
+                            println!("{} (folder descriptor {})", r.summary, if sd { "set" } else { "not settable" });
+                        }
+                        lean11_core::secapp::SecAppOutcome::Current => println!("the Windows Security app is already current"),
+                        lean11_core::secapp::SecAppOutcome::Deferred(why) => println!("the Windows Security app is left to its installer (only a build stages it to run at the end of setup): {why}"),
+                    }
+                }
+                Ok(())
+            };
+            match run() {
+                Ok(()) => mount.commit(&mut log),
+                Err(e) => {
+                    let _ = mount.discard(&mut log);
+                    Err(e)
+                }
+            }
+        })(),
+        Cmd::SetupDuAdd { media, cab, work } => lean11_core::dynamic::apply_setup_du(&media, &cab, &work).map(|w| {
+            for r in &w {
+                println!("{r}");
+            }
+            eprintln!("{} files", w.len());
+        }),
+        Cmd::MsrtAdd { root, exe, work } => lean11_core::defender::add_msrt(&root, &exe, &work).map(|s| println!("{s}")),
+        Cmd::DefenderAdd { root, kit, arch, work } => lean11_core::defender::add_defender_kit(&root, &kit, &arch, &work).map(|s| println!("{s}")),
+        Cmd::UpdateInstall { root, pkg, checkpoint, work } => install_update(&root, &pkg, checkpoint.as_deref(), &work).map(|s| println!("{s}")),
+        Cmd::TaskDump { dir } => task_dump(&dir),
+        Cmd::UpdatePlan { root, meta, out, decode_to, stage } => match decode_to {
+            Some(dir) => decode_manifests_cmd(&root, &meta, &dir),
+            None => update_plan_cmd(&root, &meta, out.as_deref(), &stage),
+        },
+        Cmd::UpdateHydrateTest { wim, index, pkg, limit, dump, checkpoint, plan } => {
+            update_hydrate_test(&wim, index, &pkg, limit, dump.as_deref(), checkpoint.as_deref(), plan.as_deref())
+        }
+        Cmd::UpdatePkg { pkg, check_psf, filter, out } => update_pkg_cmd(&pkg, check_psf, filter.as_deref(), out.as_deref()),
         Cmd::Catalog { mode } => {
             let selected = mode.map(|m| {
                 catalog::for_mode(match m {
@@ -578,6 +844,57 @@ fn main() -> Result<()> {
             Ok(())
         }
     }
+}
+
+fn hive_copy_sd(hive: &std::path::Path, reference: &std::path::Path) -> Result<()> {
+    let r = lean11_hive::Hive::open(reference, false)?;
+    let mut h = lean11_hive::Hive::open(hive, true)?;
+    let (mut same, mut set, mut missing) = (0usize, 0usize, 0usize);
+    let mut stack = vec![(r.root(), h.root(), String::new())];
+    while let Some((rn, hn, path)) = stack.pop() {
+        let sd = r.key_security(rn)?;
+        match sd {
+            Some(sd) if h.key_security(hn)?.as_deref() != Some(&sd[..]) => {
+                let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+                eprintln!("{path}\t{}\t{}", hex(&h.key_security(hn)?.unwrap_or_default()), hex(&sd));
+                h.set_key_security(hn, &sd)?;
+                set += 1;
+            }
+            _ => same += 1,
+        }
+        for (name, rc) in r.children(rn) {
+            match h.child(hn, &name)? {
+                Some(hc) => stack.push((rc, hc, format!(r"{path}\{name}"))),
+                None => missing += 1,
+            }
+        }
+    }
+    h.commit()?;
+    println!("{set} keys got the reference's security descriptor, {same} unchanged, {missing} reference keys missing");
+    Ok(())
+}
+
+fn decode_manifests_cmd(root: &std::path::Path, meta: &std::path::Path, out: &std::path::Path) -> Result<()> {
+    let (ok, bad) = decode_manifests(root, meta, out)?;
+    println!("{ok} decoded, {bad} failed");
+    Ok(())
+}
+
+fn update_plan_cmd(root: &std::path::Path, meta: &std::path::Path, out: Option<&std::path::Path>, stage: &[String]) -> Result<()> {
+    let tmp;
+    let dir = match out {
+        Some(d) => d,
+        None => {
+            tmp = std::env::temp_dir().join(format!("lean11-plan-{}", std::process::id()));
+            &tmp
+        }
+    };
+    let extra: Vec<_> = stage.iter().map(|s| (s.clone(), lean11_core::servicing::State::Staged)).collect();
+    println!("{}", lean11_core::update_apply::write_plan_with(root, meta, dir, &extra)?);
+    if out.is_none() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    Ok(())
 }
 
 fn download(lang: Option<String>, arch: Option<String>, out: PathBuf, list: bool, resolve_only: bool) -> Result<()> {
@@ -845,6 +1162,7 @@ fn build(a: BuildArgs) -> Result<()> {
         r.actions.extend(cli_actions);
         r.core_acknowledged |= a.accept_core;
         r.turbo |= a.turbo;
+        r.updates |= a.updates;
         r.expert_acknowledged |= a.accept_expert;
         r.breaking_acknowledged |= a.accept_breaking;
         if a.label.is_some() {
@@ -996,6 +1314,461 @@ fn finish_build(a: &BuildArgs, out: &std::path::Path, usb_done: bool) -> Result<
         usb::usb_cmd(usb::UsbArgs { source: Some(out.to_path_buf()), ..Default::default() })?;
     }
     Ok(())
+}
+
+fn update_pkg_cmd(pkg: &std::path::Path, check_psf: bool, filter: Option<&str>, out: Option<&std::path::Path>) -> Result<()> {
+    use lean11_cab::{Package, psf};
+    let p = Package::open(pkg)?;
+    for e in p.entries() {
+        println!("{:>12}  {}", e.size, e.name);
+    }
+    if !check_psf && filter.is_none() {
+        return Ok(());
+    }
+    // the metadata WIM next to the PSF holds the index
+    let psf_name = p.entries().iter().find(|e| e.name.to_ascii_lowercase().ends_with(".psf")).map(|e| e.name.clone()).ok_or_else(|| anyhow::anyhow!("no PSF in the package"))?;
+    let meta_name = psf_name[..psf_name.len() - 4].to_string() + ".wim";
+    let tmp = std::env::temp_dir().join(format!("lean11-meta-{}.wim", std::process::id()));
+    p.extract(&meta_name, &tmp)?;
+    let meta = Package::open(&tmp)?;
+    let xml = String::from_utf8(meta.read("express.psf.cix.xml")?)?;
+    let _ = std::fs::remove_file(&tmp);
+    let index = psf::parse_index(&xml)?;
+    let psf_entry = p.find(&psf_name).unwrap();
+    // the PSF may carry a trailer after the indexed range
+    if psf_entry.size < index.length {
+        anyhow::bail!("the PSF has {} bytes, its index expects {}", psf_entry.size, index.length);
+    }
+    eprintln!("{} indexed files in {} ({} MiB)", index.files.len(), psf_name, index.length >> 20);
+    let (mut ok, mut bytes) = (0usize, 0u64);
+    let start = std::time::Instant::now();
+    for f in &index.files {
+        let wanted = filter.is_some_and(|t| f.name.to_ascii_lowercase().contains(&t.to_ascii_lowercase()));
+        if !check_psf && !wanted {
+            continue;
+        }
+        let src = p.read_range(&psf_name, f.source.offset..f.source.offset + f.source.length)?;
+        let data = psf::content(f, &src)?;
+        if wanted && let Some(dir) = out {
+            let dest = dir.join(f.name.replace('\\', "/"));
+            std::fs::create_dir_all(dest.parent().unwrap())?;
+            std::fs::write(&dest, &data)?;
+        }
+        ok += 1;
+        bytes += data.len() as u64;
+    }
+    eprintln!("{ok} entries unpacked and hash-checked ({} MiB) in {:.1} s", bytes >> 20, start.elapsed().as_secs_f64());
+    Ok(())
+}
+
+/// The PSF index of an update package and the name of its PSF.
+fn load_psf(p: &lean11_cab::Package) -> Result<(lean11_cab::psf::Index, String)> {
+    let psf_name = p.entries().iter().find(|e| e.name.to_ascii_lowercase().ends_with(".psf")).map(|e| e.name.clone()).ok_or_else(|| anyhow::anyhow!("no PSF in the package"))?;
+    let meta_name = psf_name[..psf_name.len() - 4].to_string() + ".wim";
+    let tmp = std::env::temp_dir().join(format!("lean11-meta-{}.wim", std::process::id()));
+    p.extract(&meta_name, &tmp)?;
+    let meta = lean11_cab::Package::open(&tmp);
+    let xml = meta.and_then(|m| Ok(String::from_utf8(m.read("express.psf.cix.xml")?)?));
+    let _ = std::fs::remove_file(&tmp);
+    Ok((lean11_cab::psf::parse_index(&xml?)?, psf_name))
+}
+
+/// A stored WinSxS delta: 4-byte checksum, then the PA30/PA31 delta.
+fn sxs_delta(b: &[u8]) -> Result<&[u8]> {
+    match b.get(4..8) {
+        Some(m) if m == b"PA30" || m == b"PA31" => Ok(&b[4..]),
+        _ => anyhow::bail!("not a WinSxS delta"),
+    }
+}
+
+fn update_hydrate_test(
+    wim: &std::path::Path,
+    index: u32,
+    pkg: &std::path::Path,
+    limit: usize,
+    dump: Option<&std::path::Path>,
+    checkpoint: Option<&std::path::Path>,
+    plan_dir: Option<&std::path::Path>,
+) -> Result<()> {
+    // planned components (deployments.txt, components.txt of update-plan): key -> state
+    let plan: Option<std::collections::HashMap<String, String>> = match plan_dir {
+        Some(d) => {
+            let mut m = std::collections::HashMap::new();
+            for f in ["deployments.txt", "components.txt"] {
+                for line in std::fs::read_to_string(d.join(f))?.lines() {
+                    let mut it = line.split('\t');
+                    if let (Some(k), Some(st)) = (it.next(), it.next()) {
+                        m.insert(k.to_ascii_lowercase(), st.to_string());
+                    }
+                }
+            }
+            Some(m)
+        }
+        None => None,
+    };
+    use sha2::{Digest, Sha256};
+    let p = lean11_cab::Package::open(pkg)?;
+    let (idx, psf_name) = load_psf(&p)?;
+    let w = lean11_wim::native::Wim::open(wim)?;
+    let files: std::collections::HashMap<String, lean11_wim::native::FileEntry> =
+        lean11_wim::native::files(&w, index)?.into_iter().filter(|f| f.path.to_ascii_lowercase().starts_with("windows/winsxs/")).map(|f| (f.path.to_ascii_lowercase(), f)).collect();
+    let view = w.view()?;
+    let (mut ok, mut bad, mut skipped) = (0usize, 0usize, 0usize);
+    let mut errors: Vec<String> = Vec::new();
+    let mut kinds: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut case = 0usize;
+    for f in &idx.files {
+        let (comp, kind, name) = f.parts();
+        if kind != Some("f") {
+            continue;
+        }
+        let base = format!("windows/winsxs/{}/", comp.to_ascii_lowercase());
+        let (Some(full), Some(r)) = (files.get(&format!("{base}{}", name.to_ascii_lowercase().replace('\\', "/"))), files.get(&format!("{base}r/{}", name.to_ascii_lowercase().replace('\\', "/")))) else {
+            skipped += 1;
+            continue;
+        };
+        let full_b = lean11_wim::native::read_file(&view, full)?;
+        let r_b = lean11_wim::native::read_file(&view, r)?;
+        let fd = lean11_cab::psf::content(f, &p.read_range(&psf_name, f.source.offset..f.source.offset + f.source.length)?)?;
+        let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+        let res = (|| -> Result<bool> {
+            let plain = lean11_cab::sxs::plain(&full_b)?;
+            let full_b = plain.as_ref();
+            let base_b = msdelta::pa30::apply(full_b, sxs_delta(&r_b)?).map_err(|e| anyhow::anyhow!("r: {e:?}"))?;
+            let new_b = msdelta::pa30::apply(&base_b, sxs_delta(&fd)?).map_err(|e| anyhow::anyhow!("f: {e:?}"))?;
+            Ok(Sha256::digest(&new_b) == Sha256::digest(full_b))
+        })();
+        let kind_of = |e: &str| {
+            let step = if e.starts_with("r:") { "r" } else if e.starts_with("f:") { "f" } else { "?" };
+            let what = e.split_once(": ").map(|x| x.1).unwrap_or(e).split([' ', '(', '{']).next().unwrap_or("").to_string();
+            format!("{step} {what}")
+        };
+        match &res {
+            Ok(true) => *kinds.entry(format!("ok .{ext}")).or_default() += 1,
+            Ok(false) => *kinds.entry(format!("differs .{ext}")).or_default() += 1,
+            Err(e) => *kinds.entry(format!("{} .{ext}", kind_of(&format!("{e:#}")))).or_default() += 1,
+        }
+        if !matches!(res, Ok(true)) && let Some(d) = dump {
+            let c = d.join(format!("{case:05}"));
+            std::fs::create_dir_all(&c)?;
+            let plain = lean11_cab::sxs::plain(&full_b)?;
+            std::fs::write(c.join("full"), plain.as_ref())?;
+            if let Ok(base) = msdelta::pa30::apply(plain.as_ref(), sxs_delta(&r_b).unwrap_or(&r_b)) {
+                std::fs::write(c.join("base"), base)?;
+            }
+            std::fs::write(c.join("r.delta"), sxs_delta(&r_b).unwrap_or(&r_b))?;
+            std::fs::write(c.join("f.delta"), sxs_delta(&fd).unwrap_or(&fd))?;
+            std::fs::write(c.join("name.txt"), format!("{}\n{}\n", f.name, res.as_ref().err().map(|e| format!("{e:#}")).unwrap_or_else(|| "differs".into())))?;
+            case += 1;
+        }
+        match res {
+            Ok(true) => ok += 1,
+            Ok(false) => {
+                bad += 1;
+                if errors.len() < 8 {
+                    errors.push(format!("{}: result differs", f.name));
+                }
+            }
+            Err(e) => {
+                bad += 1;
+                if errors.len() < 8 {
+                    errors.push(format!("{}: {e:#}", f.name));
+                }
+            }
+        }
+        if limit > 0 && ok + bad >= limit {
+            break;
+        }
+    }
+    for e in &errors {
+        eprintln!("  {e}");
+    }
+    for (k, n) in &kinds {
+        println!("{n:>7}  {k}");
+    }
+    println!("f-deltas against the image's own version: {ok} ok, {bad} failed, {skipped} without that version or r-delta in the image");
+    let cp = match checkpoint {
+        Some(c) => {
+            let cp = lean11_cab::Package::open(c)?;
+            let (cidx, cname) = load_psf(&cp)?;
+            Some((cp, cidx, cname))
+        }
+        None => None,
+    };
+    hydrate_other_versions(&p, &idx, &psf_name, &files, &view, limit, cp.as_ref(), dump, plan.as_ref())?;
+    Ok(())
+}
+
+/// Component key of a WinSxS directory name without version and trailing hash:
+/// `amd64_name_31bf3856ad364e35_10.0.26100.1882_none_b0f6…` -> `amd64_name_31bf3856ad364e35_none`.
+fn sxs_component_key(dir: &str) -> Option<(String, String)> {
+    let parts: Vec<&str> = dir.split('_').collect();
+    if parts.len() < 6 {
+        return None;
+    }
+    let n = parts.len();
+    let version = parts[n - 3].to_string();
+    let key = format!("{}_{}", parts[..n - 3].join("_"), parts[n - 2]);
+    Some((key.to_ascii_lowercase(), version))
+}
+
+/// Second hydration phase: f-deltas of components the image does not carry in that version.
+/// Base candidates in order: r(installed file) (RTM base), the installed file itself (no r-delta),
+/// the checkpoint's f-delta applied to the RTM base, an empty source (new component/file).
+/// The f-delta's source and target hashes decide.
+#[allow(clippy::too_many_arguments)]
+fn hydrate_other_versions(
+    p: &lean11_cab::Package,
+    idx: &lean11_cab::psf::Index,
+    psf_name: &str,
+    files: &std::collections::HashMap<String, lean11_wim::native::FileEntry>,
+    view: &lean11_wim::native::WimView,
+    limit: usize,
+    checkpoint: Option<&(lean11_cab::Package, lean11_cab::psf::Index, String)>,
+    dump: Option<&std::path::Path>,
+    plan: Option<&std::collections::HashMap<String, String>>,
+) -> Result<()> {
+    let mut not_planned = 0usize;
+    if let Some(pl) = plan {
+        // planned components with payload in the package, and which of them carry no f-delta at all
+        let mut with_payload: std::collections::HashSet<String> = Default::default();
+        for f in &idx.files {
+            with_payload.insert(f.parts().0.to_ascii_lowercase());
+        }
+        let planned_payload = pl.keys().filter(|k| with_payload.contains(*k)).count();
+        println!("plan: {} components, {} with payload in the package", pl.len(), planned_payload);
+    }
+    // key -> installed component dirs (lower case)
+    let mut installed: std::collections::HashMap<String, Vec<String>> = Default::default();
+    for path in files.keys() {
+        let Some(rest) = path.strip_prefix("windows/winsxs/") else { continue };
+        let Some((dir, _)) = rest.split_once('/') else { continue };
+        if let Some((key, _)) = sxs_component_key(dir) {
+            let v = installed.entry(key).or_default();
+            if !v.iter().any(|d| d == dir) {
+                v.push(dir.to_string());
+            }
+        }
+    }
+    // (files is a HashMap: a fixed order keeps runs comparable)
+    for v in installed.values_mut() {
+        v.sort();
+    }
+    // checkpoint f-deltas by (component key, file name)
+    let mut cp_f: std::collections::HashMap<(String, String), &lean11_cab::psf::IndexedFile> = Default::default();
+    if let Some((_, cidx, _)) = checkpoint {
+        for f in &cidx.files {
+            let (comp, kind, name) = f.parts();
+            if kind == Some("f") && let Some((key, _)) = sxs_component_key(&comp.to_ascii_lowercase()) {
+                cp_f.insert((key, name.to_ascii_lowercase().replace('\\', "/")), f);
+            }
+        }
+    }
+    // n-entries (full file as delta against nothing) by (component key, file name)
+    let mut n_by_key: std::collections::HashMap<(String, String), Vec<&lean11_cab::psf::IndexedFile>> = Default::default();
+    for f in &idx.files {
+        let (comp, kind, name) = f.parts();
+        if kind == Some("n") && let Some((key, _)) = sxs_component_key(&comp.to_ascii_lowercase()) {
+            n_by_key.entry((key, name.to_ascii_lowercase().replace('\\', "/"))).or_default().push(f);
+        }
+    }
+    let n_count = n_by_key.values().map(|v| v.len()).sum::<usize>();
+    // image languages: language fields of installed component dirs
+    let mut langs: std::collections::BTreeSet<String> = Default::default();
+    for dirs in installed.values() {
+        for d in dirs {
+            let parts: Vec<&str> = d.split('_').collect();
+            if parts.len() >= 6 {
+                langs.insert(parts[parts.len() - 2].to_string());
+            }
+        }
+    }
+    println!("image languages: {langs:?}");
+    let mut kinds: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut errors: Vec<String> = Vec::new();
+    let (mut ok, mut bad, mut same) = (0usize, 0usize, 0usize);
+    let mut case = 0usize;
+    for f in &idx.files {
+        let (comp, kind, name) = f.parts();
+        if kind != Some("f") {
+            continue;
+        }
+        let comp_l = comp.to_ascii_lowercase();
+        // image paths use '/', package names '\' for subdirectories (f\amd64\tsprint.dll)
+        let name_l = name.to_ascii_lowercase().replace('\\', "/");
+        if files.contains_key(&format!("windows/winsxs/{comp_l}/{name_l}")) {
+            same += 1; // covered by phase 1
+            continue;
+        }
+        if plan.is_some_and(|pl| !pl.contains_key(&comp_l)) {
+            not_planned += 1;
+            continue;
+        }
+        let key = sxs_component_key(&comp_l).map(|k| k.0).unwrap_or_default();
+        let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+        let fd = lean11_cab::psf::content(f, &p.read_range(psf_name, f.source.offset..f.source.offset + f.source.length)?)?;
+        let fd = sxs_delta(&fd)?.to_vec();
+        // installed file + optional r-delta
+        // every installed version of the component that carries the file
+        let insts: Vec<_> = installed.get(&key).map(|dirs| {
+            dirs.iter().filter_map(|d| files.get(&format!("windows/winsxs/{d}/{name_l}")).map(|full| (full, files.get(&format!("windows/winsxs/{d}/r/{name_l}"))))).collect()
+        }).unwrap_or_default();
+        let inst = insts.first().copied();
+        let lang = comp_l.split('_').rev().nth(1).unwrap_or("").to_string();
+        let foreign_lang = !langs.contains(&lang);
+        let situation = match (installed.contains_key(&key), inst) {
+            (false, _) if foreign_lang => "component not installed, foreign language",
+            (false, _) => "component not installed",
+            (true, None) => "file not in installed version",
+            (true, Some((_, None))) => "installed without r",
+            (true, Some((_, Some(_)))) => "installed with r",
+        };
+        let mut rtm: Option<Vec<u8>> = None;
+        let mut candidates: Vec<(&str, Vec<u8>)> = Vec::new();
+        for (full, r) in &insts {
+            let full_b = lean11_wim::native::read_file(view, full)?;
+            let plain = lean11_cab::sxs::plain(&full_b)?.into_owned();
+            match r {
+                Some(r) => {
+                    let r_b = lean11_wim::native::read_file(view, r)?;
+                    if let Ok(base) = msdelta::pa30::apply(&plain, sxs_delta(&r_b)?) {
+                        rtm.get_or_insert_with(|| base.clone());
+                        candidates.push(("rtm", base));
+                    }
+                }
+                None => {
+                    rtm.get_or_insert_with(|| plain.clone());
+                    candidates.push(("installed", plain));
+                }
+            }
+        }
+        if let Some((cp, _, cname)) = checkpoint
+            && let Some(cf) = cp_f.get(&(key.clone(), name_l.clone()))
+        {
+            let cd = lean11_cab::psf::content(cf, &cp.read_range(cname, cf.source.offset..cf.source.offset + cf.source.length)?)?;
+            let empty: Vec<u8> = Vec::new();
+            let start = rtm.as_ref().unwrap_or(&empty);
+            match msdelta::pa30::apply(start, sxs_delta(&cd)?) {
+                Ok(mid) => candidates.push((if rtm.is_some() { "checkpoint" } else { "checkpoint from empty" }, mid)),
+                Err(e) => {
+                    *kinds.entry(format!("checkpoint f fails [{situation}]: {}", format!("{e:?}").split([' ', '(', '{']).next().unwrap_or(""))).or_default() += 1;
+                }
+            }
+        } else if checkpoint.is_some() && rtm.is_none() {
+            *kinds.entry(format!("no checkpoint f [{situation}]")).or_default() += 1;
+        }
+        candidates.push(("empty", Vec::new()));
+        // full file of another version of this component (n-entry): the base of post-RTM components
+        if let Some(nfs) = n_by_key.get(&(key.clone(), name_l.clone())) {
+            for nf in nfs {
+                let nd = lean11_cab::psf::content(nf, &p.read_range(psf_name, nf.source.offset..nf.source.offset + nf.source.length)?)?;
+                if let Ok(full) = msdelta::pa30::apply(&[], sxs_delta(&nd)?) {
+                    candidates.push(("n-entry", full));
+                }
+            }
+        }
+        let mut outcome: Result<&str, String> = Err("no base".into());
+        let mut last_err = String::new();
+        for (label, base) in &candidates {
+            match msdelta::pa30::apply(base, &fd) {
+                Ok(_) => {
+                    outcome = Ok(label);
+                    break;
+                }
+                Err(msdelta::Error::SourceHashMismatch { .. }) => last_err = "SourceHashMismatch".into(),
+                Err(e) => {
+                    last_err = format!("{e:?}").split([' ', '(', '{']).next().unwrap_or("").to_string();
+                    // the source matched but the decode failed: keep the case
+                    if let Some(d) = dump {
+                        let c = d.join(format!("p2-{case:05}"));
+                        std::fs::create_dir_all(&c)?;
+                        std::fs::write(c.join("base"), base)?;
+                        std::fs::write(c.join("f.delta"), &fd)?;
+                        std::fs::write(c.join("name.txt"), format!("{}\n{label}: {e:?}\n", f.name))?;
+                        case += 1;
+                    }
+                    break;
+                }
+            }
+        }
+        match outcome {
+            Ok(label) => {
+                ok += 1;
+                *kinds.entry(format!("ok [{situation}] base={label}")).or_default() += 1;
+            }
+            Err(_) => {
+                bad += 1;
+                *kinds.entry(format!("FAIL [{situation}] {last_err} .{ext}")).or_default() += 1;
+                if errors.len() < 8 || situation.starts_with("installed") || (situation == "file not in installed version" && errors.len() < 40) {
+                    let dirs = installed.get(&key).map(|v| v.join(",")).unwrap_or_default();
+                    errors.push(format!("[{situation}] {}: {last_err} installed={dirs}", f.name));
+                }
+            }
+        }
+        if limit > 0 && ok + bad >= limit {
+            break;
+        }
+    }
+    for e in &errors {
+        eprintln!("  {e}");
+    }
+    for (k, n) in &kinds {
+        println!("{n:>7}  {k}");
+    }
+    println!("phase 2 (f-deltas without the same version in the image): {ok} ok, {bad} failed; {same} same version (phase 1); {not_planned} of components not planned; package has {n_count} n-entries");
+    Ok(())
+}
+
+fn updates_cmd(cmd: UpdatesCmd) -> Result<()> {
+    let line_arch = |build: &str, arch: &Option<String>| -> Result<(u32, lean11_updates::Arch)> {
+        let line = lean11_updates::build_line(build).ok_or_else(|| anyhow::anyhow!("{build} is no Windows build (e.g. 26300 or 10.0.26300.9457)"))?;
+        let arch = arch.as_deref().map(lean11_updates::Arch::parse).transpose()?.unwrap_or(lean11_updates::Arch::X64);
+        Ok((line, arch))
+    };
+    match cmd {
+        UpdatesCmd::List { build, arch, json } => {
+            let (line, arch) = line_arch(&build, &arch)?;
+            if json {
+                let set = lean11_updates::resolve(line, arch, &mut |m| eprintln!("{m}"))?;
+                println!("{}", serde_json::to_string_pretty(&set)?);
+                return Ok(());
+            }
+            let p = lean11_updates::preview(line, arch, &|_| true, &mut |m| eprintln!("{m}"))?;
+            for l in p.lines() {
+                println!("{l}");
+            }
+            let set = &p.set;
+            for f in &set.files {
+                println!("  {:<10} {}  {}", f.kb, f.date, f.file_name);
+            }
+            for n in &set.notes {
+                println!("note: {n}");
+            }
+            Ok(())
+        }
+        UpdatesCmd::Download { build, arch } => {
+            let (line, arch) = line_arch(&build, &arch)?;
+            let mut last = std::time::Instant::now();
+            let (set, dir) = lean11_updates::fetch(
+                line,
+                arch,
+                &|_| true,
+                &mut |m| eprintln!("{m}"),
+                &mut |name, done, total| {
+                    if last.elapsed().as_secs() >= 5 || total == Some(done) {
+                        last = std::time::Instant::now();
+                        match total {
+                            Some(t) if t > 0 => eprintln!("   {name}: {} of {} MiB ({} %)", done >> 20, t >> 20, done * 100 / t),
+                            _ => eprintln!("   {name}: {} MiB", done >> 20),
+                        }
+                    }
+                },
+                None,
+            )?;
+            println!("{} ({} files, {} MiB) for build {}", dir.display(), set.files.len(), set.total_size(&dir) >> 20, set.target_build);
+            Ok(())
+        }
+    }
 }
 
 fn software_cmd(cmd: SoftwareCmd) -> Result<()> {

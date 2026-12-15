@@ -36,6 +36,12 @@ pub struct Workspace {
     writable: bool,
     /// (length, mtime, inode) of the WIM when it was extracted: commits of stale workspaces are refused
     source_id: (u64, i64, u64),
+    /// explicit security descriptors of entries (lower-case relative path with `/`), see `set_security`
+    security: HashMap<String, Vec<u8>>,
+    /// SDDL descriptors resolved against a folder's final descriptor, see `set_security_sddl`
+    security_sddl: HashMap<String, (String, String)>,
+    /// WINDOWS/VERSION/SPBUILD to write instead of the registry's UBR, see `set_service_pack_build`
+    spbuild: Option<u32>,
 }
 
 fn file_id(p: &Path) -> Result<(u64, i64, u64)> {
@@ -77,7 +83,52 @@ impl Workspace {
                 return Err(e);
             }
         };
-        Ok(Workspace { dir: dir.to_path_buf(), wim: wim.to_path_buf(), index, state: Some(state), writable, source_id })
+        Ok(Workspace { dir: dir.to_path_buf(), wim: wim.to_path_buf(), index, state: Some(state), writable, source_id, security: HashMap::new(), security_sddl: HashMap::new(), spbuild: None })
+    }
+
+    /// Gives the entry `rel` (`/` separators, any case) this self-relative security descriptor on commit
+    /// (new and existing entries; a hard link group takes it for all its names). Entries created
+    /// without one inherit from their folder (crate::filesd::inherit).
+    pub fn set_security(&mut self, rel: &str, sd: Vec<u8>) {
+        self.security.insert(rel.replace('\\', "/").trim_start_matches('/').to_lowercase(), sd);
+    }
+
+    /// Gives the entry `rel` the descriptor of `sddl` as created in the folder `parent` (relative path):
+    /// its inheritable ACEs join an unprotected DACL/SACL (crate::filesd::from_sddl with the folder's
+    /// final descriptor). Wins over `set_security` for the same entry.
+    pub fn set_security_sddl(&mut self, rel: &str, sddl: &str, parent: &str) {
+        let k = |r: &str| r.replace('\\', "/").trim_start_matches('/').trim_end_matches('/').to_lowercase();
+        self.security_sddl.insert(k(rel), (sddl.to_string(), k(parent)));
+    }
+
+    /// Security descriptor of the entry `rel` (`/` or `\\` separators, any case) as extracted, before
+    /// any change of this workspace; None when the image has no such entry or it has none.
+    pub fn original_security(&self, rel: &str) -> Result<Option<Vec<u8>>> {
+        let state = self.state.as_ref().ok_or_else(|| anyhow!("workspace already closed"))?;
+        let meta = Metadata::parse(&state.metadata).map_err(pe)?;
+        let om = OwnedMetadata::from_metadata(&meta).map_err(pe)?;
+        let mut n = 0usize;
+        for part in rel.split(['/', '\\']).filter(|p| !p.is_empty()) {
+            let want = part.to_lowercase();
+            let mut next = None;
+            for &c in &om.nodes[n].children {
+                if wim_name(&om.nodes[c].name)?.to_lowercase() == want {
+                    next = Some(c);
+                    break;
+                }
+            }
+            match next {
+                Some(c) => n = c,
+                None => return Ok(None),
+            }
+        }
+        Ok(om.security_descriptors.get(om.nodes[n].security_id as usize).cloned())
+    }
+
+    /// The image revision (WINDOWS/VERSION/SPBUILD) to record on commit. Without it the registry's UBR is
+    /// taken; WinPE images (WinRE, boot.wim) keep UBR 1 and take the revision of their Safe OS update.
+    pub fn set_service_pack_build(&mut self, rev: u32) {
+        self.spbuild = Some(rev);
     }
 
     /// Path of a file inside the image, `rel` with `/` separators.
@@ -94,7 +145,7 @@ impl Workspace {
             bail!("{} changed after this workspace was extracted; the commit is refused", self.wim.display());
         }
         let state = self.state.take().ok_or_else(|| anyhow!("workspace already closed"))?;
-        commit_image(&self.wim, self.index, &self.dir, &state, log)?;
+        commit_image(&self.wim, self.index, &self.dir, &state, &self.security, &self.security_sddl, self.spbuild, log)?;
         remove_dir(&self.dir, log)
     }
 
@@ -218,6 +269,57 @@ struct Walk<'a> {
     ino: HashMap<usize, (u64, u64)>,
     new_nodes: usize,
     deleted: usize,
+    root: &'a Path,
+    /// explicit descriptors (lower-case relative path)
+    plan: &'a HashMap<String, Vec<u8>>,
+    /// descriptor bytes → security id
+    sd_ids: HashMap<Vec<u8>, u32>,
+    /// nodes that got an explicit descriptor
+    explicit: HashSet<usize>,
+}
+
+const ATTR_NOT_CONTENT_INDEXED: u32 = 0x2000;
+
+impl Walk<'_> {
+    fn intern(&mut self, sd: Vec<u8>) -> u32 {
+        if let Some(&id) = self.sd_ids.get(&sd) {
+            return id;
+        }
+        let id = self.om.security_descriptors.len() as u32;
+        self.om.security_descriptors.push(sd.clone());
+        self.sd_ids.insert(sd, id);
+        id
+    }
+
+    fn rel_key(&self, p: &Path) -> String {
+        p.strip_prefix(self.root).unwrap_or(p).to_string_lossy().replace('\\', "/").to_lowercase()
+    }
+
+    /// Security id of a new entry under `parent`: the explicit descriptor, else inherited.
+    fn new_sd(&mut self, parent: usize, idx: usize, p: &Path, dir: bool) -> Result<u32> {
+        if let Some(sd) = self.plan.get(&self.rel_key(p)).cloned() {
+            self.explicit.insert(idx);
+            return Ok(self.intern(sd));
+        }
+        let pid = self.om.nodes[parent].security_id;
+        match self.om.security_descriptors.get(pid as usize) {
+            Some(psd) => {
+                let sd = crate::filesd::inherit(psd, dir).with_context(|| format!("security descriptor of the folder of {}", p.display()))?;
+                Ok(self.intern(sd))
+            }
+            // (a folder without descriptor: the new entry has none either)
+            None => Ok(pid),
+        }
+    }
+
+    /// An existing entry with an explicit descriptor.
+    fn existing_sd(&mut self, node: usize, p: &Path) {
+        if let Some(sd) = self.plan.get(&self.rel_key(p)).cloned() {
+            self.explicit.insert(node);
+            let id = self.intern(sd);
+            self.om.nodes[node].security_id = id;
+        }
+    }
 }
 
 impl Walk<'_> {
@@ -244,6 +346,7 @@ impl Walk<'_> {
         }
         let mut children = Vec::with_capacity(entries.len());
         let mut kept = 0;
+        let mut added = 0usize;
         for (name, md) in entries {
             let p = path.join(&name);
             let ft = md.file_type();
@@ -267,11 +370,13 @@ impl Walk<'_> {
                 Some((c, NodeKind::Dir)) if ft.is_dir() => {
                     kept += 1;
                     children.push(c);
+                    self.existing_sd(c, &p);
                     self.dir(c, &p)?;
                 }
                 Some((c, NodeKind::File)) if ft.is_file() => {
                     kept += 1;
                     children.push(c);
+                    self.existing_sd(c, &p);
                     let s = &self.state.nodes[c];
                     self.ino.insert(c, (st.dev, st.ino));
                     if (st.dev, st.ino) != (s.dev, s.ino) || md.len() != s.size || st.mtime_ns != s.mtime_ns || st.ctime_ns != s.ctime_ns {
@@ -279,15 +384,18 @@ impl Walk<'_> {
                     }
                 }
                 _ => {
-                    let mut d = OwnedDentry::new(utf16(&name), if ft.is_dir() { ATTR_DIRECTORY } else { ATTR_ARCHIVE });
-                    d.security_id = self.om.nodes[node].security_id;
+                    // (folders pass "not content indexed" on to new entries, like NTFS)
+                    let nci = self.om.nodes[node].attributes & ATTR_NOT_CONTENT_INDEXED;
+                    let mut d = OwnedDentry::new(utf16(&name), nci | if ft.is_dir() { ATTR_DIRECTORY } else { ATTR_ARCHIVE });
+                    let idx = self.om.nodes.len();
+                    d.security_id = self.new_sd(node, idx, &p, ft.is_dir())?;
                     let t = filetime(st.mtime_ns.div_euclid(1_000_000_000), st.mtime_ns.rem_euclid(1_000_000_000));
                     d.creation_time = t;
                     d.last_write_time = t;
                     d.last_access_time = t;
-                    let idx = self.om.nodes.len();
                     self.om.nodes.push(d);
                     self.new_nodes += 1;
+                    added += 1;
                     children.push(idx);
                     if ft.is_dir() {
                         self.dir(idx, &p)?;
@@ -299,6 +407,18 @@ impl Walk<'_> {
             }
         }
         self.deleted += before - kept;
+        // an existing folder whose entries were added or removed gets the edit's time as its last
+        // write time, like NTFS: Cryptographic Services compares CatRoot's time with catroot2's
+        // catalog database and only syncs the catalogs an update added when the folder is newer
+        // (24H2 RTM image: CatRoot stayed older than catdb, no sync, system files without
+        // publisher, UserOOBEBroker elevation prompt)
+        if node < self.n0 && (added > 0 || kept < before) {
+            let st = crate::platform::stat(path).with_context(|| format!("cannot inspect {}", path.display()))?;
+            let t = filetime(st.mtime_ns.div_euclid(1_000_000_000), st.mtime_ns.rem_euclid(1_000_000_000));
+            if t > self.om.nodes[node].last_write_time {
+                self.om.nodes[node].last_write_time = t;
+            }
+        }
         self.om.nodes[node].children = children;
         Ok(())
     }
@@ -312,12 +432,22 @@ fn hash_file(p: &Path) -> Result<([u8; 20], u64)> {
 }
 
 /// Rebuilds image `index` of `wim_path` from the edited directory.
-pub fn commit_image(wim_path: &Path, index: u32, dir: &Path, state: &Extracted, log: Log) -> Result<()> {
+pub fn commit_image(
+    wim_path: &Path,
+    index: u32,
+    dir: &Path,
+    state: &Extracted,
+    plan: &HashMap<String, Vec<u8>>,
+    sddl_plan: &HashMap<String, (String, String)>,
+    spbuild: Option<u32>,
+    log: Log,
+) -> Result<()> {
     let src = Wim::open(wim_path)?;
     let meta = Metadata::parse(&state.metadata).map_err(pe)?;
     let om = OwnedMetadata::from_metadata(&meta).map_err(pe)?;
     let n0 = om.nodes.len();
-    let mut w = Walk { state, om, n0, todo: Vec::new(), ino: HashMap::new(), new_nodes: 0, deleted: 0 };
+    let sd_ids = om.security_descriptors.iter().enumerate().map(|(i, sd)| (sd.clone(), i as u32)).collect();
+    let mut w = Walk { state, om, n0, todo: Vec::new(), ino: HashMap::new(), new_nodes: 0, deleted: 0, root: dir, plan, sd_ids, explicit: HashSet::new() };
     w.dir(0, dir)?;
     log(&format!("Commit: {} changed or new files, {} new entries, {} entries removed", w.todo.len(), w.new_nodes, w.deleted));
 
@@ -338,11 +468,53 @@ pub fn commit_image(wim_path: &Path, index: u32, dir: &Path, state: &Extracted, 
         }
     });
     let mut new_blobs: HashMap<[u8; 20], (PathBuf, u64)> = HashMap::new();
+    // descriptors relative to a folder: resolved now that every folder has its final descriptor
+    if !sddl_plan.is_empty() {
+        let mut want: HashSet<&str> = HashSet::new();
+        for (k, (_, p)) in sddl_plan {
+            want.insert(k.as_str());
+            want.insert(p.as_str());
+        }
+        let mut idx: HashMap<String, usize> = HashMap::new();
+        let mut stack: Vec<(usize, String)> = vec![(0, String::new())];
+        while let Some((n, path)) = stack.pop() {
+            if want.contains(path.as_str()) {
+                idx.insert(path.clone(), n);
+            }
+            for &c in &w.om.nodes[n].children {
+                let name = wim_name(&w.om.nodes[c].name)?.to_lowercase();
+                let p = if path.is_empty() { name } else { format!("{path}/{name}") };
+                // (only folders on the way to a wanted path are walked further below)
+                stack.push((c, p));
+            }
+        }
+        let mut n_ok = 0usize;
+        for (k, (sddl, p)) in sddl_plan {
+            let (Some(&node), Some(&parent)) = (idx.get(k), idx.get(p)) else { continue };
+            let psd = w.om.security_descriptors.get(w.om.nodes[parent].security_id as usize).cloned();
+            let isdir = w.om.nodes[node].attributes & ATTR_DIRECTORY != 0;
+            let sd = crate::filesd::from_sddl(sddl, isdir, psd.as_deref()).with_context(|| format!("security descriptor of {k}"))?;
+            let id = w.intern(sd);
+            w.om.nodes[node].security_id = id;
+            w.explicit.insert(node);
+            n_ok += 1;
+        }
+        if n_ok < sddl_plan.len() {
+            log(&format!("Commit: {} folder-relative security descriptors for paths that are not in the image", sddl_plan.len() - n_ok));
+        }
+    }
+    let explicit = std::mem::take(&mut w.explicit);
+    // original files whose content changed (a new hard link alone changes ctime, not content)
+    let mut changed: HashSet<usize> = HashSet::new();
+    if explicit.len() < plan.len() {
+        log(&format!("Commit: {} explicit security descriptors for paths that are not in the image", plan.len() - explicit.len()));
+    }
     let mut om = w.om;
     for ((node, p), r) in w.todo.iter().zip(hashes.into_inner().unwrap()) {
         let (hash, size) = r.ok_or_else(|| anyhow!("{} was not hashed", p.display()))??;
         let d = &mut om.nodes[*node];
         if *node < n0 && d.main_hash != hash {
+            changed.insert(*node);
             let st = crate::platform::stat(p)?;
             d.last_write_time = filetime(st.mtime_ns.div_euclid(1_000_000_000), st.mtime_ns.rem_euclid(1_000_000_000));
         }
@@ -377,12 +549,25 @@ pub fn commit_image(wim_path: &Path, index: u32, dir: &Path, state: &Extracted, 
             0
         };
         let r = om.nodes[rep].clone();
+        // one descriptor per link group: an explicit one wins
+        // a new name of an unchanged existing file (a hard link added to it) keeps that file's
+        // descriptor; otherwise an explicit one wins
+        let unchanged = g.iter().copied().find(|n| *n < n0 && !changed.contains(n));
+        let mut ex = g.iter().filter(|n| explicit.contains(n)).map(|&n| om.nodes[n].security_id);
+        let sd = match unchanged {
+            Some(u) => om.nodes[u].security_id,
+            None => ex.next().unwrap_or(r.security_id),
+        };
+        if unchanged.is_none() && ex.any(|x| x != sd) {
+            bail!("hard links of one file got different security descriptors (first name: {})", wim_name(&om.nodes[rep].name).unwrap_or_default());
+        }
         for &n in g {
+            om.nodes[n].security_id = sd;
             let d = &mut om.nodes[n];
             d.inode_union = id;
             if n != rep {
                 d.attributes = r.attributes;
-                d.security_id = r.security_id;
+                d.security_id = sd;
                 d.creation_time = r.creation_time;
                 d.last_access_time = r.last_access_time;
                 d.last_write_time = r.last_write_time;
@@ -451,6 +636,27 @@ pub fn commit_image(wim_path: &Path, index: u32, dir: &Path, state: &Extracted, 
         ("LASTMODIFICATIONTIME/LOWPART", format!("0x{:08X}", now & 0xFFFF_FFFF)),
     ] {
         xml.set_property(index as i32, k, Some(&v)).map_err(pe)?;
+    }
+    // the Windows version as the image's registry has it (wimgapi reads it at capture: an
+    // integrated update raises the revision, WINDOWS/VERSION/SPBUILD)
+    if let Some(sw) = crate::resolve_ci(dir, "Windows/System32/config/SOFTWARE")
+        && let Ok(h) = lean11_hive::Hive::open(&sw, false)
+    {
+        let cv = "Microsoft\\Windows NT\\CurrentVersion";
+        let build = h.get(cv, "CurrentBuildNumber").ok().flatten().and_then(|d| d.as_string());
+        let ubr = h.get(cv, "UBR").ok().flatten().and_then(|d| d.as_dword());
+        if let (Some(b), Some(u)) = (build, ubr) {
+            let u = spbuild.unwrap_or(u);
+            for (k, v) in [("WINDOWS/VERSION/BUILD", b.trim_end_matches('\0').to_string()), ("WINDOWS/VERSION/SPBUILD", u.to_string())] {
+                let old = xml.get_property(index as i32, k).map(str::to_owned).unwrap_or_default();
+                // a revision is never lowered (WinPE images keep UBR 1 below their real revision)
+                let lower = k.ends_with("SPBUILD") && spbuild.is_none() && old.parse::<u32>().is_ok_and(|o| u < o);
+                if !old.is_empty() && old != v && !lower {
+                    log(&format!("Image version: {k} {old} -> {v}"));
+                    xml.set_property(index as i32, k, Some(&v)).map_err(pe)?;
+                }
+            }
+        }
     }
 
     let tmp = commit_tmp(wim_path);

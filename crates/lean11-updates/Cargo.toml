@@ -1,0 +1,16 @@
+[package]
+name = "lean11-updates"
+description = "Finds and downloads the current Windows 11 updates from Microsoft (Update Catalog, release information)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hex.workspace = true
+regex.workspace = true
+log.workspace = true
+ureq.workspace = true
+lean11-msdl = { path = "../lean11-msdl" }

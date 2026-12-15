@@ -46,6 +46,9 @@ pub struct Template {
     pub remove_redundant_data: bool,
     #[serde(default)]
     pub turbo: bool,
+    /// Integrate the current cumulative update.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub updates: bool,
     #[serde(default)]
     pub ssh_authorized_key: Option<String>,
     #[serde(default)]
@@ -83,6 +86,7 @@ impl Template {
             omit_sxs: r.omit_sxs,
             remove_redundant_data: r.remove_redundant_data,
             turbo: r.turbo,
+            updates: r.updates,
             ssh_authorized_key: r.ssh_authorized_key.clone(),
             label: r.label.clone(),
             core_acknowledged: r.core_acknowledged,
@@ -144,6 +148,7 @@ impl Template {
         r.omit_sxs = self.omit_sxs;
         r.remove_redundant_data = self.remove_redundant_data;
         r.turbo = self.turbo;
+        r.updates = self.updates;
         r.ssh_authorized_key = self.ssh_authorized_key.clone();
         r.label = self.label.clone();
         r.core_acknowledged = self.core_acknowledged;

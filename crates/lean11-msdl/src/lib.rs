@@ -385,6 +385,22 @@ pub fn download_cancellable(
     progress: Progress,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(PathBuf, String)> {
+    let check_file = |p: &Path| validate_iso_file(p).context("the download is not an ISO");
+    fetch_cancellable(&media.url, media.sha256.as_deref(), &validate_iso_url, Some(&check_file), dest, progress, cancel)
+}
+
+/// Resumable download of a file from Microsoft: `check_url` vets the link and every redirect hop,
+/// `check_file` the finished file before the SHA-256 (when given) is compared. A `.part` file next to
+/// `dest` resumes while its strong ETag still matches. Returns the final path and its SHA-256.
+pub fn fetch_cancellable(
+    url: &str,
+    sha256: Option<&str>,
+    check_url: &dyn Fn(&str) -> Result<()>,
+    check_file: Option<&dyn Fn(&Path) -> Result<()>>,
+    dest: &Path,
+    progress: Progress,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(PathBuf, String)> {
     let cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst));
     if dest.exists() {
         bail!("{} already exists", dest.display());
@@ -392,8 +408,9 @@ pub fn download_cancellable(
     if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
-    let part = dest.with_extension("iso.part");
-    let meta_path = dest.with_extension("iso.part.json");
+    let name = dest.file_name().ok_or_else(|| anyhow!("{} names no file", dest.display()))?.to_string_lossy().into_owned();
+    let part = dest.with_file_name(format!("{name}.part"));
+    let meta_path = dest.with_file_name(format!("{name}.part.json"));
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(30)))
         .timeout_recv_body(None)
@@ -414,10 +431,10 @@ pub fn download_cancellable(
     loop {
         let result = (|| -> Result<bool> {
             // follow redirects by hand so every hop is checked
-            let mut url = media.url.clone();
+            let mut url = url.to_string();
             let mut resp = None;
             for _ in 0..10 {
-                validate_iso_url(&url)?;
+                check_url(&url)?;
                 let mut req = agent.get(&url);
                 if done > 0 {
                     req = req.header("Range", &format!("bytes={done}-"));
@@ -428,7 +445,14 @@ pub fn download_cancellable(
                 let r = req.call()?;
                 if matches!(r.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
                     let loc = r.headers().get("location").and_then(|h| h.to_str().ok()).ok_or_else(|| anyhow!("redirect without a location"))?;
-                    url = if loc.starts_with("https://") { loc.to_string() } else { bail!("redirect to a non-https location") };
+                    // a relative location stays on the same host
+                    url = if loc.starts_with("https://") {
+                        loc.to_string()
+                    } else if loc.starts_with('/') && !loc.starts_with("//") {
+                        format!("https://{}{loc}", host_of(&url).ok_or_else(|| anyhow!("redirect from a non-https location"))?)
+                    } else {
+                        bail!("redirect to a non-https location")
+                    };
                     continue;
                 }
                 resp = Some((r, url.clone()));
@@ -437,7 +461,10 @@ pub fn download_cancellable(
             let (mut resp, final_url) = resp.ok_or_else(|| anyhow!("too many redirects"))?;
             let status = resp.status().as_u16();
             let etag = resp.headers().get("etag").and_then(|h| h.to_str().ok()).map(str::to_string);
-            let mut file = OpenOptions::new().create(true).append(true).open(&part)?;
+            // (write, not append: a Windows append handle lacks FILE_WRITE_DATA, so set_len for a full
+            // 200 answer failed with "access denied", os error 5; the resume point is the file's end)
+            let mut file = OpenOptions::new().create(true).write(true).truncate(false).open(&part)?;
+            file.seek(SeekFrom::End(0))?;
             // some CDNs ignore If-Range: a partial response must carry the saved strong ETag and length
             let range_total = resp
                 .headers()
@@ -468,7 +495,7 @@ pub fn download_cancellable(
                 }
                 416 if total == Some(done) => return Ok(true),
                 403 | 410 => bail!("the download link expired; resolve a new one"),
-                s => bail!("ISO download answered HTTP {s}"),
+                s => bail!("the download answered HTTP {s}"),
             }
             if let Some(len) = resp.headers().get("content-length").and_then(|h| h.to_str().ok()?.parse::<u64>().ok()) {
                 total = Some(done + len);
@@ -515,9 +542,11 @@ pub fn download_cancellable(
             Err(e) => return Err(e.context(format!("partial file kept at {}", part.display()))),
         }
     }
-    validate_iso_file(&part).with_context(|| format!("the download is not an ISO (kept {})", part.display()))?;
+    if let Some(check) = check_file {
+        check(&part).with_context(|| format!("kept {}", part.display()))?;
+    }
     let hash = sha256_file(&part, progress)?;
-    if let Some(expected) = &media.sha256
+    if let Some(expected) = sha256
         && !expected.eq_ignore_ascii_case(&hash)
     {
         bail!("SHA-256 mismatch: expected {expected}, got {hash} (kept {})", part.display());

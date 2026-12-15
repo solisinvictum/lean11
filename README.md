@@ -94,6 +94,11 @@ Or build it yourself, see [Build from source](#build-from-source).
 On Windows, `lean11.exe` needs no installer and no administrator rights. Run it in Windows Terminal or
 PowerShell (`lean11.exe tui`, `lean11.exe build …`). The working folder must be on NTFS (hard links); Defender
 scans the extracted image, so a build takes about twice as long as on Linux (about 35 min for Lean in a VM).
+With updates integrated this gets much worse, because every component of the update is extracted and scanned:
+excluding the working folder from Defender (Windows Security, Virus & threat protection, Exclusions, or
+`Add-MpPreference -ExclusionPath <folder>` as administrator) is strongly recommended. Measured 04.12.2026 in a
+VM with 8 cores and 16 GB: a 26H2 build with updates took 3.8 h with the exclusion and 12.4 h without it
+(the update step alone 2.8 h instead of 10.5 h). Remove the exclusion afterwards (`Remove-MpPreference`).
 Verified 26.10.2026: built on Windows 11 26H2, the ISO installs and passes all 232 checks of its privacy settings.
 
 lean11 is one self-contained binary: WIM/ESD reading, extraction and writing (`lean11-wim`, with wimlib's
@@ -136,6 +141,31 @@ and keep the image serviceable; `remove-winre` and `trim-winsxs` are irreversibl
 (in the TUI a confirmation). Both switch setup to the legacy installer: the current one needs the recovery image
 and fails without it. Example, only Defender off:
 `lean11 build Win11.iso --mode lean --enable disable-defender --out lean11-nodefender.iso`.
+
+### Updates
+
+`--updates` (in the TUI: Settings, "Integrate current updates") builds the current Windows updates into the image, so a
+fresh install starts patched instead of downloading the month's cumulative update first. x64 images only.
+
+```sh
+lean11 updates list 26300                    # what the current update set of a build line is
+lean11 build Win11.iso --mode lean --updates --out lean11-updated.iso
+```
+
+lean11 downloads the set from Microsoft (Update Catalog, SHA-256 verified, cached for the next build) and shows
+what it integrates before it starts:
+- the newest cumulative update with its servicing stack, and the checkpoint update it builds on,
+- the .NET Framework cumulative update,
+- Microsoft Defender platform, engine and signatures, the Malicious Software Removal Tool and the Windows Security
+  app (left out when Defender is disabled),
+- the Safe OS dynamic update for the recovery environment (left out without WinRE) and the Setup dynamic update for
+  the installer.
+
+The update servicing is a native reimplementation of what DISM does offline (CBS, component store, hives, FileMaps,
+advanced installers). It is checked against DISM itself: for 24H2, 25H2 and 26H2 the serviced images equal DISM's
+result file for file and value for value (registry hives, component store, WMI repository), apart from values DISM
+itself varies between runs (times, session ids, random GUIDs). Installed test VMs pass `sfc /scannow`,
+`DISM /ScanHealth` and Windows Update.
 
 ### Setup questions
 
@@ -315,5 +345,6 @@ license.
 
 Included third-party code keeps its own license: the XPRESS, LZX and LZMS compressors in `crates/lean11-codecs`
 are translated from wimlib (LGPL-2.1-or-later and MIT, see that crate's README); the MSDelta decoder comes from
-[msdelta](https://github.com/jlevere/msdelta) (MIT OR Apache-2.0). lean11 is not affiliated with Microsoft;
+[msdelta](https://github.com/jlevere/msdelta) (MIT OR Apache-2.0), included with lean11's changes in
+`vendor/msdelta` (see `LEAN11-PATCH.md` there). lean11 is not affiliated with Microsoft;
 Windows is a trademark of Microsoft Corporation.

@@ -1,9 +1,10 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+exclude = ["vendor"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 rust-version = "1.96"
@@ -28,13 +29,16 @@ wim-format = "0.1.1"
 ms-compress = { version = "0.2.1", default-features = false, features = ["std", "xpress", "lzx", "lzms"] }
 sha1 = "0.10"
 libc = "0.2"
+# local time of the servicing run (DtcInstall.log lines of the MSDTC advanced installer)
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # winget catalog: source2.msix (zip) with a SQLite index, YAML manifests, MSZIP-compressed data
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 rusqlite = { version = "0.41", features = ["bundled"] }
 yaml_serde = "0.10"
 miniz_oxide = "0.9"
-# Pure-Rust MSDelta (DCM/PA30 WinSxS manifests); not on crates.io, pinned to a commit of github.com/jlevere/msdelta
-msdelta = { git = "https://github.com/jlevere/msdelta.git", rev = "fb5ab88843e854f3fd32d553984d8685ae643913", default-features = false, features = ["winsxs"] }
+# Pure-Rust MSDelta (DCM/PA30 WinSxS manifests); not on crates.io. github.com/jlevere/msdelta with
+# the LCU apply fixes and Windows-identical encoders (#13), vendored (vendor/msdelta/LEAN11-PATCH.md).
+msdelta = { path = "vendor/msdelta", default-features = false, features = ["winsxs"] }
 lean11-core = { path = "crates/lean11-core" }
 lean11-msdl = { path = "crates/lean11-msdl" }
 lean11-iso = { path = "crates/lean11-iso" }
@@ -42,6 +46,12 @@ lean11-hive = { path = "crates/lean11-hive" }
 lean11-wim = { path = "crates/lean11-wim" }
 lean11-codecs = { path = "crates/lean11-codecs" }
 lean11-usb = { path = "crates/lean11-usb" }
+lean11-updates = { path = "crates/lean11-updates" }
+lean11-cab = { path = "crates/lean11-cab" }
 
 [profile.release]
 lto = "thin"
+
+# cab 0.6.0 with a public folder reader (vendor/cab/LEAN11-PATCH.md)
+[patch.crates-io]
+cab = { path = "vendor/cab" }

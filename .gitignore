@@ -8,3 +8,4 @@
 /reference
 *.wim
 dist/
+__pycache__/

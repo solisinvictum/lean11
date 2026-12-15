@@ -11,6 +11,7 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, anyhow, bail};
 
+pub mod filesd;
 pub mod native;
 pub mod platform;
 pub mod split;
@@ -321,8 +322,11 @@ pub fn export(src: &Path, index: u32, dest: &Path, compression: Compression, log
     run(&args, log).map(|_| ())
 }
 
-/// Exports every image of `src` to a fresh `dest` (rebuild without leftover data).
+/// Exports every image of `src` to a fresh `dest` (rebuild without leftover data; the boot index is kept).
 pub fn export_all(src: &Path, dest: &Path, compression: Compression, log: Log) -> Result<()> {
+    if native() {
+        return write::export_images(src, &[], dest, compression, log);
+    }
     let mut args = os!["export", src.as_os_str(), "all", dest.as_os_str()];
     let comp = compression.args();
     args.extend(comp.iter().map(std::ffi::OsStr::new));
@@ -424,6 +428,45 @@ impl Mount {
     }
 
     /// Writes the changes into the WIM and releases the directory.
+    /// Explicit security descriptor of an entry for the commit (native workspace only; the FUSE
+    /// fallback keeps wimlib's behaviour and returns false).
+    pub fn set_security(&mut self, rel: &str, sd: Vec<u8>) -> bool {
+        match &mut self.inner {
+            MountKind::Native(w) => {
+                w.set_security(rel, sd);
+                true
+            }
+            MountKind::Fuse(_) => false,
+        }
+    }
+
+    /// Folder-relative SDDL descriptor of an entry (native workspace only), see
+    /// `Workspace::set_security_sddl`.
+    pub fn set_security_sddl(&mut self, rel: &str, sddl: &str, parent: &str) -> bool {
+        match &mut self.inner {
+            MountKind::Native(w) => {
+                w.set_security_sddl(rel, sddl, parent);
+                true
+            }
+            MountKind::Fuse(_) => false,
+        }
+    }
+
+    /// Image revision to record on commit (native workspace only), see `Workspace::set_service_pack_build`.
+    pub fn set_service_pack_build(&mut self, rev: u32) {
+        if let MountKind::Native(w) = &mut self.inner {
+            w.set_service_pack_build(rev);
+        }
+    }
+
+    /// Security descriptor of an entry as extracted (native workspace only; None with FUSE).
+    pub fn original_security(&self, rel: &str) -> Result<Option<Vec<u8>>> {
+        match &self.inner {
+            MountKind::Native(w) => w.original_security(rel),
+            MountKind::Fuse(_) => Ok(None),
+        }
+    }
+
     pub fn commit(self, log: Log) -> Result<()> {
         match self.inner {
             MountKind::Native(w) => w.commit(log),

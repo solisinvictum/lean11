@@ -1,0 +1,16 @@
+[package]
+name = "lean11-cab"
+description = "Windows update containers: CAB, MSU (CAB or WIM), PSF payload with its index"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+sha2.workspace = true
+hex.workspace = true
+regex.workspace = true
+msdelta.workspace = true
+lean11-wim.workspace = true
+lean11-codecs.workspace = true
+cab = "0.6"

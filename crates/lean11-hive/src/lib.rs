@@ -155,6 +155,8 @@ pub struct Hive {
     root: u32,
     /// Free cells (offset → size); only maintained for writable hives.
     free: BTreeMap<u32, u32>,
+    /// The free cells by (size, offset), for best-fit allocation.
+    free_by_size: std::collections::BTreeSet<(u32, u32)>,
     /// Hive bins as (offset, size), sorted.
     bins: Vec<(u32, u32)>,
 }
@@ -183,7 +185,7 @@ impl Hive {
             bail!("hive {} has an invalid hive bin size {bins_size}", path.display());
         }
         let root = le32(&data, 0x24)?;
-        let mut h = Hive { data, path: path.to_path_buf(), writable: write, dirty: false, root, free: BTreeMap::new(), bins: Vec::new() };
+        let mut h = Hive { data, path: path.to_path_buf(), writable: write, dirty: false, root, free: BTreeMap::new(), free_by_size: Default::default(), bins: Vec::new() };
         h.nk(root).with_context(|| format!("hive {} has no valid root key", path.display()))?;
         if write {
             h.scan_bins().with_context(|| format!("hive {} cannot be opened for writing", path.display()))?;
@@ -216,7 +218,7 @@ impl Hive {
                     bail!("invalid cell size {s} at offset {c:#x}");
                 }
                 if s > 0 {
-                    self.free.insert(c as u32, l as u32);
+                    self.free_add(c as u32, l as u32);
                 }
                 c += l;
             }
@@ -272,10 +274,11 @@ impl Hive {
         if need > i32::MAX as usize {
             bail!("cell too large");
         }
-        let found = self.free.iter().find(|&(_, &s)| s as usize >= need).map(|(&o, &s)| (o, s));
+        // best fit: the smallest free cell that holds the request
+        let found = self.free_by_size.range((need as u32, 0)..).next().map(|&(s, o)| (o, s));
         let (off, size) = match found {
             Some((o, s)) => {
-                self.free.remove(&o);
+                self.free_del(o);
                 (o, s as usize)
             }
             None => self.grow(need)?,
@@ -284,7 +287,7 @@ impl Hive {
         if size - need >= 8 {
             let rest = off + need as u32;
             self.set_cell_size(rest, (size - need) as i32);
-            self.free.insert(rest, (size - need) as u32);
+            self.free_add(rest, (size - need) as u32);
             used = need;
         }
         self.set_cell_size(off, -(used as i32));
@@ -331,19 +334,32 @@ impl Hive {
         let (mut start, mut len) = (off, s.unsigned_abs());
         self.set_cell_size(off, len as i32);
         if off + len < bin_end {
-            if let Some(n) = self.free.remove(&(off + len)) {
+            if let Some(n) = self.free_del(off + len) {
                 len += n;
             }
         }
         if let Some((&p, &pl)) = self.free.range(..off).next_back() {
             if p >= bin_start && p + pl == off {
-                self.free.remove(&p);
+                self.free_del(p);
                 start = p;
                 len += pl;
             }
         }
         self.set_cell_size(start, len as i32);
-        self.free.insert(start, len);
+        self.free_add(start, len);
+    }
+
+    fn free_add(&mut self, off: u32, size: u32) {
+        if let Some(old) = self.free.insert(off, size) {
+            self.free_by_size.remove(&(old, off));
+        }
+        self.free_by_size.insert((size, off));
+    }
+
+    fn free_del(&mut self, off: u32) -> Option<u32> {
+        let s = self.free.remove(&off)?;
+        self.free_by_size.remove(&(s, off));
+        Some(s)
     }
 
     fn writable(&self) -> Result<()> {
@@ -525,7 +541,16 @@ impl Hive {
         if len <= BIG_SEGMENT || le32(&self.data, 0x18)? < 4 {
             return Ok((size, self.alloc_write(data)?));
         }
-        let segs: Vec<u32> = data.chunks(BIG_SEGMENT).map(|c| self.alloc_write(c)).collect::<Result<_>>()?;
+        // every segment is a full cell, the last one padded, as Windows writes them (readers such as
+        // hivex take the cell size, not the remaining length, for the last segment)
+        let segs: Vec<u32> = data
+            .chunks(BIG_SEGMENT)
+            .map(|c| {
+                let mut seg = c.to_vec();
+                seg.resize(BIG_SEGMENT, 0);
+                self.alloc_write(&seg)
+            })
+            .collect::<Result<_>>()?;
         let n = u16::try_from(segs.len()).map_err(|_| anyhow!("value data too large"))?;
         let list = self.alloc_write(&segs.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<_>>())?;
         let mut db = vec![0u8; 12];
@@ -552,7 +577,55 @@ impl Hive {
 
     pub fn child(&self, node: NodeH, name: &str) -> Result<Option<NodeH>> {
         let want = upcase(name);
-        for c in self.child_offsets(Self::handle(node)?)? {
+        // subkey lists are sorted by upper-cased name (Windows searches them binary as well)
+        let n = Self::handle(node)?;
+        let (count, list) = (self.nk_field(n, 20)?, self.nk_field(n, 28)?);
+        if count > 32 && list != NONE {
+            let p = self.cell(list)?;
+            let leaf = if &p[..2] == b"ri" {
+                // the first leaf whose last entry does not sort before the name
+                let mut found = None;
+                for i in 0..usize::from(le16(p, 2)?) {
+                    let l = le32(p, 4 + i * 4)?;
+                    let lp = self.cell(l)?;
+                    let k = usize::from(le16(lp, 2)?);
+                    if k == 0 {
+                        continue;
+                    }
+                    let stride = if &lp[..2] == b"li" { 4 } else { 8 };
+                    if self.key_order(&want, le32(lp, 4 + (k - 1) * stride)?)?.is_le() {
+                        found = Some(l);
+                        break;
+                    }
+                }
+                match found {
+                    Some(l) => l,
+                    None => return Ok(None),
+                }
+            } else {
+                list
+            };
+            let lp = self.cell(leaf)?;
+            let stride = match &lp[..2] {
+                b"lf" | b"lh" => 8,
+                b"li" => 4,
+                _ => 0,
+            };
+            if stride != 0 {
+                let (mut lo, mut hi) = (0usize, usize::from(le16(lp, 2)?));
+                while lo < hi {
+                    let mid = (lo + hi) / 2;
+                    let e = le32(lp, 4 + mid * stride)?;
+                    match self.key_order(&want, e)? {
+                        std::cmp::Ordering::Greater => lo = mid + 1,
+                        std::cmp::Ordering::Less => hi = mid,
+                        std::cmp::Ordering::Equal => return Ok(Some(e as NodeH)),
+                    }
+                }
+                return Ok(None);
+            }
+        }
+        for c in self.child_offsets(n)? {
             let p = self.nk(c)?;
             let len = usize::from(le16(p, 72)?);
             let raw = p.get(76..76 + len).ok_or_else(|| anyhow!("key name exceeds its cell"))?;
@@ -678,8 +751,8 @@ impl Hive {
         let off = self.alloc_write(&nk)?;
         if security != NONE {
             let sk = self.cell_mut(security)?;
-            let rc = le32(sk, 12)?;
-            put32(sk, 12, rc + 1);
+            let rc = le32(sk, 12)?.checked_add(1).ok_or_else(|| anyhow!("security node {security:#x}: refcount overflow"))?;
+            put32(sk, 12, rc);
         }
         self.insert_subkey(parent, off, name)?;
         self.dirty = true;
@@ -713,13 +786,15 @@ impl Hive {
             }
             let mut idx = leaves.len() - 1;
             for (i, &leaf) in leaves.iter().enumerate() {
-                let mut e = Vec::new();
-                self.list_entries(leaf, &mut e, false)?;
-                if let Some(&last) = e.last() {
-                    if self.key_order(&up, last)?.is_le() {
-                        idx = i;
-                        break;
-                    }
+                let lp = self.cell(leaf)?;
+                let k = usize::from(le16(lp, 2)?);
+                if k == 0 {
+                    continue;
+                }
+                let stride = if &lp[..2] == b"li" { 4 } else { 8 };
+                if self.key_order(&up, le32(lp, 4 + (k - 1) * stride)?)?.is_le() {
+                    idx = i;
+                    break;
                 }
             }
             let new = self.leaf_insert(leaves[idx], child, name, &up)?;
@@ -758,18 +833,33 @@ impl Hive {
                 std::cmp::Ordering::Less => hi = mid,
             }
         }
-        let mut new = Vec::with_capacity(4 + (n + 1) * stride);
+        let mut entry = child.to_le_bytes().to_vec();
+        match &kind {
+            b"lh" => entry.extend_from_slice(&lh_hash(up).to_le_bytes()),
+            b"lf" => entry.extend_from_slice(&lf_hint(name).to_le_bytes()),
+            _ => {}
+        }
+        let need = 4 + (n + 1) * stride;
+        // room left in the cell: insert in place (lists of huge keys would otherwise be copied on
+        // every insert, leaving free cells that are always 8 bytes too small)
+        if old.len() >= need {
+            let c = self.cell_mut(list)?;
+            c.copy_within(4 + lo * stride..4 + n * stride, 4 + (lo + 1) * stride);
+            c[4 + lo * stride..4 + (lo + 1) * stride].copy_from_slice(&entry);
+            put16(c, 2, (n + 1) as u16);
+            return Ok(list);
+        }
+        let mut new = Vec::with_capacity(need);
         new.extend_from_slice(&kind);
         new.extend_from_slice(&((n + 1) as u16).to_le_bytes());
         new.extend_from_slice(&old[4..4 + lo * stride]);
-        new.extend_from_slice(&child.to_le_bytes());
-        match &kind {
-            b"lh" => new.extend_from_slice(&lh_hash(up).to_le_bytes()),
-            b"lf" => new.extend_from_slice(&lf_hint(name).to_le_bytes()),
-            _ => {}
-        }
+        new.extend_from_slice(&entry);
         new.extend_from_slice(&old[4 + lo * stride..4 + n * stride]);
-        let off = self.alloc_write(&new)?;
+        // big lists get 25 % spare entries (the count stays exact)
+        let spare = if n >= 64 { (n + 1) / 4 * stride } else { 0 };
+        let off = self.alloc(need + spare)?;
+        let abs = BASE + off as usize + 4;
+        self.data[abs..abs + new.len()].copy_from_slice(&new);
         self.free_cell(list);
         Ok(off)
     }
@@ -801,6 +891,17 @@ impl Hive {
     }
 
     /// Adds or replaces one value, creating the key path as needed.
+    /// Sets a value on a key handle (from key/children).
+    pub fn set_at(&mut self, node: NodeH, name: &str, data: &RegData) -> Result<()> {
+        self.writable()?;
+        let n = Self::handle(node)?;
+        self.set_value(n, name, data).with_context(|| format!("cannot set value {name}"))?;
+        if self.value(node, name)?.as_ref() != Some(data) {
+            bail!("read-back of value {name} differs");
+        }
+        Ok(())
+    }
+
     pub fn set(&mut self, path: &str, name: &str, data: &RegData) -> Result<()> {
         self.writable()?;
         let node = Self::handle(self.create_key(path)?)?;
@@ -821,8 +922,13 @@ impl Hive {
         if let Some((_, v)) = existing {
             self.value_garbage(v, &mut old)?;
         }
+        // an existing value keeps the case of its name (as RegSetValueEx does)
+        let kept_name = match existing {
+            Some((_, v)) => self.vk_name(v, true)?,
+            None => name.to_string(),
+        };
         let (size, doff) = self.store_data(&data.data)?;
-        let (nb, compressed) = encode_name(name);
+        let (nb, compressed) = encode_name(&kept_name);
         let mut vk = vec![0u8; 20 + nb.len()];
         vk[..2].copy_from_slice(b"vk");
         put16(&mut vk, 2, nb.len() as u16);
@@ -843,11 +949,21 @@ impl Hive {
                 // A stale list pointer with a zero count is not owned and must not be freed.
                 let old_list = if offs.is_empty() { NONE } else { self.nk_field(node, 40)? };
                 offs.push(voff);
-                let new = self.alloc_write(&offs.iter().flat_map(|o| o.to_le_bytes()).collect::<Vec<_>>())?;
-                if old_list != NONE {
-                    self.free_cell(old_list);
+                // room left in the list cell: append in place; big lists get 25 % spare slots
+                if old_list != NONE && self.cell(old_list)?.len() >= offs.len() * 4 {
+                    let at = (offs.len() - 1) * 4;
+                    self.cell_mut(old_list)?[at..at + 4].copy_from_slice(&voff.to_le_bytes());
+                } else {
+                    let bytes: Vec<u8> = offs.iter().flat_map(|o| o.to_le_bytes()).collect();
+                    let spare = if offs.len() >= 64 { offs.len() / 4 * 4 } else { 0 };
+                    let new = self.alloc(bytes.len() + spare)?;
+                    let abs = BASE + new as usize + 4;
+                    self.data[abs..abs + bytes.len()].copy_from_slice(&bytes);
+                    if old_list != NONE {
+                        self.free_cell(old_list);
+                    }
+                    self.set_nk_field(node, 40, new)?;
                 }
-                self.set_nk_field(node, 40, new)?;
                 self.set_nk_field(node, 36, offs.len() as u32)?;
             }
         }
@@ -983,6 +1099,87 @@ impl Hive {
         Ok(())
     }
 
+    /// The security descriptor (self-relative) of a key.
+    pub fn key_security(&self, node: NodeH) -> Result<Option<Vec<u8>>> {
+        let sk = self.nk_field(Self::handle(node)?, 44)?;
+        if sk == NONE {
+            return Ok(None);
+        }
+        let p = self.cell(sk)?;
+        if p.len() < 20 || &p[..2] != b"sk" {
+            bail!("cell {sk:#x} is not a security node");
+        }
+        let n = le32(p, 16)? as usize;
+        Ok(Some(p.get(20..20 + n).ok_or_else(|| anyhow!("security node {sk:#x} is truncated"))?.to_vec()))
+    }
+
+    /// Gives a key the security descriptor `sd` (self-relative): a security node with the same bytes
+    /// is shared, otherwise a new one joins the list; the key's previous node loses a reference.
+    pub fn set_key_security(&mut self, node: NodeH, sd: &[u8]) -> Result<()> {
+        self.writable()?;
+        let key = Self::handle(node)?;
+        let old = self.nk_field(key, 44)?;
+        if old != NONE && self.key_security(node)?.as_deref() == Some(sd) {
+            return Ok(());
+        }
+        // an existing node with these bytes (the list is circular, starting at the root's node)
+        let start = self.nk_field(Self::handle(self.root())?, 44)?;
+        if start == NONE {
+            bail!("the root key has no security node");
+        }
+        let mut found = None;
+        let mut cur = start;
+        let mut steps = 0usize;
+        loop {
+            steps += 1;
+            if steps > self.data.len() / 20 + 1 {
+                bail!("the security list of the hive does not close");
+            }
+            let p = self.cell(cur)?;
+            if p.len() < 20 || &p[..2] != b"sk" {
+                bail!("cell {cur:#x} is not a security node");
+            }
+            let n = le32(p, 16)? as usize;
+            if p.get(20..20 + n) == Some(sd) {
+                found = Some(cur);
+                break;
+            }
+            cur = le32(p, 4)?;
+            if cur == start {
+                break;
+            }
+        }
+        let target = match found {
+            Some(t) => {
+                let rc = le32(self.cell(t)?, 12)?.checked_add(1).ok_or_else(|| anyhow!("security node {t:#x}: refcount overflow"))?;
+                put32(self.cell_mut(t)?, 12, rc);
+                t
+            }
+            None => {
+                let mut c = vec![0u8; 20 + sd.len()];
+                c[..2].copy_from_slice(b"sk");
+                put32(&mut c, 12, 1);
+                put32(&mut c, 16, sd.len() as u32);
+                c[20..].copy_from_slice(sd);
+                let t = self.alloc_write(&c)?;
+                let next = le32(self.cell(start)?, 4)?;
+                let tc = self.cell_mut(t)?;
+                put32(tc, 4, next);
+                put32(tc, 8, start);
+                put32(self.cell_mut(next)?, 8, t);
+                put32(self.cell_mut(start)?, 4, t);
+                t
+            }
+        };
+        let nk = self.cell_mut(key)?;
+        put32(nk, 44, target);
+        if old != NONE {
+            self.release_security(old)?;
+        }
+        self.dirty = true;
+        Ok(())
+    }
+
     /// Removes `child` from the subkey list of `parent` (in place).
     fn remove_subkey(&mut self, parent: u32, child: u32) -> Result<()> {
         let (count, list) = (self.nk_field(parent, 20)?, self.nk_field(parent, 28)?);
@@ -1105,14 +1302,59 @@ impl Hive {
     /// touched), then overwrites the original in place and syncs it.
     fn write_in_place(&self) -> std::io::Result<()> {
         use std::io::Write;
-        let tmp = self.path.with_extension("lean11-new");
-        std::fs::write(&tmp, &self.data)?;
+        let tmp = self.path.with_extension(format!("lean11-new-{}-{}", std::process::id(), filetime_now()));
+        let mut staging = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        staging.write_all(&self.data)?;
+        drop(staging);
         let mut f = std::fs::OpenOptions::new().write(true).open(&self.path)?;
         f.write_all(&self.data)?;
         f.set_len(self.data.len() as u64)?;
         f.sync_all()?;
         std::fs::remove_file(&tmp)
     }
+}
+
+/// Writes a minimal valid hive (base block, one bin with a security node and the root key `ROOT`) to
+/// `path`, e.g. for tests that need a synthetic COMPONENTS or SOFTWARE hive.
+pub fn create_empty(path: &Path) -> Result<()> {
+    let mut d = vec![0u8; BASE + BIN];
+    d[..4].copy_from_slice(b"regf");
+    for (o, v) in [(4, 1), (8, 1), (0x14, 1), (0x18, 5), (0x20, 1), (0x28, BIN as u32), (0x2C, 1)] {
+        put32(&mut d, o, v);
+    }
+    d[BASE..BASE + 4].copy_from_slice(b"hbin");
+    put32(&mut d, BASE + 8, BIN as u32);
+    // sk at 0x20: 20 bytes header + 20 bytes descriptor (revision 1, self-relative, no ACLs)
+    let sk = 0x20usize;
+    let sk_len = 48i32;
+    d[BASE + sk..BASE + sk + 4].copy_from_slice(&(-sk_len).to_le_bytes());
+    let p = BASE + sk + 4;
+    d[p..p + 2].copy_from_slice(b"sk");
+    put32(&mut d, p + 4, sk as u32);
+    put32(&mut d, p + 8, sk as u32);
+    put32(&mut d, p + 12, 1);
+    put32(&mut d, p + 16, 20);
+    d[p + 20] = 1;
+    put16(&mut d, p + 22, 0x8000);
+    // root nk
+    let nk = sk + sk_len as usize;
+    let name = b"ROOT";
+    let nk_len = ((4 + 76 + name.len() + 7) & !7) as i32;
+    d[BASE + nk..BASE + nk + 4].copy_from_slice(&(-nk_len).to_le_bytes());
+    let p = BASE + nk + 4;
+    d[p..p + 2].copy_from_slice(b"nk");
+    put16(&mut d, p + 2, 0x2C);
+    for f in [16, 28, 32, 40, 48] {
+        put32(&mut d, p + f, NONE);
+    }
+    put32(&mut d, p + 44, sk as u32);
+    put16(&mut d, p + 72, name.len() as u16);
+    d[p + 76..p + 76 + name.len()].copy_from_slice(name);
+    let free = nk + nk_len as usize;
+    d[BASE + free..BASE + free + 4].copy_from_slice(&((BIN - free) as i32).to_le_bytes());
+    put32(&mut d, 0x24, nk as u32);
+    std::fs::write(path, d)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1126,45 +1368,8 @@ mod tests {
         assert_eq!(RegData::dword(4).as_dword(), Some(4));
     }
 
-    /// A minimal valid hive: base block, one bin with a security node and the root key.
     fn empty_hive(path: &Path) {
-        let mut d = vec![0u8; BASE + BIN];
-        d[..4].copy_from_slice(b"regf");
-        for (o, v) in [(4, 1), (8, 1), (0x14, 1), (0x18, 5), (0x20, 1), (0x28, BIN as u32), (0x2C, 1)] {
-            put32(&mut d, o, v);
-        }
-        d[BASE..BASE + 4].copy_from_slice(b"hbin");
-        put32(&mut d, BASE + 8, BIN as u32);
-        // sk at 0x20: 20 bytes header + 20 bytes descriptor (revision 1, self-relative, no ACLs)
-        let sk = 0x20usize;
-        let sk_len = 48i32;
-        d[BASE + sk..BASE + sk + 4].copy_from_slice(&(-sk_len).to_le_bytes());
-        let p = BASE + sk + 4;
-        d[p..p + 2].copy_from_slice(b"sk");
-        put32(&mut d, p + 4, sk as u32);
-        put32(&mut d, p + 8, sk as u32);
-        put32(&mut d, p + 12, 1);
-        put32(&mut d, p + 16, 20);
-        d[p + 20] = 1;
-        put16(&mut d, p + 22, 0x8000);
-        // root nk
-        let nk = sk + sk_len as usize;
-        let name = b"ROOT";
-        let nk_len = ((4 + 76 + name.len() + 7) & !7) as i32;
-        d[BASE + nk..BASE + nk + 4].copy_from_slice(&(-nk_len).to_le_bytes());
-        let p = BASE + nk + 4;
-        d[p..p + 2].copy_from_slice(b"nk");
-        put16(&mut d, p + 2, 0x2C);
-        for f in [16, 28, 32, 40, 48] {
-            put32(&mut d, p + f, NONE);
-        }
-        put32(&mut d, p + 44, sk as u32);
-        put16(&mut d, p + 72, name.len() as u16);
-        d[p + 76..p + 76 + name.len()].copy_from_slice(name);
-        let free = nk + nk_len as usize;
-        d[BASE + free..BASE + free + 4].copy_from_slice(&((BIN - free) as i32).to_le_bytes());
-        put32(&mut d, 0x24, nk as u32);
-        std::fs::write(path, d).unwrap();
+        create_empty(path).unwrap();
     }
 
     #[test]
@@ -1230,5 +1435,38 @@ mod tests {
         drop(h);
         let h = Hive::open(&path, false).unwrap();
         assert!(h.key(r"Policies\Microsoft\Windows\T11Test").unwrap().is_none());
+    }
+
+    /// Many sibling keys, each with a value and then a subkey (the versioned index pattern): every
+    /// value must survive the growing subkey lists and cell moves.
+    #[test]
+    fn many_keys_keep_values() {
+        let dir = std::env::temp_dir().join(format!("lean11-hive-many-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hive");
+        empty_hive(&path);
+        let mut h = Hive::open(&path, true).unwrap();
+        let n = 20000;
+        for i in 0..n {
+            let f = format!("A\\B\\fam_{:016x}", (i as u64).wrapping_mul(0x9E3779B97F4A7C15));
+            assert!(h.key(&f).unwrap().is_none());
+            h.set(&f, "Marker", &RegData { kind: 3, data: vec![0] }).unwrap();
+            h.create_key(&format!("{f}\\v!1.0")).unwrap();
+            if i % 3 == 0 {
+                h.create_key(&format!("{f}\\v!2.0")).unwrap();
+                h.set(&format!("{f}\\v!2.0"), "", &RegData::dword(i)).unwrap();
+            }
+        }
+        h.commit().unwrap();
+        let h = Hive::open(&path, false).unwrap();
+        let mut lost = 0;
+        for i in 0..n {
+            let f = format!("A\\B\\fam_{:016x}", (i as u64).wrapping_mul(0x9E3779B97F4A7C15));
+            if h.get(&f, "Marker").unwrap().is_none() {
+                lost += 1;
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(lost, 0, "values lost");
     }
 }

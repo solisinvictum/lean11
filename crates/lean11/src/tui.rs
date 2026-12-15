@@ -153,6 +153,11 @@ struct App {
     /// Key text from a loaded recipe (when no file is chosen)
     ssh_key_text: Option<String>,
     turbo: bool,
+    updates: bool,
+    /// What the updates option integrates and downloads for the chosen image (#13), and the
+    /// background lookup for it.
+    upd_preview: Option<(UpdKey, std::result::Result<String, String>)>,
+    upd_task: Option<(UpdKey, Receiver<std::result::Result<String, String>>)>,
     keep_work: bool,
     output: String,
     work: String,
@@ -234,6 +239,9 @@ impl App {
             ssh_key: String::new(),
             ssh_key_text: None,
             turbo: false,
+            updates: false,
+            upd_preview: None,
+            upd_task: None,
             keep_work: false,
             output: "lean11.iso".into(),
             work: String::new(),
@@ -316,6 +324,7 @@ impl App {
         r.core_acknowledged = self.core_ack;
         r.core = self.mode == Mode::Core || (self.mode == Mode::Custom && self.core_removals);
         r.turbo = self.turbo;
+        r.updates = self.updates;
         r.actions = self.actions.clone();
         // template actions not yet matched to an inventory are matched by the build
         r.adapt_actions = self.actions_pending;
@@ -475,6 +484,7 @@ impl App {
         self.omit_sxs = r.omit_sxs;
         self.remove_redundant_data = r.remove_redundant_data;
         self.turbo = r.turbo;
+        self.updates = r.updates;
         self.keep_work = r.keep_work;
         self.ssh_key.clear();
         self.ssh_key_text = r.ssh_authorized_key.clone();
@@ -511,6 +521,7 @@ impl App {
         self.omit_sxs = r.omit_sxs;
         self.remove_redundant_data = r.remove_redundant_data;
         self.turbo = r.turbo;
+        self.updates = r.updates;
         self.ssh_key.clear();
         self.ssh_key_text = r.ssh_authorized_key;
         self.expert_ack = r.expert_acknowledged;
@@ -583,6 +594,8 @@ impl App {
 }
 
 type ImageKey = (String, Option<String>);
+/// Build line, architecture and the update roles a build takes (Defender parts, Safe OS update).
+type UpdKey = (u32, String, bool, bool);
 
 fn read_editions(source: &str) -> Result<Vec<ImageInfo>> {
     lean11_core::build::source_images(&PathBuf::from(source.trim()))
@@ -754,7 +767,69 @@ impl App {
         self.usb_job = Some(UsbJob { source: iso, target: lean11_usb::Target::of(&d), work: self.work_dir(), ventoy, reply: None });
     }
 
+    /// The update set for the chosen image, looked up in the background while the option is on.
+    fn update_key(&self) -> Option<std::result::Result<UpdKey, String>> {
+        let img = self.ed_state.selected().and_then(|i| self.editions.get(i))?;
+        if img.arch() != "x64" {
+            return Some(Err(format!("x64 only, this image is {}", img.arch())));
+        }
+        let Some(line) = lean11_updates::build_line(&img.build) else {
+            return Some(Err(format!("no update information for build {}", img.build)));
+        };
+        let want = self.recipe_with(false).update_roles();
+        Some(Ok((line, img.arch().to_string(), want(lean11_updates::Role::Defender), want(lean11_updates::Role::SafeOsDynamic))))
+    }
+
+    fn auto_update_preview(&mut self) {
+        if let Some((k, rx)) = &self.upd_task {
+            match rx.try_recv() {
+                Ok(r) => {
+                    self.upd_preview = Some((k.clone(), r));
+                    self.upd_task = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.upd_preview = Some((k.clone(), Err("the lookup stopped unexpectedly".into())));
+                    self.upd_task = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if !self.updates {
+            return;
+        }
+        let Some(Ok(key)) = self.update_key() else { return };
+        // a lookup for another image or role choice is dropped (its thread ends on its own)
+        if self.upd_task.as_ref().is_some_and(|(k, _)| *k == key) || self.upd_preview.as_ref().is_some_and(|(k, _)| *k == key) {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let want = self.recipe_with(false).update_roles();
+        let line = key.0;
+        std::thread::spawn(move || {
+            let r = lean11_updates::preview(line, lean11_updates::Arch::X64, &want, &mut |_| {}).map(|p| p.short()).map_err(|e| format!("{e:#}"));
+            tx.send(r).ok();
+        });
+        self.upd_task = Some((key, rx));
+    }
+
+    /// The settings row of the updates option.
+    fn updates_row(&self) -> String {
+        if !self.updates {
+            return "no".into();
+        }
+        match self.update_key() {
+            None => "yes".into(),
+            Some(Err(e)) => format!("yes ({e})"),
+            Some(Ok(key)) => match &self.upd_preview {
+                Some((k, Ok(s))) if *k == key => format!("yes: {s}"),
+                Some((k, Err(e))) if *k == key => format!("yes (the updates cannot be listed: {e})"),
+                _ => "yes (asking Microsoft for the current updates…)".into(),
+            },
+        }
+    }
+
     fn poll(&mut self) {
+        self.auto_update_preview();
         if let Some(rx) = &self.inv_task
             && let Ok((key, r)) = rx.try_recv()
         {
@@ -870,6 +945,7 @@ impl App {
             } else {
                 "none".into()
             }),
+            ("Integrate current updates (x64)".into(), self.updates_row()),
         ]
     }
 
@@ -1409,6 +1485,7 @@ impl App {
                     15 if self.answers.enabled => self.editing = Some((Field::Keyboard, self.answers.keyboard.clone().unwrap_or_default())),
                     16 if self.answers.enabled => self.editing = Some((Field::Account, self.answers.account.clone().unwrap_or_default())),
                     17 if self.answers.enabled && self.answers.account.is_some() => self.editing = Some((Field::Password, String::new())),
+                    18 => self.updates = !self.updates,
                     _ => {}
                 },
                 KeyCode::Enter | KeyCode::Right => self.step = Step::Review,

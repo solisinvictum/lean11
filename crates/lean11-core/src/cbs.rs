@@ -33,6 +33,7 @@ const CATROOT: &str = "Windows/System32/CatRoot/{F750E6C3-38EE-11D1-85E5-00C04FC
 const WINSXS: &str = "Windows/WinSxS";
 
 pub const STATE_STAGED: u32 = 0x40;
+pub const STATE_SUPERSEDED: u32 = 0x50;
 
 /// DISM's name for a CBS package state.
 pub fn state_name(state: u32) -> &'static str {
@@ -101,6 +102,9 @@ pub struct AsmRef {
     pub arch: String,
     pub lang: String,
     pub version: String,
+    /// `<package integrate=…>` / `<parent integrate=…>` of a reference (hidden, liberate, delegate, …).
+    pub integrate: String,
+    pub token: String,
 }
 
 impl AsmRef {
@@ -117,14 +121,30 @@ pub struct Update {
     pub selectable: bool,
     /// `<selectable disposition=…>`: staged, absent, ...
     pub disposition: String,
+    /// `<applicable disposition=…>` (first element that has one): detect, staged, ...
+    pub applicable_disposition: String,
+    /// `<applicable><updateComponent>` identities: the update elevates these installed components
+    /// (.NET rollups); its deployment owner values carry flag 1.
+    pub update_components: Vec<AsmRef>,
+    /// `elevate` attribute of the `<updateComponent>`/`<updateDriver>` ("build", "revision").
+    pub update_elevate: String,
+    pub update_component: bool,
     /// `EnableSelectabilityForEdition` names: the feature is only selectable in these editions.
     pub editions: Vec<String>,
     /// `<applicable><detectUpdate><update name=…/>`: child feature of that update.
     pub detect_updates: Vec<String>,
     /// `<applicable><detectUpdate><parent name=…/>`: the update is content of that feature.
     pub detect_parents: Vec<String>,
+    /// The `<detectUpdate>` names (parents and updates) per `<applicable>` element: several elements
+    /// are alternatives, the names of one element must all be on.
+    pub detect_groups: Vec<Vec<String>>,
     pub packages: Vec<AsmRef>,
     pub components: Vec<AsmRef>,
+    /// `<driver>`: driver deployments (dual_*.inf) the update owns.
+    pub drivers: Vec<AsmRef>,
+    /// `<driver inf=…>` as spelled (the name CBS hands to the driver store: usbmidi2.inf,
+    /// MptfCore.inf), in document order.
+    pub driver_infs: Vec<String>,
     pub capabilities: Vec<String>,
 }
 
@@ -135,9 +155,22 @@ pub struct Mum {
     pub description: String,
     /// `<mum2:DismOptions Visibility="hidden"/>`: DISM does not list the package (or its capability).
     pub dism_hidden: bool,
+    /// `<package selfUpdate="true">` (servicing stack packages).
+    pub self_update: bool,
     pub parents: Vec<AsmRef>,
+    /// A `<parent>` nested in a parent has `integrate="standalone"` (Package_11_for_KB5137006: the
+    /// edition parents under NetFx3-OnDemand): CBS marks the package `Standalone`.
+    pub nested_standalone: bool,
     pub updates: Vec<Update>,
     pub declared_capabilities: Vec<String>,
+    /// `<declareCapability>` identities: (name, language, version).
+    pub declared_capability_ids: Vec<(String, String, String)>,
+    /// `<declareCapability><dependency>` identities (name, language, version)
+    pub capability_dependencies: Vec<(String, String, String)>,
+    /// `<package releaseType=…>` (Update, Feature Pack, Product, …).
+    pub release_type: String,
+    /// `<package><packageExtended packageSize=…/>` (bytes; capability packages of the image carry it).
+    pub package_size: u64,
 }
 
 fn asm_ref(n: roxmltree::Node) -> Option<AsmRef> {
@@ -148,7 +181,29 @@ fn asm_ref(n: roxmltree::Node) -> Option<AsmRef> {
         arch: a.attribute("processorArchitecture").unwrap_or("").to_string(),
         lang: if lang.eq_ignore_ascii_case("neutral") { String::new() } else { lang.to_string() },
         version: a.attribute("version").unwrap_or("").to_string(),
+        integrate: n.attribute("integrate").unwrap_or("").to_string(),
+        token: a.attribute("publicKeyToken").unwrap_or("").to_string(),
     })
+}
+
+fn asm_refs(n: roxmltree::Node) -> Vec<AsmRef> {
+    let lang_of = |a: &roxmltree::Node| {
+        let l = a.attribute("language").unwrap_or("neutral");
+        if l.eq_ignore_ascii_case("neutral") { String::new() } else { l.to_string() }
+    };
+    n.children()
+        .filter(|c| c.has_tag_name("assemblyIdentity"))
+        .filter_map(|a| {
+            Some(AsmRef {
+                name: a.attribute("name")?.to_string(),
+                arch: a.attribute("processorArchitecture").unwrap_or("").to_string(),
+                lang: lang_of(&a),
+                version: a.attribute("version").unwrap_or("").to_string(),
+                integrate: n.attribute("integrate").unwrap_or("").to_string(),
+                token: a.attribute("publicKeyToken").unwrap_or("").to_string(),
+            })
+        })
+        .collect()
 }
 
 pub fn parse_mum(xml: &str) -> Result<Mum> {
@@ -158,6 +213,9 @@ pub fn parse_mum(xml: &str) -> Result<Mum> {
     mum.display_name = asm.attribute("displayName").unwrap_or("").to_string();
     mum.description = asm.attribute("description").unwrap_or("").to_string();
     let pkg = doc.root_element().children().find(|c| c.has_tag_name("package")).ok_or_else(|| anyhow!("package manifest without <package>"))?;
+    mum.self_update = pkg.attribute("selfUpdate").is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    mum.release_type = pkg.attribute("releaseType").unwrap_or("").to_string();
+    mum.package_size = pkg.children().find(|c| c.has_tag_name("packageExtended")).and_then(|c| c.attribute("packageSize")).and_then(|v| v.parse().ok()).unwrap_or(0);
     mum.dism_hidden = pkg
         .children()
         .filter(|c| c.has_tag_name("customInformation"))
@@ -165,10 +223,26 @@ pub fn parse_mum(xml: &str) -> Result<Mum> {
         .any(|d| d.tag_name().name() == "DismOptions" && d.attribute("Visibility").is_some_and(|v| v.eq_ignore_ascii_case("hidden")));
     for c in pkg.children().filter(|c| c.is_element()) {
         match c.tag_name().name() {
-            "parent" => mum.parents.extend(asm_ref(c)),
-            "declareCapability" => mum.declared_capabilities.extend(
-                c.descendants().filter(|d| d.has_tag_name("capabilityIdentity")).filter_map(|d| d.attribute("name")).map(str::to_string),
-            ),
+            // a detect parent may list several identities (the editions of an update)
+            "parent" => {
+                mum.parents.extend(asm_refs(c));
+                if c.descendants().skip(1).any(|d| d.has_tag_name("parent") && d.attribute("integrate").is_some_and(|i| i.eq_ignore_ascii_case("standalone"))) {
+                    mum.nested_standalone = true;
+                }
+            }
+            "declareCapability" => {
+                for d in c.descendants().filter(|d| d.has_tag_name("capabilityIdentity")) {
+                    if let Some(n) = d.attribute("name") {
+                        let id = (n.to_string(), d.attribute("language").unwrap_or("").to_string(), d.attribute("version").unwrap_or("").to_string());
+                        if d.parent_element().is_some_and(|p| p.has_tag_name("dependency")) {
+                            mum.capability_dependencies.push(id);
+                        } else {
+                            mum.declared_capabilities.push(n.to_string());
+                            mum.declared_capability_ids.push(id);
+                        }
+                    }
+                }
+            }
             "update" => {
                 let mut u = Update {
                     name: c.attribute("name").unwrap_or("").to_string(),
@@ -189,19 +263,42 @@ pub fn parse_mum(xml: &str) -> Result<Mum> {
                             );
                         }
                         "applicable" => {
+                            if u.applicable_disposition.is_empty() {
+                                u.applicable_disposition = e.attribute("disposition").unwrap_or("").to_string();
+                            }
+                            // (updateDriver: the driver updates of the Safe OS update)
+                            for uc in e.children().filter(|x| x.has_tag_name("updateComponent") || x.has_tag_name("updateDriver")) {
+                                u.update_component = true;
+                                u.update_components.extend(asm_refs(uc));
+                                if u.update_elevate.is_empty() {
+                                    u.update_elevate = uc.attribute("elevate").unwrap_or("").to_ascii_lowercase();
+                                }
+                            }
                             let in_detect = |d: &roxmltree::Node| d.parent().is_some_and(|p| p.has_tag_name("detectUpdate"));
+                            let mut group = Vec::new();
                             for d in e.descendants().filter(in_detect) {
                                 if let Some(n) = d.attribute("name") {
                                     if d.has_tag_name("parent") {
                                         u.detect_parents.push(n.to_string());
+                                        group.push(n.to_string());
                                     } else if d.has_tag_name("update") {
                                         u.detect_updates.push(n.to_string());
+                                        group.push(n.to_string());
                                     }
                                 }
+                            }
+                            if !group.is_empty() {
+                                u.detect_groups.push(group);
                             }
                         }
                         "package" => u.packages.extend(asm_ref(e)),
                         "component" => u.components.extend(asm_ref(e)),
+                        "driver" => {
+                            if let Some(i) = e.attribute("inf") {
+                                u.driver_infs.push(i.to_string());
+                            }
+                            u.drivers.extend(asm_ref(e));
+                        }
                         "capability" => u.capabilities.extend(
                             e.children().filter(|d| d.has_tag_name("capabilityIdentity")).filter_map(|d| d.attribute("name")).map(str::to_string),
                         ),
@@ -270,6 +367,18 @@ struct FeatureContent {
     capability_packages: BTreeSet<String>,
     /// The manifests name some content (packages, components or capabilities).
     declared: bool,
+}
+
+/// Directories with package manifests (`<identity>.mum`) of installed updates whose manifests the
+/// image keeps only in servicing\MumX (see `Store::open`).
+static MUM_SOURCES: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Registers a directory of package manifests (the extracted metadata of an installed update).
+pub fn add_mum_source(dir: &Path) {
+    let mut v = MUM_SOURCES.lock().unwrap();
+    if !v.iter().any(|d| d == dir) {
+        v.push(dir.to_path_buf());
+    }
 }
 
 /// Read-only view of the servicing store of a mounted image.
@@ -341,6 +450,47 @@ impl Store {
                             mums.insert(identity.clone(), m);
                         }
                         Err(e) => log::warn!("{}: {e}", p.display()),
+                    }
+                }
+            }
+        }
+        // a PSFX v2 update keeps its package manifests in servicing\MumX\<root>.mumx.esd (an
+        // archive of its own format, reference/mumx/MUMX.md) instead of servicing\Packages: they are
+        // read from the update's extracted metadata registered with `add_mum_source`
+        if mums.len() < packages.len() {
+            for dir in MUM_SOURCES.lock().unwrap().iter() {
+                let index: HashMap<String, PathBuf> = fs::read_dir(dir)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| (e.file_name().to_string_lossy().to_ascii_lowercase(), e.path()))
+                    .filter(|(n, _)| n.ends_with(".mum"))
+                    .collect();
+                for identity in packages.keys() {
+                    if mums.contains_key(identity) {
+                        continue;
+                    }
+                    // (the root package of an update is update.mum: matched by its identity name and version)
+                    let root_mum = || -> Option<&PathBuf> {
+                        let p = index.get("update.mum")?;
+                        let mum = String::from_utf8_lossy(&fs::read(p).ok()?).into_owned();
+                        let i = mum.find("<assemblyIdentity")?;
+                        let tag = &mum[i..i + mum[i..].find('>')?];
+                        let attr = |n: &str| -> Option<String> {
+                            let k = tag.find(&format!(" {n}=\""))? + n.len() + 3;
+                            Some(tag[k..k + tag[k..].find('"')?].to_string())
+                        };
+                        let mut parts = identity.split('~');
+                        let (id, ver) = (parts.next()?, parts.next_back()?);
+                        (attr("name")?.eq_ignore_ascii_case(id) && attr("version")? == ver).then_some(p)
+                    };
+                    let Some(p) = index.get(&format!("{}.mum", identity.to_ascii_lowercase())).or_else(root_mum) else { continue };
+                    let Ok(bytes) = fs::read(p) else { continue };
+                    match parse_mum(String::from_utf8_lossy(&bytes).trim_start_matches('\u{feff}')) {
+                        Ok(m) => {
+                            mums.insert(identity.clone(), m);
+                        }
+                        Err(err) => log::warn!("{}: {err}", p.display()),
                     }
                 }
             }
@@ -469,6 +619,31 @@ impl Store {
     }
 
     /// Optional features as DISM /Get-Features lists them.
+    /// Whether the deployment owner pair `<package identity>.<update>` (any case) is installed (`i!`).
+    pub fn pair_installed(&self, pair: &str) -> bool {
+        self.installed_pairs.contains(&pair.to_ascii_lowercase())
+    }
+
+    /// Update names (lower case) with an installed deployment owner pair: the enabled updates.
+    pub fn installed_update_names(&self) -> HashSet<String> {
+        self.installed_pairs.iter().map(|p| split_owner_pair(p).1).filter(|u| !u.is_empty()).collect()
+    }
+
+    /// `(package language, update name)` (lower case, neutral = "") of the installed deployment owner pairs.
+    pub fn installed_update_names_by_lang(&self) -> HashSet<(String, String)> {
+        self.installed_pairs
+            .iter()
+            .map(|p| split_owner_pair(p))
+            .filter(|(_, u)| !u.is_empty())
+            .map(|(id, u)| (PackageId::parse(&id).map(|p| p.lang.to_ascii_lowercase()).unwrap_or_default(), u))
+            .collect()
+    }
+
+    /// Whether any deployment owner value names the pair (installed or staged).
+    pub fn pair_present(&self, pair: &str) -> bool {
+        self.present_pairs.contains(&pair.to_ascii_lowercase())
+    }
+
     pub fn features(&self) -> Vec<Feature> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
@@ -877,7 +1052,14 @@ struct Projection {
 }
 
 /// Maps a manifest destination like `$(runtime.system32)\Microsoft-Edge-WebView\` to an image path.
-fn map_destination(dest: &str, wow64: bool) -> Option<String> {
+pub fn map_destination(dest: &str, wow64: bool) -> Option<String> {
+    map_destination_ext(dest, wow64, false)
+}
+
+/// `map_destination` plus the destinations outside the Windows directory tree (common files,
+/// ProgramData, the default user profile, start menu, boot drive) when `all`; used to project an
+/// update's files. The removal path keeps the narrow set.
+pub fn map_destination_ext(dest: &str, wow64: bool, all: bool) -> Option<String> {
     let dest = dest.trim_end_matches('\\');
     let (var, rest) = match dest.strip_prefix("$(") {
         Some(r) => r.split_once(')')?,
@@ -887,6 +1069,10 @@ fn map_destination(dest: &str, wow64: bool) -> Option<String> {
         "runtime.windows" => "Windows",
         "runtime.system32" if wow64 => "Windows/SysWOW64",
         "runtime.system32" => "Windows/System32",
+        // (an amd64 component's `<link destination="$(runtime.syswow64)\edit.exe"/>`: Microsoft-Edit)
+        "runtime.syswow64" => "Windows/SysWOW64",
+        // (a wow64 component's driver resources: SysWOW64\Drivers\de-DE\wfplwfs.sys.mui)
+        "runtime.drivers" if wow64 => "Windows/SysWOW64/drivers",
         "runtime.drivers" => "Windows/System32/drivers",
         "runtime.wbem" if wow64 => "Windows/SysWOW64/wbem",
         "runtime.wbem" => "Windows/System32/wbem",
@@ -895,10 +1081,24 @@ fn map_destination(dest: &str, wow64: bool) -> Option<String> {
         "runtime.programfiles" if wow64 => "Program Files (x86)",
         "runtime.programfiles" | "runtime.programfilesx64" => "Program Files",
         "runtime.programfilesx86" => "Program Files (x86)",
+        _ if !all => return None,
+        "runtime.commonfiles" if wow64 => "Program Files (x86)/Common Files",
+        "runtime.commonfiles" => "Program Files/Common Files",
+        "runtime.programdata" => "ProgramData",
+        "runtime.userprofile" => "Users/Default",
+        "runtime.startmenu" => "ProgramData/Microsoft/Windows/Start Menu",
+        "runtime.systemroot" => "Windows",
+        "runtime.help" => "Windows/Help",
+        "runtime.system" => "Windows/System",
+        "runtime.bootdrive" => "",
         _ => return None,
     };
     let rest = rest.trim_matches('\\').replace('\\', "/");
-    Some(if rest.is_empty() { base.to_string() } else { format!("{base}/{rest}") })
+    Some(match (base.is_empty(), rest.is_empty()) {
+        (_, true) => base.to_string(),
+        (true, false) => rest,
+        (false, false) => format!("{base}/{rest}"),
+    })
 }
 
 /// `WinSxS\FileMaps` name prefix of a directory below `Windows` (`$$_system32_microsoft-edge-webview`).
@@ -1019,7 +1219,8 @@ fn parse_projection(xml: &str) -> Result<Projection> {
 }
 
 /// Loads the DCM base manifest from the newest servicing stack's wcp.dll in the image.
-fn manifest_base(root: &Path) -> Result<Vec<u8>> {
+/// Base buffer of the DCM-compressed component manifests (wcp.dll of the newest servicing stack).
+pub fn manifest_base(root: &Path) -> Result<Vec<u8>> {
     let sxs = lean11_wim::resolve_ci(root, WINSXS).ok_or_else(|| anyhow!("image has no WinSxS"))?;
     let mut stacks: Vec<(Vec<u32>, PathBuf)> = fs::read_dir(&sxs)?
         .flatten()
@@ -1152,18 +1353,18 @@ pub fn component_names(root: &Path, folders: &[&str]) -> HashMap<String, (String
 }
 
 fn read_manifest(path: &Path, base: &[u8]) -> Result<String> {
-    let raw = fs::read(path)?;
-    let xml = if msdelta::dcm::is_dcm(&raw) {
-        msdelta::winsxs::decompress(base, &raw).map_err(|e| anyhow!("{}: {e}", path.display()))?
-    } else {
-        raw
-    };
+    decode_manifest(base, &fs::read(path)?).map_err(|e| anyhow!("{}: {e}", path.display()))
+}
+
+/// Text of a component manifest, DCM-compressed or plain.
+pub fn decode_manifest(base: &[u8], raw: &[u8]) -> Result<String> {
+    let xml = if msdelta::dcm::is_dcm(raw) { msdelta::winsxs::decompress(base, raw).map_err(|e| anyhow!("{e}"))? } else { raw.to_vec() };
     Ok(String::from_utf8_lossy(&xml).into_owned())
 }
 
 /// wcp's key-form string hash (`RtlHashEncodedLBlob`): UTF-16 code units, ASCII lower-cased, four
 /// interleaved accumulators (docs/re/cbs.md).
-fn lblob_hash(s: &str) -> u64 {
+pub fn lblob_hash(s: &str) -> u64 {
     let mut h = [0u32; 4];
     for (i, c) in s.encode_utf16().enumerate() {
         let c = if (0x41..=0x5a).contains(&c) { c + 0x20 } else { c };
@@ -1197,7 +1398,7 @@ pub fn identity_hash(identity: &str, with_version: bool) -> Option<u64> {
 }
 
 /// Exact family key name of a component (`arch_name_token_lang_<family hash>`) from its identity value.
-fn family_key(component: &str, identity: &str) -> Option<String> {
+pub fn family_key(component: &str, identity: &str) -> Option<String> {
     let (prefix, _) = family_prefix(component)?;
     Some(format!("{prefix}{:016x}", identity_hash(identity, false)?))
 }
@@ -1715,7 +1916,12 @@ pub fn remove(store: &Store, plan: &Plan, log: Log) -> Result<Report> {
     for index in ["PackageIndex", "PackageDetect", "CapabilityIndex", "UpdateDetect", "ComponentDetect"] {
         let Some(ix) = sw.child(cbs, index)? else { continue };
         for (_, node) in sw.children(ix) {
-            if sw.retain_values(node, |k, _| !removed_lc.contains(&k.to_ascii_lowercase()))? > 0 && sw.is_empty_key(node)? {
+            // (ComponentDetect values are named <package>.<update>)
+            let gone = |k: &str| {
+                let k = k.to_ascii_lowercase();
+                removed_lc.contains(&k) || (index == "ComponentDetect" && removed_lc.iter().any(|p| k.len() > p.len() && k.starts_with(p.as_str()) && k.as_bytes()[p.len()] == b'.'))
+            };
+            if sw.retain_values(node, |k, _| !gone(k))? > 0 && sw.is_empty_key(node)? {
                 sw.delete_node(node)?;
             }
         }
@@ -2073,3 +2279,4 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 }
+
