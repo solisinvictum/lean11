@@ -86,8 +86,12 @@ If a start already hangs, close the dialog (or press Ctrl+C), remove the flag an
 it under System Settings, Privacy & Security, or download with `curl`, which sets no quarantine flag:
 
 ```
-curl -L https://github.com/solisinvictum/lean11/releases/download/v<version>/lean11-<version>-macos-arm64.tar.gz | tar xz
+base=https://github.com/solisinvictum/lean11/releases/download/v<version>
+curl -LO $base/lean11-<version>-macos-arm64.tar.gz -LO $base/lean11-<version>-macos-arm64.tar.gz.sha256
+shasum -a 256 -c lean11-<version>-macos-arm64.tar.gz.sha256 && tar xzf lean11-<version>-macos-arm64.tar.gz
 ```
+
+`shasum -c` prints `OK` for an intact download; on Linux use `sha256sum -c` the same way.
 
 Or build it yourself, see [Build from source](#build-from-source).
 
@@ -144,7 +148,9 @@ the end-of-setup script there).
 
 Core's four parts are also single Custom options: `disable-defender` and `disable-windows-update` are reversible
 and keep the image serviceable; `remove-winre` and `trim-winsxs` are irreversible and need `--accept-core`
-(in the TUI a confirmation). Both switch setup to the legacy installer: the current one needs the recovery image
+(in the TUI a confirmation), also when they come from `--recipe` or `--template`: an acknowledgement saved in a
+recipe or template is never reused. `trim-winsxs` turns `disable-windows-update` on as well, because a trimmed
+component store cannot take updates. Both switch setup to the legacy installer: the current one needs the recovery image
 and fails without it. Example, only Defender off:
 `lean11 build Win11.iso --mode lean --enable disable-defender --out lean11-nodefender.iso`.
 

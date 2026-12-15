@@ -132,6 +132,8 @@ struct App {
     confirm_core: bool,
     /// Index of an irreversible option waiting for confirmation
     confirm_option: Option<usize>,
+    /// The build waits for the acknowledgement of irreversible choices (loaded from a recipe or template)
+    confirm_irreversible: bool,
     /// Core's removals added to a Custom build.
     core_removals: bool,
     source: String,
@@ -222,6 +224,7 @@ impl App {
             core_ack: false,
             confirm_core: false,
             confirm_option: None,
+            confirm_irreversible: false,
             core_removals: false,
             source: source.map(|p| p.display().to_string()).unwrap_or_default(),
             language: lang,
@@ -459,7 +462,13 @@ impl App {
         // everything fallible first, so a failed import leaves the wizard unchanged; a modified
         // preset loads as Custom with Core's removals kept
         r.normalize_mode();
-        r.validate()?;
+        // the saved acknowledgements belong to the build the recipe was made for: they are asked again
+        // before this build, so only the rest of the recipe is checked here
+        let mut check = r.clone();
+        (check.core_acknowledged, check.expert_acknowledged, check.breaking_acknowledged) = (true, true, true);
+        check.validate()?;
+        r.forget_acknowledgements();
+        self.breaking_ack = false;
         let source = r.source.display().to_string();
         let editions = read_editions(&source)?;
         // a saved edition that no longer exists falls back to the default
@@ -504,6 +513,8 @@ impl App {
     fn apply_template(&mut self, t: lean11_core::template::Template) {
         let mut r = self.recipe();
         let mut notes = t.apply(&mut r);
+        // apply() drops the acknowledgements: loaded choices are confirmed again before the build
+        self.breaking_ack = false;
         self.mode = r.mode;
         self.mode_state.select(MODES.iter().position(|(m, ..)| *m == r.mode));
         self.core_ack = r.core_acknowledged;
@@ -532,13 +543,45 @@ impl App {
             notes.extend(self.match_template_actions());
         }
         let skipped = notes.iter().filter(|n| n.contains("skipped") || n.contains("left out")).count();
-        self.message = Some(if notes.is_empty() {
+        let msg = if notes.is_empty() {
             "Template loaded.".into()
         } else if skipped > 0 {
             format!("Template loaded; {skipped} entries do not fit this image or version (first: {}).", notes.iter().find(|n| n.contains("skipped") || n.contains("left out")).unwrap())
         } else {
             format!("Template loaded; {} custom actions matched to this image.", notes.len())
-        });
+        };
+        let note = self.irreversible_note();
+        self.message = Some(if note.is_empty() { msg } else { format!("{}{note}", msg.trim_end_matches('.')) });
+    }
+
+    /// The irreversible choices a loaded recipe or template turned on, appended to the load message
+    /// (empty when there are none or they are acknowledged in this session).
+    fn irreversible_note(&self) -> String {
+        let r = self.recipe();
+        let ids = r.irreversible_choices();
+        if ids.is_empty() || self.core_ack {
+            return String::new();
+        }
+        format!("; it turns on irreversible choices ({}), you confirm them before the build.", ids.join(", "))
+    }
+
+    /// Enter in Review: the acknowledgements still missing are asked one after the other, then the build starts.
+    fn try_build(&mut self) {
+        if lean11_core::build::lacks_privileges() {
+            self.message = Some("With LEAN11_WIMLIB=1 building needs root: start the wizard with sudo.".into());
+        } else if self.usb_out != 1 && PathBuf::from(&self.output).exists() {
+            self.message = Some(format!("{} exists; choose another output name in Settings.", self.output));
+        } else if !self.core_ack && !self.recipe().irreversible_choices().is_empty() {
+            self.confirm_irreversible = true;
+        } else if !self.expert_ack && !self.actions.is_empty() {
+            self.confirm_expert = true;
+        } else if !self.breaking_ack
+            && !lean11_core::knowledge::breaking_choices(&self.recipe(), (!self.inv.is_empty()).then_some(self.inv.as_slice())).is_empty()
+        {
+            self.confirm_breaking = true;
+        } else {
+            self.begin_build();
+        }
     }
 
     /// Matches the imported template's actions to the loaded inventory; returns the notes.
@@ -886,7 +929,7 @@ impl App {
                     if let Some(mut r) = self.recipe_wait.take() {
                         r.source = p.clone();
                         self.message = Some(match self.apply_recipe(r) {
-                            Ok(()) => format!("Downloaded {}; the recipe is loaded with it", self.source),
+                            Ok(()) => format!("Downloaded {}; the recipe is loaded with it{}", self.source, self.irreversible_note()),
                             Err(e) => format!("Downloaded {}, but the recipe cannot be loaded: {e:#}", self.source),
                         });
                     }
@@ -1094,7 +1137,7 @@ impl App {
                         let mut rec = rec.clone();
                         rec.source = here.clone();
                         self.message = Some(match self.apply_recipe(rec) {
-                            Ok(()) => format!("Recipe loaded from {text}, with {} (the recipe's ISO is not here)", here.display()),
+                            Ok(()) => format!("Recipe loaded from {text}, with {} (the recipe's ISO is not here){}", here.display(), self.irreversible_note()),
                             Err(e) => format!("Cannot load the recipe: {e:#}"),
                         });
                         return;
@@ -1105,7 +1148,7 @@ impl App {
                 }
                 let r = r.and_then(|r| self.apply_recipe(r));
                 self.message = Some(match r {
-                    Ok(()) => format!("Recipe loaded from {text}"),
+                    Ok(()) => format!("Recipe loaded from {text}{}", self.irreversible_note()),
                     Err(e) => format!("Cannot load the recipe: {e:#}"),
                 });
             }
@@ -1258,11 +1301,25 @@ impl App {
             }
             return;
         }
+        if self.confirm_irreversible {
+            if code == KeyCode::Char('y') {
+                self.core_ack = true;
+                self.confirm_irreversible = false;
+                self.try_build();
+            } else if matches!(code, KeyCode::Char('n') | KeyCode::Esc) {
+                self.confirm_irreversible = false;
+            }
+            return;
+        }
         if self.confirm_expert {
             if code == KeyCode::Char('y') {
                 self.expert_ack = true;
                 self.confirm_expert = false;
-                self.step = Step::Software;
+                if self.step == Step::Review {
+                    self.try_build();
+                } else {
+                    self.step = Step::Software;
+                }
             } else if matches!(code, KeyCode::Char('n') | KeyCode::Esc) {
                 self.confirm_expert = false;
             }
@@ -1273,6 +1330,13 @@ impl App {
                 self.core_ack = true;
                 self.options[i].1 = true;
                 self.confirm_option = None;
+                if self.options[i].0.id == "trim-winsxs"
+                    && let Some(u) = self.options.iter_mut().find(|(o, _)| o.id == "disable-windows-update")
+                    && !u.1
+                {
+                    u.1 = true;
+                    self.message = Some("Windows Update is turned off too: a trimmed component store cannot take updates.".into());
+                }
             } else if matches!(code, KeyCode::Char('n') | KeyCode::Esc) {
                 self.confirm_option = None;
             }
@@ -1371,9 +1435,14 @@ impl App {
                     match self.opt_state.selected() {
                         Some(i) if i < self.options.len() => {
                             to_custom(self);
+                            // every irreversible option is confirmed on its own, also after another one was
                             let irreversible = lean11_core::catalog::IRREVERSIBLE.contains(&self.options[i].0.id);
-                            if !self.options[i].1 && irreversible && !self.core_ack {
+                            let needs_update_off = self.options[i].0.id == "disable-windows-update"
+                                && self.options.iter().any(|(o, on)| o.id == "trim-winsxs" && *on);
+                            if !self.options[i].1 && irreversible {
                                 self.confirm_option = Some(i);
+                            } else if self.options[i].1 && needs_update_off {
+                                self.message = Some("Windows Update stays off while the component store is trimmed (trim-winsxs).".into());
                             } else {
                                 self.options[i].1 = !self.options[i].1;
                             }
@@ -1382,12 +1451,10 @@ impl App {
                             if self.core_removals || self.mode == Mode::Core {
                                 to_custom(self);
                                 self.core_removals = false;
-                            } else if !self.core_ack {
+                            } else {
+                                // Core's removals are confirmed every time they are added
                                 to_custom(self);
                                 self.confirm_core = true;
-                            } else {
-                                to_custom(self);
-                                self.core_removals = true;
                             }
                         }
                         _ => {}
@@ -1497,17 +1564,7 @@ impl App {
                     return;
                 }
                 if matches!(code, KeyCode::Enter | KeyCode::Char('b')) {
-                    if lean11_core::build::lacks_privileges() {
-                        self.message = Some("With LEAN11_WIMLIB=1 building needs root: start the wizard with sudo.".into());
-                    } else if self.usb_out != 1 && PathBuf::from(&self.output).exists() {
-                        self.message = Some(format!("{} exists; choose another output name in Settings.", self.output));
-                    } else if !self.breaking_ack
-                        && !lean11_core::knowledge::breaking_choices(&self.recipe(), (!self.inv.is_empty()).then_some(self.inv.as_slice())).is_empty()
-                    {
-                        self.confirm_breaking = true;
-                    } else {
-                        self.begin_build();
-                    }
+                    self.try_build();
                 }
             }
             Step::Build => {
@@ -1938,6 +1995,21 @@ fn render(f: &mut Frame, app: &mut App) {
                     lines.push(Line::raw(format!("  • {:?} {:?}: {}", a.mode, a.kind, a.identity)));
                 }
             }
+            let irreversible: Vec<&str> = lean11_core::catalog::IRREVERSIBLE
+                .iter()
+                .filter(|id| r.options.iter().any(|o| o == *id))
+                .filter_map(|id| lean11_core::catalog::option(id).map(|o| o.title))
+                .collect();
+            if !irreversible.is_empty() && !r.is_core() {
+                lines.push(Line::raw(""));
+                lines.push(Line::styled("Irreversible (cannot be undone on the installed system):", rating_style(Some(Rating::Breaks)).add_modifier(Modifier::BOLD)));
+                for t in &irreversible {
+                    lines.push(Line::styled(format!("  • {t}"), rating_style(Some(Rating::Breaks))));
+                }
+                if r.trims_winsxs() {
+                    lines.push(Line::styled("  Windows Update is off: the trimmed system cannot be updated or repaired.", rating_style(Some(Rating::Breaks))));
+                }
+            }
             if app.mode == Mode::Core || app.core_removals {
                 lines.push(Line::raw(""));
                 if app.mode != Mode::Core {
@@ -2016,6 +2088,24 @@ fn render(f: &mut Frame, app: &mut App) {
             f,
             o.title,
             &format!("{}\n\nThis cannot be undone on the installed system. Use it only where you accept that.\n\nPress y to accept, n to go back.", o.description),
+        );
+    }
+    if app.confirm_irreversible {
+        let r = app.recipe();
+        let names: Vec<String> = r
+            .irreversible_choices()
+            .iter()
+            .map(|id| lean11_core::catalog::option(id).map_or_else(|| "Lean11 Core (component store, recovery, Windows Update, Defender)".to_string(), |o| o.title.to_string()))
+            .collect();
+        popup(
+            f,
+            "Irreversible choices",
+            &format!(
+                "This build turns on choices that cannot be undone on the installed system:\n\n  {}\n\n\
+                 They came with the loaded recipe or template; their saved acknowledgement is not reused. \
+                 A trimmed component store cannot take updates, so Windows Update stays off.\n\nPress y to accept and build, n to go back.",
+                names.join("\n  ")
+            ),
         );
     }
     if app.confirm_core {

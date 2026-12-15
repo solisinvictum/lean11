@@ -3,6 +3,19 @@
 Release notes of every version, newest first. The release workflow publishes the section of a tag as its
 GitHub release text (a tag without a section fails the release).
 
+## v0.4.2
+
+### Changed
+- Irreversible options (`remove-winre`, `trim-winsxs`, Core) are no longer taken over silently from a loaded recipe or template ([#17](https://github.com/solisinvictum/lean11/issues/17)). An acknowledgement saved in the file is not reused: on the command line `--recipe` and `--template` need `--accept-core` again (and `--accept-expert` / `--accept-breaking` for custom actions and red choices, which now also work together with `--recipe`); the TUI asks before the build. New templates no longer store acknowledgements.
+- TUI: every irreversible option asks on its own when ticked, not only the first one, and adding Core's removals always asks. The review lists irreversible options in red.
+- `trim-winsxs` turns Windows Update off as well (`disable-windows-update`). A trimmed component store cannot take updates, so Windows Update used to download and fail the same updates forever (0x800F081F, 0x80073712). Recipes made before this version get the update lock too.
+- README: the macOS install with `curl` checks the download against its `.sha256` file.
+
+### Fixed
+- lean11 never reads or writes through a symbolic link inside a Windows image. Links only appear when images are mounted with wimlib (`LEAN11_WIMLIB=1`); a crafted image could otherwise make the build read or overwrite files outside the image (files taken from boot.wim, Windows\Setup files, scripts, Group Policy, winpeshl.ini). A link in a media folder given as source (for example a linked install.wim) still works.
+
+**Full Changelog**: https://github.com/solisinvictum/lean11/compare/v0.4.1...v0.4.2
+
 ## v0.4.1
 
 ### Fixed

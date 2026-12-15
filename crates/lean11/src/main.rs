@@ -482,7 +482,8 @@ struct BuildArgs {
     #[arg(long)]
     core: bool,
     /// Accept that Core loses updates, recovery and antivirus protection (required for --mode core, --core
-    /// and the irreversible options remove-winre and trim-winsxs)
+    /// and the irreversible options remove-winre and trim-winsxs, also when they come from --recipe or
+    /// --template: an acknowledgement saved there is not reused)
     #[arg(long)]
     accept_core: bool,
     /// Privacy settings preset: recommended, strict or none (see `lean11 privacy list`)
@@ -1071,6 +1072,12 @@ fn build(a: BuildArgs) -> Result<()> {
         // modified preset recipes load as Custom (Core's removals kept)
         let mut r: Recipe = serde_json::from_slice(&std::fs::read(r)?)?;
         r.normalize_mode();
+        // a saved acknowledgement was given for another build: irreversible options, custom actions and
+        // red choices are accepted again on this command line
+        r.forget_acknowledgements();
+        r.core_acknowledged = a.accept_core;
+        r.expert_acknowledged = a.accept_expert;
+        r.breaking_acknowledged = a.accept_breaking;
         if let Some(s) = &a.source {
             r.source = s.clone();
         } else if !r.source.exists() {
@@ -1233,6 +1240,11 @@ fn build(a: BuildArgs) -> Result<()> {
     };
     let mut recipe = recipe;
     recipe.no_iso = a.usb_only;
+    // refused acknowledgements are reported before a USB stick is asked for
+    recipe.validate()?;
+    if recipe.trims_winsxs() && !recipe.is_core() {
+        eprintln!("note: trim-winsxs turns Windows Update off as well (a trimmed component store cannot take updates)");
+    }
     let target = usb_target(&a)?;
     let mut b = Builder::new(&work, recipe, &mut sink)?;
     b.cancel = Some(stop_flag());
@@ -1946,7 +1958,7 @@ fn inventory_cmd(source: PathBuf, edition: Option<String>, kind: Option<String>,
 
 fn info(source: PathBuf) -> Result<()> {
     let images = if source.is_dir() {
-        let wim = lean11_wim::resolve_ci(&source, "sources/install.wim").or_else(|| lean11_wim::resolve_ci(&source, "sources/install.esd"))
+        let wim = lean11_wim::resolve_ci_user(&source, "sources/install.wim").or_else(|| lean11_wim::resolve_ci_user(&source, "sources/install.esd"))
             .ok_or_else(|| anyhow::anyhow!("no sources/install.wim|esd"))?;
         lean11_wim::info(&wim)?
     } else if source.extension().is_some_and(|e| e.eq_ignore_ascii_case("iso")) {

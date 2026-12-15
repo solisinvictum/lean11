@@ -163,7 +163,8 @@ pub static OPTIONS: &[CleanupOption] = &[
         kind: Kind::System, balanced: false, minimal: false, targets: &[] },
     CleanupOption { id: "trim-winsxs", title: "Trim the component store (WinSxS)",
         description: "Delete WinSxS component folders except common controls, GDI+, CRT and servicing. The image can no longer be \
-         updated, repaired or get features added; setup switches to the legacy installer. Irreversible.",
+         updated, repaired or get features added, so Windows Update is turned off with it; setup switches to the legacy \
+         installer. Irreversible.",
         kind: Kind::System, balanced: false, minimal: false, targets: &[] },
 ];
 
@@ -323,7 +324,7 @@ pub fn local_account_ops() -> Vec<RegOp> {
 pub const UPDATE_SERVICES: &[&str] = &["wuauserv", "UsoSvc", "WaaSMedicSvc"];
 pub const DEFENDER_SERVICES: &[&str] = &["WinDefend", "WdNisSvc", "WdNisDrv", "WdFilter", "Sense"];
 
-fn update_policy_ops() -> Vec<RegOp> {
+pub fn update_policy_ops() -> Vec<RegOp> {
     let mut v = Vec::new();
     reg!(v, Software, r"Policies\Microsoft\Windows\WindowsUpdate\AU", "NoAutoUpdate", dword 1);
     reg!(v, Software, r"Policies\Microsoft\Windows\WindowsUpdate", "DisableWindowsUpdateAccess", dword 1);

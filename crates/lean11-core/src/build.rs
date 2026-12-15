@@ -97,8 +97,10 @@ impl Recipe {
     pub fn disables_defender(&self) -> bool {
         self.is_core() || self.has("disable-defender")
     }
+    /// A trimmed component store cannot take updates, so Windows Update is off with it (else it
+    /// retries the same updates forever, 0x800F081F / 0x80073712).
     pub fn disables_updates(&self) -> bool {
-        self.is_core() || self.has("disable-windows-update")
+        self.is_core() || self.has("disable-windows-update") || self.has("trim-winsxs")
     }
     /// The update roles a build with `updates` integrates (`lean11_updates::fetch` downloads only
     /// these): no Defender parts when Defender is disabled, no Safe OS update without WinRE.
@@ -119,8 +121,35 @@ impl Recipe {
         self.is_core() || self.has("trim-winsxs")
     }
 
+    /// The irreversible choices of this recipe ("Core" or the ids of `catalog::IRREVERSIBLE`); each
+    /// needs the acknowledgement given for this build, never one saved in a recipe or template.
+    pub fn irreversible_choices(&self) -> Vec<&'static str> {
+        if self.is_core() {
+            return vec!["Core"];
+        }
+        catalog::IRREVERSIBLE.iter().copied().filter(|id| self.has(id)).collect()
+    }
+
+    /// Drops the acknowledgements a loaded recipe or template carries: they were given for another
+    /// build and are asked again (CLI `--accept-*`, wizard prompt).
+    pub fn forget_acknowledgements(&mut self) {
+        self.core_acknowledged = false;
+        self.expert_acknowledged = false;
+        self.breaking_acknowledged = false;
+    }
+
+    /// `trim-winsxs` turns `disable-windows-update` on (see `disables_updates`); returns whether it was added.
+    pub fn imply_update_off(&mut self) -> bool {
+        if self.has("trim-winsxs") && !self.has("disable-windows-update") {
+            self.options.push("disable-windows-update".into());
+            return true;
+        }
+        false
+    }
+
     /// A preset whose removal set was changed becomes Custom, keeping Core's removals when they were on.
     pub fn normalize_mode(&mut self) {
+        self.imply_update_off();
         if self.mode == Mode::Custom {
             return;
         }
@@ -167,7 +196,7 @@ impl Recipe {
         }
         crate::privacy::resolve(self, &mut |_| {})?;
         if (self.removes_winre() || self.trims_winsxs()) && !self.core_acknowledged {
-            bail!("Removing WinRE or trimming WinSxS is irreversible and requires acknowledgement (--accept-core).");
+            bail!("Irreversible on the installed system, acknowledgement required (--accept-core): {}.", self.irreversible_choices().join(", "));
         }
         if !self.actions.is_empty() && !self.expert_acknowledged {
             bail!("Custom removals require acknowledgement of the risk of an unbootable image.");
@@ -368,8 +397,8 @@ fn validate_image(img: &ImageInfo) -> Result<()> {
 /// Editions of an ISO (read from the install image header, no extraction) or a media directory.
 pub fn source_images(source: &Path) -> Result<Vec<ImageInfo>> {
     let images = if source.is_dir() {
-        let wim = lean11_wim::resolve_ci(source, "sources/install.wim")
-            .or_else(|| lean11_wim::resolve_ci(source, "sources/install.esd"))
+        let wim = lean11_wim::resolve_ci_user(source, "sources/install.wim")
+            .or_else(|| lean11_wim::resolve_ci_user(source, "sources/install.esd"))
             .ok_or_else(|| anyhow!("source has no sources/install.wim or install.esd"))?;
         lean11_wim::info(&wim)?
     } else if source.is_file() {
@@ -707,7 +736,7 @@ impl<'a> Builder<'a> {
         let src = &self.job.recipe.source;
         if src.is_dir() {
             for name in ["sources/install.wim", "sources/install.esd"] {
-                if let Some(p) = lean11_wim::resolve_ci(src, name).filter(|p| p.is_file()) {
+                if let Some(p) = lean11_wim::resolve_ci_user(src, name).filter(|p| p.is_file()) {
                     return Ok(p);
                 }
             }
@@ -963,7 +992,7 @@ impl<'a> Builder<'a> {
             f.flush()?;
         } else if src.is_dir() {
             self.job.label = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            if omit_sxs && let Some(sxs) = lean11_wim::resolve_ci(&src, "sources/sxs") {
+            if omit_sxs && let Some(sxs) = lean11_wim::resolve_ci_user(&src, "sources/sxs") {
                 self.job.omitted_setup_bytes = dir_size(&sxs);
             }
             copy_tree(&src, &media, "", &skip)?;
@@ -1469,10 +1498,10 @@ impl<'a> Builder<'a> {
         }
         let lang = self.job.image.as_ref().map(|i| i.default_language.clone()).filter(|l| !l.is_empty()).unwrap_or_else(|| "en-US".into());
         self.log(&format!("Adding software ({}), language {lang}", self.job.recipe.software.join(", ")));
-        let win = lean11_wim::resolve_ci(root, "Windows").ok_or_else(|| anyhow!("image has no Windows directory"))?;
-        let setup = lean11_wim::resolve_ci(root, "Windows/Setup").unwrap_or_else(|| win.join("Setup"));
-        let files = lean11_wim::resolve_ci(&setup, "Files").unwrap_or_else(|| setup.join("Files"));
-        let dir = lean11_wim::resolve_ci(&files, "Software").unwrap_or_else(|| files.join("Software"));
+        lean11_wim::resolve_ci(root, "Windows").ok_or_else(|| anyhow!("image has no Windows directory"))?;
+        let setup = lean11_wim::resolve_or_new(root, "Windows/Setup")?;
+        let files = lean11_wim::resolve_or_new(&setup, "Files")?;
+        let dir = lean11_wim::resolve_or_new(&files, "Software")?;
         let ids = self.job.recipe.software.clone();
         let staged = crate::software::stage(&ids, arch, &lang, &dir, &mut |m| self.log(&format!("   {m}")))?;
         add_setupcomplete(root, crate::software::SETUPCOMPLETE_LINE)?;
@@ -1495,17 +1524,17 @@ impl<'a> Builder<'a> {
         let Some(key) = self.job.recipe.ssh_authorized_key.clone() else { return Ok(()) };
         self.log("Adding the OpenSSH server and the authorized key (built-in Administrator).");
         let msi = lean11_msdl::openssh::msi(arch, &mut |m| self.log(m))?;
-        let win = lean11_wim::resolve_ci(root, "Windows").ok_or_else(|| anyhow!("image has no Windows directory"))?;
-        let setup = lean11_wim::resolve_ci(root, "Windows/Setup").unwrap_or_else(|| win.join("Setup"));
+        lean11_wim::resolve_ci(root, "Windows").ok_or_else(|| anyhow!("image has no Windows directory"))?;
+        let setup = lean11_wim::resolve_or_new(root, "Windows/Setup")?;
         // existing directories in any letter case are reused (the image is case-insensitive)
-        let files = lean11_wim::resolve_ci(&setup, "Files").unwrap_or_else(|| setup.join("Files"));
+        let files = lean11_wim::resolve_or_new(&setup, "Files")?;
         fs::create_dir_all(&files)?;
-        fs::copy(&msi, files.join("OpenSSH.msi")).with_context(|| "cannot stage OpenSSH.msi")?;
+        fs::copy(&msi, lean11_wim::resolve_or_new(&files, "OpenSSH.msi")?).with_context(|| "cannot stage OpenSSH.msi")?;
         let keys = ssh::authorized_keys(&key).ok_or_else(|| anyhow!("the SSH key is not a valid OpenSSH public key"))?;
         self.log(&format!("authorized keys: {}", ssh::key_summary(&key)));
-        fs::write(files.join("lean11_authorized_key.pub"), keys.iter().map(|k| format!("{k}\r\n")).collect::<String>())?;
-        fs::write(files.join("lean11-ssh-setup.ps1"), ssh::setup_script())?;
-        fs::write(files.join("lean11.psm1"), ssh::MODULE_PSM1)?;
+        fs::write(lean11_wim::resolve_or_new(&files, "lean11_authorized_key.pub")?, keys.iter().map(|k| format!("{k}\r\n")).collect::<String>())?;
+        fs::write(lean11_wim::resolve_or_new(&files, "lean11-ssh-setup.ps1")?, ssh::setup_script())?;
+        fs::write(lean11_wim::resolve_or_new(&files, "lean11.psm1")?, ssh::MODULE_PSM1)?;
         add_setupcomplete(root, ssh::SETUPCOMPLETE_LINE)?;
         self.op("ssh".into(), "Add OpenSSH server and authorized key (Administrator)".into(), "Completed", None, None);
         self.job.removed.push("added OpenSSH server + authorized key (Administrator)".into());
@@ -1569,8 +1598,12 @@ impl<'a> Builder<'a> {
                     // the mount is released also when a copy fails
                     let copied = ["sources/setup.exe", "sources/setuphost.exe", "Windows/Boot/EFI/bootmgfw.efi", "Windows/Boot/EFI/bootmgr.efi", "Windows/Boot/EFI/boot.stl"]
                         .iter()
-                        .filter_map(|rel| lean11_wim::resolve_ci(&mount.dir, rel).map(|src| (src, *rel)))
-                        .try_for_each(|(src, rel)| fs::copy(&src, saved.join(rel.rsplit('/').next().unwrap_or(rel))).map(|_| ()));
+                        .try_for_each(|rel| -> Result<()> {
+                            if let Some(src) = image_entry(&mount.dir, rel, false)? {
+                                fs::copy(&src, saved.join(rel.rsplit('/').next().unwrap_or(rel)))?;
+                            }
+                            Ok(())
+                        });
                     let discarded = mount.discard(&mut |_| {});
                     copied?;
                     discarded?;
@@ -1588,13 +1621,13 @@ impl<'a> Builder<'a> {
             let before: Vec<Option<Vec<u8>>> = if img.index == setup_index {
                 let read = setup_bins
                     .iter()
-                    .map(|rel| lean11_wim::resolve_ci(&mount.dir, rel).map(fs::read).transpose())
-                    .collect::<std::io::Result<Vec<_>>>();
+                    .map(|rel| image_entry(&mount.dir, rel, false)?.map(|p| fs::read(p).map_err(anyhow::Error::from)).transpose())
+                    .collect::<Result<Vec<_>>>();
                 match read {
                     Ok(v) => v,
                     Err(e) => {
                         let _ = mount.discard(&mut |_| {});
-                        return Err(anyhow::Error::from(e).context("reading Windows Setup's setup binaries"));
+                        return Err(e.context("reading Windows Setup's setup binaries"));
                     }
                 }
             } else {
@@ -1611,16 +1644,16 @@ impl<'a> Builder<'a> {
                 // setup files the cumulative update did not service (see dynamic::refresh_setup_sources)
                 if img.index == setup_index
                     && let Some(du) = setup_du
-                    && let Some(host) = lean11_wim::resolve_ci(&mount.dir, "sources/setuphost.exe")
+                    && let Some(host) = image_entry(&mount.dir, "sources/setuphost.exe", false)?
                     && before.get(1).and_then(|b| b.as_deref()) == Some(fs::read(&host)?.as_slice())
-                    && let Some(src_dir) = lean11_wim::resolve_ci(&mount.dir, "sources")
+                    && let Some(src_dir) = image_entry(&mount.dir, "sources", true)?
                 {
                     let n = crate::dynamic::refresh_setup_sources(&src_dir, du, &work.join("setupdu"))?;
                     s.push_str(&format!("; Windows Setup's sources not serviced by the cumulative update: {n} files from the Setup Dynamic Update"));
                 }
                 if img.index == setup_index {
                     for rel in ["sources/setup.exe", "sources/setuphost.exe", "Windows/Boot/EFI/bootmgfw.efi", "Windows/Boot/EFI/bootmgr.efi", "Windows/Boot/EFI/boot.stl"] {
-                        if let Some(src) = lean11_wim::resolve_ci(&mount.dir, rel) {
+                        if let Some(src) = image_entry(&mount.dir, rel, false)? {
                             let name = rel.rsplit('/').next().unwrap_or(rel);
                             if let Some(i) = setup_bins.iter().position(|b| b == &rel)
                                 && before.get(i).and_then(|b| b.as_deref()) == Some(fs::read(&src)?.as_slice())
@@ -1694,7 +1727,7 @@ impl<'a> Builder<'a> {
         let mut targets: Vec<(PathBuf, PathBuf)> = Vec::new();
         for name in ["setup.exe", "setuphost.exe"] {
             if saved.join(name).is_file() {
-                let dst = lean11_wim::resolve_ci(&media, &format!("sources/{name}")).unwrap_or_else(|| media.join("sources").join(name));
+                let dst = lean11_wim::resolve_or_new(&media, &format!("sources/{name}"))?;
                 targets.push((saved.join(name), dst));
             }
         }
@@ -1718,7 +1751,7 @@ impl<'a> Builder<'a> {
             }
         }
         if saved.join("boot.stl").is_file() {
-            let dst = lean11_wim::resolve_ci(&media, "efi/microsoft/boot/boot.stl").unwrap_or_else(|| media.join("efi/microsoft/boot/boot.stl"));
+            let dst = lean11_wim::resolve_or_new(&media, "efi/microsoft/boot/boot.stl")?;
             targets.push((saved.join("boot.stl"), dst));
         }
         let mut out = Vec::new();
@@ -1812,6 +1845,9 @@ impl<'a> Builder<'a> {
         }
         if self.job.recipe.is_core() {
             ops.extend(catalog::core_policy_ops());
+        } else if self.job.recipe.disables_updates() && !self.job.recipe.options.iter().any(|o| o == "disable-windows-update") {
+            // trim-winsxs of a recipe made before it implied disable-windows-update
+            ops.extend(catalog::update_policy_ops());
         }
         let mut count = 0;
         for op in ops {
@@ -1948,7 +1984,7 @@ impl<'a> Builder<'a> {
             let scripts = setup_scripts_dir(root)?;
             let put = |name: &str, text: Option<String>| -> Result<()> {
                 if let Some(t) = text {
-                    let path = lean11_wim::resolve_ci(&scripts, name).unwrap_or_else(|| scripts.join(name));
+                    let path = lean11_wim::resolve_or_new(&scripts, name)?;
                     fs::write(path, t)?;
                 }
                 Ok(())
@@ -1957,10 +1993,10 @@ impl<'a> Builder<'a> {
             put(crate::privacy::AFTER_SETUP_USER_SCRIPT, crate::privacy::after_setup_user_script(&privacy))?;
             if let Some(entries) = crate::privacy::registry_pol_entries(&privacy) {
                 let sys32 = lean11_wim::resolve_ci(root, "Windows/System32").ok_or_else(|| anyhow!("image has no System32"))?;
-                let gp = lean11_wim::resolve_ci(&sys32, "GroupPolicy").unwrap_or_else(|| sys32.join("GroupPolicy"));
-                let machine = lean11_wim::resolve_ci(&gp, "Machine").unwrap_or_else(|| gp.join("Machine"));
+                let gp = lean11_wim::resolve_or_new(&sys32, "GroupPolicy")?;
+                let machine = lean11_wim::resolve_or_new(&gp, "Machine")?;
                 fs::create_dir_all(&machine)?;
-                let pol = lean11_wim::resolve_ci(&machine, "Registry.pol").unwrap_or_else(|| machine.join("Registry.pol"));
+                let pol = lean11_wim::resolve_or_new(&machine, "Registry.pol")?;
                 let old = if pol.is_file() { Some(fs::read(&pol)?) } else { None };
                 let new = crate::privacy::registry_pol(old.as_deref(), &entries)?;
                 let changed = old.as_deref() != Some(new.as_slice());
@@ -1968,7 +2004,7 @@ impl<'a> Builder<'a> {
                     fs::write(&pol, new)?;
                 }
                 // gpt.ini must name the registry extension; the version only rises when the policy changed
-                let ini = lean11_wim::resolve_ci(&gp, "gpt.ini").unwrap_or_else(|| gp.join("gpt.ini"));
+                let ini = lean11_wim::resolve_or_new(&gp, "gpt.ini")?;
                 let (old_ini, utf16) = if ini.is_file() {
                     let b = fs::read(&ini)?;
                     match b.strip_prefix(&[0xff, 0xfe]) {
@@ -2090,7 +2126,7 @@ impl<'a> Builder<'a> {
                 }
                 let sys32 = lean11_wim::resolve_ci(&m.dir, "Windows/System32").unwrap();
                 let content = format!("[LaunchApps]\r\n%SYSTEMROOT%\\System32\\wpeinit.exe\r\n%SYSTEMDRIVE%\\{}\r\n", exe.replace('/', "\\"));
-                let ini = lean11_wim::resolve_ci(&m.dir, "Windows/System32/winpeshl.ini").unwrap_or(sys32.join("winpeshl.ini"));
+                let ini = lean11_wim::resolve_or_new(&sys32, "winpeshl.ini")?;
                 fs::write(&ini, &content)?;
                 self.log(&format!("setup image: legacy installer {exe}"));
             }
@@ -2206,9 +2242,9 @@ impl<'a> Builder<'a> {
 
 /// `Windows/Setup/Scripts` of the image (existing directories in any letter case are reused).
 fn setup_scripts_dir(root: &Path) -> Result<PathBuf> {
-    let win = lean11_wim::resolve_ci(root, "Windows").ok_or_else(|| anyhow!("image has no Windows directory"))?;
-    let setup = lean11_wim::resolve_ci(root, "Windows/Setup").unwrap_or_else(|| win.join("Setup"));
-    let scripts = lean11_wim::resolve_ci(&setup, "Scripts").unwrap_or_else(|| setup.join("Scripts"));
+    lean11_wim::resolve_ci(root, "Windows").ok_or_else(|| anyhow!("image has no Windows directory"))?;
+    let setup = lean11_wim::resolve_or_new(root, "Windows/Setup")?;
+    let scripts = lean11_wim::resolve_or_new(&setup, "Scripts")?;
     fs::create_dir_all(&scripts)?;
     Ok(scripts)
 }
@@ -2217,7 +2253,7 @@ fn setup_scripts_dir(root: &Path) -> Result<PathBuf> {
 /// its own commands are kept, an unreadable one stops the build instead of being replaced.
 fn add_setupcomplete(root: &Path, line: &str) -> Result<()> {
     let scripts = setup_scripts_dir(root)?;
-    let sc = lean11_wim::resolve_ci(&scripts, "SetupComplete.cmd").unwrap_or_else(|| scripts.join("SetupComplete.cmd"));
+    let sc = lean11_wim::resolve_or_new(&scripts, "SetupComplete.cmd")?;
     let existing = if sc.is_file() {
         let bytes = fs::read(&sc).with_context(|| format!("cannot read {}", sc.display()))?;
         Some(String::from_utf8(bytes).map_err(|_| anyhow!("the image's SetupComplete.cmd is not ASCII/UTF-8; it was left unchanged"))?)
@@ -2339,6 +2375,30 @@ pub fn recipe_for(mode: Mode, source: PathBuf, output: PathBuf) -> Recipe {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn image_entries_do_not_follow_links_out_of_the_image() {
+        let base = std::env::temp_dir().join(format!("lean11-imgentry-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let (root, outside) = (base.join("mount"), base.join("secret"));
+        fs::create_dir_all(root.join("sources")).unwrap();
+        fs::create_dir_all(root.join("Windows/Boot")).unwrap();
+        fs::write(&outside, b"host file").unwrap();
+        fs::write(root.join("sources/setup.exe"), b"MZ").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("sources/setuphost.exe")).unwrap();
+        std::os::unix::fs::symlink(&base, root.join("Windows/Boot/EFI")).unwrap();
+        assert_eq!(image_entry(&root, "Sources/Setup.exe", false).unwrap(), Some(root.join("sources/setup.exe")));
+        assert!(image_entry(&root, "sources/setuphost.exe", false).is_err());
+        // a linked folder: the entry below it resolves outside the image
+        fs::write(base.join("bootmgfw.efi"), b"x").unwrap();
+        assert!(image_entry(&root, "Windows/Boot/EFI/bootmgfw.efi", false).is_err());
+        assert!(image_entry(&root, "sources", true).unwrap().is_some());
+        assert!(image_entry(&root, "sources/setup.exe", true).is_err());
+        assert_eq!(image_entry(&root, "sources/missing.exe", false).unwrap(), None);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
     #[test]
     fn long_names_fit_in_a_normal_workspace() {
         let dir = std::env::temp_dir().join(format!("lean11-namelimit-{}", std::process::id()));
@@ -2352,6 +2412,20 @@ mod tests {
 
 /// Replaces `dst` with a copy of `src` without leaving a truncated `dst` behind on failure: the copy is
 /// written next to it and renamed over it.
+/// An entry of an extracted image, found case-insensitively, that is a real file (or directory with
+/// `dir`) inside `root`: a link of a foreign image (a boot.wim off the media) is refused, so copying or
+/// writing through it cannot reach files outside the image.
+fn image_entry(root: &Path, rel: &str, dir: bool) -> Result<Option<PathBuf>> {
+    // a link anywhere below root is an error (resolve_or_new), a missing entry is None
+    let p = lean11_wim::resolve_or_new(root, rel).with_context(|| format!("the image's {rel}"))?;
+    let Ok(meta) = fs::symlink_metadata(&p) else { return Ok(None) };
+    let inside = fs::canonicalize(&p)?.starts_with(fs::canonicalize(root)?);
+    if meta.file_type().is_symlink() || !inside || (if dir { !meta.is_dir() } else { !meta.is_file() }) {
+        bail!("the image's {rel} is a link or not a regular {}; refusing to use it", if dir { "folder" } else { "file" });
+    }
+    Ok(Some(p))
+}
+
 fn replace_file(src: &Path, dst: &Path) -> Result<()> {
     let tmp = dst.with_file_name(format!("{}.lean11-new", dst.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
     if let Err(e) = fs::copy(src, &tmp) {

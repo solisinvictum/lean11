@@ -362,11 +362,11 @@ pub fn has_app(root: &Path) -> Result<bool> {
 /// first sign-in command are added by the build).
 pub fn stage_platform(root: &Path, exe: &Path) -> Result<()> {
     let win = lean11_wim::resolve_ci(root, "Windows").context("the image has no Windows directory")?;
-    let setup = lean11_wim::resolve_ci(&win, "Setup").unwrap_or_else(|| win.join("Setup"));
-    let files = lean11_wim::resolve_ci(&setup, "Files").unwrap_or_else(|| setup.join("Files"));
+    let setup = lean11_wim::resolve_or_new(&win, "Setup")?;
+    let files = lean11_wim::resolve_or_new(&setup, "Files")?;
     std::fs::create_dir_all(&files)?;
-    std::fs::copy(exe, files.join("lean11-SecurityHealthSetup.exe")).with_context(|| format!("staging {}", exe.display()))?;
-    std::fs::write(files.join("lean11-security-platform.ps1"), PLATFORM_SCRIPT.replace('\n', "\r\n"))?;
+    std::fs::copy(exe, lean11_wim::resolve_or_new(&files, "lean11-SecurityHealthSetup.exe")?).with_context(|| format!("staging {}", exe.display()))?;
+    std::fs::write(lean11_wim::resolve_or_new(&files, "lean11-security-platform.ps1")?, PLATFORM_SCRIPT.replace('\n', "\r\n"))?;
     Ok(())
 }
 

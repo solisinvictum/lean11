@@ -7,12 +7,8 @@ use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 
 /// `rel` (`/` separated) below `base`, reusing existing directories and files in any letter case.
-fn ci_path(base: &Path, rel: &str) -> PathBuf {
-    let mut p = base.to_path_buf();
-    for part in rel.split('/').filter(|x| !x.is_empty()) {
-        p = lean11_wim::resolve_ci(&p, part).unwrap_or_else(|| p.join(part));
-    }
-    p
+fn ci_path(base: &Path, rel: &str) -> Result<PathBuf> {
+    lean11_wim::resolve_or_new(base, rel)
 }
 
 /// Copies every file of the Setup Dynamic Update `cab` into `<media>/sources`; returns the written
@@ -25,13 +21,13 @@ pub fn apply_setup_du(media: &Path, cab: &Path, work: &Path) -> Result<Vec<Strin
     let _ = std::fs::remove_dir_all(work);
     std::fs::create_dir_all(work)?;
     pkg.extract_all(work)?;
-    let sources = ci_path(media, "sources");
+    let sources = ci_path(media, "sources")?;
     if !sources.is_dir() {
         bail!("the media has no sources folder");
     }
     let mut written = Vec::new();
     for e in pkg.entries() {
-        let dest = ci_path(&sources, &e.name);
+        let dest = ci_path(&sources, &e.name)?;
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;
         }

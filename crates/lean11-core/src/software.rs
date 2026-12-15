@@ -134,7 +134,7 @@ pub fn stage(ids: &[String], arch: &str, lang: &str, files: &Path, log: &mut dyn
                 let ins = lean11_msdl::winget::resolve(index.as_ref().unwrap(), &ids, arch, lang)
                     .with_context(|| format!("cannot resolve {}", p.name))?;
                 let path = lean11_msdl::winget::download(&ins, log)?;
-                fs::copy(&path, files.join(&ins.file_name)).with_context(|| format!("cannot stage {}", ins.file_name))?;
+                fs::copy(&path, lean11_wim::resolve_or_new(files, &ins.file_name)?).with_context(|| format!("cannot stage {}", ins.file_name))?;
                 let args = if p.extra_args.is_empty() { ins.args.clone() } else { format!("{} {}", ins.args, p.extra_args) };
                 log(&format!("{} {} ({}, {} installer, {})", p.name, ins.version, ins.id, ins.kind, ins.architecture));
                 staged.push(Staged {
@@ -153,7 +153,7 @@ pub fn stage(ids: &[String], arch: &str, lang: &str, files: &Path, log: &mut dyn
                 let ins = lean11_msdl::github::resolve(&p.github, &p.asset, &p.name, &p.args)
                     .with_context(|| format!("cannot resolve {}", p.name))?;
                 let path = lean11_msdl::winget::download(&ins, log)?;
-                fs::copy(&path, files.join(&ins.file_name)).with_context(|| format!("cannot stage {}", ins.file_name))?;
+                fs::copy(&path, lean11_wim::resolve_or_new(files, &ins.file_name)?).with_context(|| format!("cannot stage {}", ins.file_name))?;
                 log(&format!("{} {} (GitHub release of {}, {})", p.name, ins.version, p.github, ins.file_name));
                 staged.push(Staged {
                     id: p.id.clone(),
@@ -172,8 +172,8 @@ pub fn stage(ids: &[String], arch: &str, lang: &str, files: &Path, log: &mut dyn
                 if !script.contains("scoop") {
                     bail!("{SCOOP_INSTALLER_URL} does not look like Scoop's installer");
                 }
-                fs::write(files.join("scoop-install.ps1"), &script)?;
-                fs::write(files.join("scoop-user.ps1"), SCOOP_USER_SCRIPT)?;
+                fs::write(lean11_wim::resolve_or_new(files, "scoop-install.ps1")?, &script)?;
+                fs::write(lean11_wim::resolve_or_new(files, "scoop-user.ps1")?, SCOOP_USER_SCRIPT)?;
                 let sha = lean11_msdl::winget::sha256_hex(script.as_bytes());
                 log(&format!("{}: installer script {} (set up at sign-in)", p.name, &sha[..12]));
                 staged.push(Staged {
@@ -190,8 +190,8 @@ pub fn stage(ids: &[String], arch: &str, lang: &str, files: &Path, log: &mut dyn
             }
         }
     }
-    fs::write(files.join("software.json"), serde_json::to_string_pretty(&staged)?)?;
-    fs::write(files.join("lean11-software.ps1"), INSTALL_SCRIPT)?;
+    fs::write(lean11_wim::resolve_or_new(files, "software.json")?, serde_json::to_string_pretty(&staged)?)?;
+    fs::write(lean11_wim::resolve_or_new(files, "lean11-software.ps1")?, INSTALL_SCRIPT)?;
     Ok(staged)
 }
 

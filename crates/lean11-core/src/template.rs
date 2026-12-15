@@ -53,10 +53,11 @@ pub struct Template {
     pub ssh_authorized_key: Option<String>,
     #[serde(default)]
     pub label: Option<String>,
-    /// The acknowledgements given when the template was made (Core, custom actions).
-    #[serde(default)]
+    /// Acknowledgements written by lean11 before 0.4.2; read for compatibility, never applied (a
+    /// loaded choice is acknowledged again for the build it is used in).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub core_acknowledged: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub expert_acknowledged: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub breaking_acknowledged: bool,
@@ -89,9 +90,9 @@ impl Template {
             updates: r.updates,
             ssh_authorized_key: r.ssh_authorized_key.clone(),
             label: r.label.clone(),
-            core_acknowledged: r.core_acknowledged,
-            expert_acknowledged: r.expert_acknowledged,
-            breaking_acknowledged: r.breaking_acknowledged,
+            core_acknowledged: false,
+            expert_acknowledged: false,
+            breaking_acknowledged: false,
             setup_answers: crate::unattend::SetupAnswers { password: None, ..r.setup_answers.clone() },
         }
     }
@@ -151,9 +152,7 @@ impl Template {
         r.updates = self.updates;
         r.ssh_authorized_key = self.ssh_authorized_key.clone();
         r.label = self.label.clone();
-        r.core_acknowledged = self.core_acknowledged;
-        r.expert_acknowledged = self.expert_acknowledged;
-        r.breaking_acknowledged = self.breaking_acknowledged;
+        r.forget_acknowledgements();
         // the password stays when the template names the account the recipe already has
         let keep = (self.setup_answers.account.is_some() && self.setup_answers.account == r.setup_answers.account)
             .then(|| r.setup_answers.password.clone())
@@ -215,8 +214,45 @@ mod tests {
         assert_eq!(n.mode, Mode::Custom);
         assert_eq!(n.privacy, r.privacy);
         assert_eq!(n.actions, r.actions);
-        assert!(n.adapt_actions && n.expert_acknowledged);
+        assert!(n.adapt_actions && !n.expert_acknowledged);
+        assert!(n.validate().is_err(), "custom actions of a template need a fresh acknowledgement");
+        n.expert_acknowledged = true;
         n.validate().unwrap();
+    }
+
+    #[test]
+    fn irreversible_options_need_a_fresh_acknowledgement() {
+        // a template or recipe file written by lean11 0.4.1 carries the acknowledgement
+        let mut r = recipe_for(Mode::Custom, PathBuf::from("x.iso"), PathBuf::from("y.iso"));
+        r.options.extend(["trim-winsxs".to_string(), "remove-winre".to_string()]);
+        let mut t = Template::from_recipe(&r);
+        t.core_acknowledged = true;
+        t.expert_acknowledged = true;
+        t.breaking_acknowledged = true;
+        let json = serde_json::to_string(&t).unwrap();
+        let mut n = recipe_for(Mode::Lean, PathBuf::from("a.iso"), PathBuf::from("b.iso"));
+        n.core_acknowledged = true;
+        serde_json::from_str::<Template>(&json).unwrap().apply(&mut n);
+        assert!(!n.core_acknowledged && !n.expert_acknowledged && !n.breaking_acknowledged);
+        assert_eq!(n.irreversible_choices(), vec!["remove-winre", "trim-winsxs"]);
+        // trimming the component store turns Windows Update off, visibly in the options
+        assert!(n.options.iter().any(|o| o == "disable-windows-update") && n.disables_updates());
+        let e = n.validate().unwrap_err().to_string();
+        assert!(e.contains("--accept-core") && e.contains("trim-winsxs"), "{e}");
+        n.core_acknowledged = true;
+        n.validate().unwrap();
+        // a new template does not write the acknowledgements at all
+        let saved = serde_json::to_string(&Template::from_recipe(&n)).unwrap();
+        assert!(!saved.contains("acknowledged"), "{saved}");
+    }
+
+    #[test]
+    fn trim_winsxs_alone_turns_updates_off() {
+        let mut r = recipe_for(Mode::Custom, PathBuf::from("x.iso"), PathBuf::from("y.iso"));
+        r.options.push("trim-winsxs".into());
+        assert!(r.disables_updates());
+        assert!(r.imply_update_off());
+        assert!(!r.imply_update_off());
     }
 
     #[test]

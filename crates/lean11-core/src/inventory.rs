@@ -283,8 +283,8 @@ pub fn read_source(source: &Path, edition: Option<&str>, work: &Path, log: &mut 
     let _lock = crate::build::lock_dir(&dir).ok_or_else(|| anyhow!("cannot lock the inventory folder"))?;
     let result = (|| -> Result<Vec<Item>> {
         let wim = if source.is_dir() {
-            lean11_wim::resolve_ci(source, "sources/install.wim")
-                .or_else(|| lean11_wim::resolve_ci(source, "sources/install.esd"))
+            lean11_wim::resolve_ci_user(source, "sources/install.wim")
+                .or_else(|| lean11_wim::resolve_ci_user(source, "sources/install.esd"))
                 .ok_or_else(|| anyhow!("no sources/install.wim|esd"))?
         } else if source.extension().is_some_and(|e| e.eq_ignore_ascii_case("iso")) {
             let r = lean11_iso::UdfReader::open(source)?;

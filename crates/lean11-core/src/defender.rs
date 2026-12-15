@@ -66,7 +66,6 @@ pub fn add_defender_kit(root: &Path, kit_zip: &Path, arch: &str, work: &Path) ->
     if !info.arch.to_ascii_lowercase().contains(&arch.to_ascii_lowercase()) {
         bail!("the Defender package is for {}, the image is {arch}", info.arch);
     }
-    let temp = root.join("Windows/Temp");
     if let Some(t) = lean11_wim::resolve_ci(root, "Windows/Temp")
         && lean11_wim::resolve_ci(&t, "package-defender.xml").is_some()
     {
@@ -77,7 +76,7 @@ pub fn add_defender_kit(root: &Path, kit_zip: &Path, arch: &str, work: &Path) ->
     // target folders (existing ones keep their case)
     let pd = "ProgramData/Microsoft/Windows Defender";
     let target = |rel: &str| -> Result<std::path::PathBuf> {
-        let p = lean11_wim::resolve_ci(root, &format!("{pd}/{rel}")).unwrap_or_else(|| root.join(pd).join(rel));
+        let p = lean11_wim::resolve_or_new(root, &format!("{pd}/{rel}"))?;
         std::fs::create_dir_all(&p)?;
         Ok(p)
     };
@@ -86,9 +85,9 @@ pub fn add_defender_kit(root: &Path, kit_zip: &Path, arch: &str, work: &Path) ->
         let s = lean11_wim::resolve_ci(&cab_dir, src).with_context(|| format!("the Defender package has no {src}"))?;
         n += copy_tree(&s, &dst)?;
     }
-    let temp = lean11_wim::resolve_ci(root, "Windows/Temp").unwrap_or(temp);
+    let temp = lean11_wim::resolve_or_new(root, "Windows/Temp")?;
     std::fs::create_dir_all(&temp)?;
-    std::fs::write(temp.join("package-defender.xml"), xml.as_bytes())?;
+    std::fs::write(lean11_wim::resolve_or_new(&temp, "package-defender.xml")?, xml.as_bytes())?;
     let _ = std::fs::remove_dir_all(work);
     Ok(format!(
         "Defender {}: platform {}, engine {}, signatures {} ({n} files)",
@@ -113,7 +112,7 @@ pub fn add_msrt(root: &Path, exe: &Path, work: &Path) -> Result<String> {
     let pkg = lean11_cab::Package::open(&cab_path)?;
     let mrt = pkg.read("mrt.exe").context("the MSRT cabinet holds no mrt.exe")?;
     let sys = lean11_wim::resolve_ci(root, "Windows/System32").context("the image has no Windows\\System32")?;
-    let dest = lean11_wim::resolve_ci(&sys, "MRT.exe").unwrap_or_else(|| sys.join("MRT.exe"));
+    let dest = lean11_wim::resolve_or_new(&sys, "MRT.exe")?;
     std::fs::write(&dest, &mrt).with_context(|| format!("writing {}", dest.display()))?;
     let _ = std::fs::remove_dir_all(work);
     Ok(format!("MRT.exe ({} MB)", mrt.len() >> 20))
@@ -127,7 +126,7 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<usize> {
         let e = e?;
         let name = e.file_name();
         let name = name.to_string_lossy();
-        let to = lean11_wim::resolve_ci(dst, &name).unwrap_or_else(|| dst.join(&*name));
+        let to = lean11_wim::resolve_or_new(dst, &name)?;
         if e.file_type()?.is_dir() {
             std::fs::create_dir_all(&to)?;
             n += copy_tree(&e.path(), &to)?;

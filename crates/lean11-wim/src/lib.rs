@@ -536,7 +536,19 @@ impl Drop for FuseMount {
 }
 
 /// Finds a path inside a mounted image case-insensitively (Windows semantics). Returns the real path.
+/// A symbolic link below `root` (an image mounted with wimlib shows link reparse points as links) or a
+/// `..` part counts as not found: lean11 never reads or writes through a link of a foreign image.
 pub fn resolve_ci(root: &Path, rel: &str) -> Option<PathBuf> {
+    let mut cur = root.to_path_buf();
+    for part in rel.split(['/', '\\']).filter(|p| !p.is_empty() && *p != ".") {
+        cur = step_ci(&cur, part).ok()??;
+    }
+    Some(cur)
+}
+
+/// Like `resolve_ci` for a folder the user gave (a media folder as source), where links are the
+/// user's own (e.g. a linked install.wim): they are followed.
+pub fn resolve_ci_user(root: &Path, rel: &str) -> Option<PathBuf> {
     let mut cur = root.to_path_buf();
     for part in rel.split(['/', '\\']).filter(|p| !p.is_empty()) {
         let direct = cur.join(part);
@@ -548,6 +560,62 @@ pub fn resolve_ci(root: &Path, rel: &str) -> Option<PathBuf> {
         cur = found.path();
     }
     Some(cur)
+}
+
+/// Like `resolve_ci`, for a path that is written: the existing part is resolved case-insensitively,
+/// the missing rest is appended as given. Fails on a symbolic link or `..` below `root`, so a write
+/// cannot leave the image through a link in it.
+pub fn resolve_or_new(root: &Path, rel: &str) -> Result<PathBuf> {
+    let mut cur = root.to_path_buf();
+    let mut missing = false;
+    for part in rel.split(['/', '\\']).filter(|p| !p.is_empty() && *p != ".") {
+        if missing {
+            if part == ".." {
+                bail!("{rel}: '..' is not allowed in an image path");
+            }
+            cur.push(part);
+            continue;
+        }
+        match step_ci(&cur, part)? {
+            Some(next) => cur = next,
+            None => {
+                missing = true;
+                cur.push(part);
+            }
+        }
+    }
+    Ok(cur)
+}
+
+/// One path part below `dir`: the entry (exact name first, else any letter case), `None` when absent,
+/// an error for `..`, a symbolic link or a file system error (never "absent" for an entry that could
+/// not be inspected, so a write cannot go through an unchecked link).
+fn step_ci(dir: &Path, part: &str) -> Result<Option<PathBuf>> {
+    if part == ".." {
+        bail!("'..' is not allowed in an image path");
+    }
+    let direct = dir.join(part);
+    let found = match direct.symlink_metadata() {
+        Ok(m) => Some((direct, m)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut hit = None;
+            for e in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+                let e = e.with_context(|| format!("reading {}", dir.display()))?;
+                if e.file_name().to_string_lossy().eq_ignore_ascii_case(part) {
+                    let m = e.path().symlink_metadata().with_context(|| format!("reading {}", e.path().display()))?;
+                    hit = Some((e.path(), m));
+                    break;
+                }
+            }
+            hit
+        }
+        Err(e) => return Err(anyhow::Error::from(e).context(format!("reading {}", direct.display()))),
+    };
+    match found {
+        Some((p, m)) if m.file_type().is_symlink() => bail!("{} is a symbolic link; lean11 does not follow links in an image", p.display()),
+        Some((p, _)) => Ok(Some(p)),
+        None => Ok(None),
+    }
 }
 
 /// Picks an image: by index ("5"), exact name ("Windows 11 Pro") or edition id ("Professional").
@@ -580,6 +648,29 @@ pub fn lines(r: impl BufRead) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn image_paths_never_pass_a_link() {
+        let base = std::env::temp_dir().join(format!("lean11-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("img");
+        std::fs::create_dir_all(root.join("Windows/Setup")).unwrap();
+        std::fs::create_dir_all(base.join("host")).unwrap();
+        std::fs::write(base.join("host/key"), b"x").unwrap();
+        std::fs::write(root.join("Windows/hosts"), b"x").unwrap();
+        std::os::unix::fs::symlink(base.join("host"), root.join("Windows/Setup/Files")).unwrap();
+        std::os::unix::fs::symlink(base.join("host/key"), root.join("Windows/winpeshl.ini")).unwrap();
+        assert_eq!(resolve_ci(&root, "windows/HOSTS"), Some(root.join("Windows/hosts")));
+        assert_eq!(resolve_ci(&root, "Windows/Setup/Files/key"), None);
+        assert_eq!(resolve_ci(&root, "Windows/winpeshl.ini"), None);
+        assert_eq!(resolve_ci(&root, "Windows/../../host/key"), None);
+        assert_eq!(resolve_or_new(&root, "WINDOWS/setup/Scripts/x.cmd").unwrap(), root.join("Windows/Setup/Scripts/x.cmd"));
+        assert!(resolve_or_new(&root, "Windows/Setup/Files/OpenSSH.msi").is_err());
+        assert!(resolve_or_new(&root, "Windows/winpeshl.ini").is_err());
+        assert!(resolve_or_new(&root, "Windows/new/../../../host/key").is_err());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 
     const SAMPLE: &str = "WIM Information:\n----------------\nPath:           x\nImage Count:    2\n\nAvailable Images:\n----------------\n\
 Index:                  1\nName:                   Windows 11 Home\nDescription:            Windows 11 Home\nDisplay Name:           Windows 11 Home\n\

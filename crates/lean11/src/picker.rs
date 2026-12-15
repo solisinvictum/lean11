@@ -64,7 +64,7 @@ fn home() -> PathBuf {
 }
 
 fn is_media(dir: &Path) -> bool {
-    ["sources/install.wim", "sources/install.esd"].iter().any(|p| lean11_wim::resolve_ci(dir, p).is_some_and(|f| f.is_file()))
+    ["sources/install.wim", "sources/install.esd"].iter().any(|p| lean11_wim::resolve_ci_user(dir, p).is_some_and(|f| f.is_file()))
 }
 
 fn wanted_file(kind: Kind, name: &str) -> bool {
