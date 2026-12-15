@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>lean11 | Build trimmed, private Windows 11 ISOs on Linux, macOS and Windows</title>
+  <meta name="description" content="lean11 is a free, open-source tool that builds trimmed, private Windows 11 installation ISOs without DISM or a VM: remove bundled apps, apply verified privacy settings, integrate updates, write a bootable USB stick.">
+  <meta name="keywords" content="lean11, debloat Windows 11, Windows 11 ISO builder, tiny11 alternative, tiny11builder alternative, Windows 11 privacy, remove bloatware, Windows 11 without DISM, Windows ISO on Linux, Windows ISO on macOS">
+  <meta name="author" content="solisinvictum">
+  <meta name="robots" content="index, follow, max-image-preview:large">
+  <link rel="canonical" href="{{SITE_URL}}">
+  <link rel="icon" href="logo.svg" type="image/svg+xml">
+  <meta name="theme-color" content="#0b1622">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="lean11">
+  <meta property="og:title" content="lean11: trimmed, private Windows 11 ISOs on any OS">
+  <meta property="og:description" content="Remove bundled apps, apply verified privacy settings, integrate updates. Native reimplementation of DISM, runs on Linux, macOS and Windows. Free and open source.">
+  <meta property="og:url" content="{{SITE_URL}}">
+  <meta property="og:image" content="{{SITE_URL}}media/components.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="stylesheet" href="style.css">
+  <script type="application/ld+json">
+  {"@context":"https://schema.org","@type":"SoftwareApplication","name":"lean11","applicationCategory":"UtilitiesApplication",
+   "operatingSystem":"Linux, macOS, Windows","softwareVersion":"{{VERSION}}","license":"https://www.gnu.org/licenses/agpl-3.0.html",
+   "offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},"url":"{{SITE_URL}}","downloadUrl":"{{REPO_URL}}/releases/latest"}
+  </script>
+</head>
+<body>
+<header class="top">
+  <div class="wrap bar">
+    <a class="brand" href="#"><img src="logo.svg" alt="" width="28" height="28"> lean11</a>
+    <nav>
+      <a href="#features">Features</a>
+      <a href="#screens">Screenshots</a>
+      <a href="#download">Download</a>
+      <a href="#faq">FAQ</a>
+      <a href="{{REPO_URL}}" class="gh">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+<section class="hero">
+  <div class="wrap">
+    <p class="badge">Free and open source, AGPL-3.0, v{{VERSION}}</p>
+    <h1>Trimmed, private Windows&nbsp;11 ISOs.<br><span>Built on any OS.</span></h1>
+    <p class="lead">lean11 removes bundled apps and features, applies a verified catalog of privacy settings, integrates
+      the current updates and writes a bootable USB stick. It runs on Linux, macOS and Windows, without DISM and without a VM:
+      the Windows servicing it needs is reimplemented natively.</p>
+    <div class="cta">
+      <a class="btn primary" href="#download">Download v{{VERSION}}</a>
+      <a class="btn" href="{{REPO_URL}}">View on GitHub</a>
+    </div>
+    <figure class="demo">
+      <img src="media/lean11-demo.gif" alt="The lean11 terminal wizard turning a Windows 11 ISO into a trimmed ISO" width="1600" height="920" loading="lazy">
+      <figcaption>The wizard on a real Windows 11 26H2 ISO. The waits for the inventory and the build are cut out.</figcaption>
+    </figure>
+  </div>
+</section>
+
+<section class="modes">
+  <div class="wrap">
+    <h2>Three ways to build</h2>
+    <div class="grid three">
+      <article class="card">
+        <h3>Lean11</h3>
+        <p>Removes bundled apps and unwanted features while keeping Windows Update, Defender and recovery. The image stays
+          fully serviceable. The sensible default.</p>
+      </article>
+      <article class="card warn">
+        <h3>Lean11 Core</h3>
+        <p>Trims further: removes the component store and the recovery environment, disables Windows Update and Defender.
+          Cannot be updated or repaired, so it is meant for test VMs only. Asks before it does anything irreversible.</p>
+      </article>
+      <article class="card">
+        <h3>Custom</h3>
+        <p>Starts with nothing selected. Pick single apps, features, capabilities, packages, services and drivers from the
+          image's full inventory, plus privacy settings, software and SSH access.</p>
+      </article>
+    </div>
+  </div>
+</section>
+
+<section id="features">
+  <div class="wrap">
+    <h2>What it does</h2>
+    <div class="grid">
+      <article class="feat"><h3>Rated removals</h3><p>Every removable item carries a traffic light: green only the item goes, yellow other functions are affected, red setup or Windows breaks, proven by test installs.</p></article>
+      <article class="feat"><h3>Verified privacy catalog</h3><p>More than 160 settings for telemetry, ads, app permissions, AI features, search, browsers, Office and hardening. Each checked against the image's ADMX templates, Microsoft's docs or a test install.</p></article>
+      <article class="feat"><h3>Current updates built in</h3><p>Integrates the cumulative update, .NET, Defender and dynamic updates, so a fresh install starts patched. Checked file for file against DISM's own result.</p></article>
+      <article class="feat"><h3>No DISM, no VM</h3><p>WIM and ESD, the offline registry, the component store, Appx, UDF/ISO and the Microsoft download are built into one binary. No root needed to build.</p></article>
+      <article class="feat"><h3>Bootable USB stick</h3><p>Writes UEFI and legacy BIOS sticks itself, splits large images for FAT32, verifies everything by SHA-256 and recognizes Ventoy.</p></article>
+      <article class="feat"><h3>Setup answered</h3><p>Region, keyboard, network and privacy pages are answered for you. Optionally a local account and an OpenSSH server with your key.</p></article>
+      <article class="feat"><h3>Software at first boot</h3><p>Firefox, Chrome, Brave, VLC, GIMP and more, in the latest version from the winget catalog, checked by SHA-256 at build time and again by setup.</p></article>
+      <article class="feat"><h3>Templates and recipes</h3><p>Save your choice once and apply it to any ISO, also a newer one. Irreversible options are never taken over silently.</p></article>
+      <article class="feat"><h3>CLI, TUI and CI</h3><p>A terminal wizard for humans, a CLI for scripts, a container image and a GitHub Actions workflow that builds an ISO in your fork.</p></article>
+    </div>
+  </div>
+</section>
+
+<section id="screens" class="alt">
+  <div class="wrap">
+    <h2>What it looks like</h2>
+    <div class="grid shots">
+      <figure><a href="media/components.png"><img src="media/components.png" alt="Components step" loading="lazy" width="1600" height="920"></a><figcaption><b>Components.</b> Bundled apps and features with their rating and the effect of removing them.</figcaption></figure>
+      <figure><a href="media/privacy.png"><img src="media/privacy.png" alt="Privacy step" loading="lazy" width="1600" height="920"></a><figcaption><b>Privacy.</b> A curated catalog with documentation; one key selects all recommended settings.</figcaption></figure>
+      <figure><a href="media/custom.png"><img src="media/custom.png" alt="Custom step" loading="lazy" width="1600" height="920"></a><figcaption><b>Custom.</b> The full inventory of the chosen edition, named as in the image.</figcaption></figure>
+      <figure><a href="media/software.png"><img src="media/software.png" alt="Software step" loading="lazy" width="1600" height="920"></a><figcaption><b>Software.</b> Programs installed at the end of setup, latest version, SHA-256 checked.</figcaption></figure>
+      <figure><a href="media/review.png"><img src="media/review.png" alt="Review step" loading="lazy" width="1600" height="920"></a><figcaption><b>Review.</b> Everything that will happen, before anything is written.</figcaption></figure>
+      <figure><a href="media/build.png"><img src="media/build.png" alt="Finished build" loading="lazy" width="1600" height="920"></a><figcaption><b>Build.</b> Extracted, serviced natively, written back; the ISO comes with its SHA-256.</figcaption></figure>
+    </div>
+  </div>
+</section>
+
+<section id="download">
+  <div class="wrap">
+    <h2>Download</h2>
+    <p class="sub">Version {{VERSION}}, released {{DATE}}. One self-contained binary, no installer. <a href="{{RELEASE_URL}}">Release notes</a>, <a href="{{REPO_URL}}/releases">all releases</a></p>
+    <div class="grid three dl">
+      <article class="card" data-os="windows">
+        <h3>Windows 10/11 x64</h3>
+        <a class="btn primary" href="{{WINDOWS_URL}}">{{WINDOWS_FILE}}</a>
+        <p class="hash">SHA-256 <code>{{WINDOWS_SHA}}</code></p>
+        <p>Verify in PowerShell:</p>
+        <pre><code>(Get-FileHash .\{{WINDOWS_FILE}}).Hash -eq '{{WINDOWS_SHA}}'</code></pre>
+        <p class="note">Run <code>lean11.exe tui</code> in Windows Terminal. No admin rights needed. Exclude the working folder from Defender for much faster builds.</p>
+      </article>
+      <article class="card" data-os="linux">
+        <h3>Linux x86_64</h3>
+        <a class="btn primary" href="{{LINUX_URL}}">{{LINUX_FILE}}</a>
+        <p class="hash">SHA-256 <code>{{LINUX_SHA}}</code></p>
+        <p>Download, verify and unpack:</p>
+        <pre><code>base={{REPO_URL}}/releases/download/v{{VERSION}}
+curl -LO $base/{{LINUX_FILE}} -LO $base/{{LINUX_FILE}}.sha256
+sha256sum -c {{LINUX_FILE}}.sha256 &amp;&amp; tar xzf {{LINUX_FILE}}</code></pre>
+        <p class="note">Also available as a container: see the <a href="{{REPO_URL}}#container">README</a>.</p>
+      </article>
+      <article class="card" data-os="macos">
+        <h3>macOS Apple Silicon</h3>
+        <a class="btn primary" href="{{MACOS_URL}}">{{MACOS_FILE}}</a>
+        <p class="hash">SHA-256 <code>{{MACOS_SHA}}</code></p>
+        <p>Download, verify and unpack:</p>
+        <pre><code>base={{REPO_URL}}/releases/download/v{{VERSION}}
+curl -LO $base/{{MACOS_FILE}} -LO $base/{{MACOS_FILE}}.sha256
+shasum -a 256 -c {{MACOS_FILE}}.sha256 &amp;&amp; tar xzf {{MACOS_FILE}}</code></pre>
+        <p class="note">The binary is not notarized. A browser download needs <code>xattr -dr com.apple.quarantine &lt;folder&gt;</code> before the first start; <code>curl</code> sets no quarantine flag.</p>
+      </article>
+    </div>
+    <div class="quick">
+      <h3>First build</h3>
+<pre><code>lean11 tui                                        # the wizard: download or pick an ISO, choose, build
+lean11 download --lang en-US --out ~/iso          # latest Windows 11 ISO from Microsoft
+lean11 build Win11.iso --privacy recommended --out lean11.iso
+lean11 usb lean11.iso                             # write a bootable stick</code></pre>
+    </div>
+  </div>
+</section>
+
+<section id="faq" class="alt">
+  <div class="wrap narrow">
+    <h2>FAQ</h2>
+    <details><summary>Does Windows still get updates?</summary>
+      <p>Yes, with Lean11 and Custom: the image stays serviceable, Windows Update, Defender and recovery keep working.
+        Only Core (and the Custom options <code>trim-winsxs</code> and <code>disable-windows-update</code>) turn updates off.</p></details>
+    <details><summary>What are irreversible options?</summary>
+      <p><code>remove-winre</code> and <code>trim-winsxs</code> remove the recovery environment and the component store. An installed
+        Windows cannot get them back, cannot be repaired and (after trimming) cannot take updates. lean11 asks for each of them,
+        on the command line with <code>--accept-core</code>. A confirmation saved in a template or recipe is never reused.</p></details>
+    <details><summary>Where does Windows come from?</summary>
+      <p>From Microsoft: <code>lean11 download</code> fetches the official ISO, or you use one you already have. lean11 never
+        ships Windows, and Microsoft's license does not allow sharing the built ISO.</p></details>
+    <details><summary>Do I need Windows, DISM or administrator rights?</summary>
+      <p>No. lean11 builds on Linux, macOS or Windows as a normal user. Only writing a USB stick asks for administrator rights for that one step.</p></details>
+    <details><summary>How long does a build take?</summary>
+      <p>About 30 minutes on Linux, depending on the disk and the options. On Windows Defender scans the extracted image, so it takes
+        about twice as long unless the working folder is excluded. The working folder needs about 40 GiB free.</p></details>
+    <details><summary>How is this different from tiny11builder?</summary>
+      <p>tiny11builder is a PowerShell script around DISM and needs Windows. lean11 is a native program for all three systems with
+        a rated catalog of removals, verified privacy settings, update integration, templates and a USB writer.</p></details>
+    <details><summary>Was it built with AI?</summary>
+      <p>Yes, with heavy help from AI, which makes a project of this size possible next to a day job. Every feature is tested
+        by a human before it ships, and every removable item is rated by real test installs.</p></details>
+    <details><summary>Something broke. Where do I report it?</summary>
+      <p>Please open an <a href="{{REPO_URL}}/issues">issue on GitHub</a> with the <code>recipe.json</code> and
+        <code>build.log</code> from the job folder.</p></details>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <p>lean11 © 2026 solisinvictum, licensed under the <a href="{{REPO_URL}}/blob/main/LICENSE">GNU AGPL-3.0</a>.
+      Not affiliated with Microsoft. Windows is a trademark of Microsoft Corporation.</p>
+  </div>
+</footer>
+<script>
+  // highlight the download for the visitor's system; the page works without it
+  (function () {
+    var ua = navigator.userAgent, os = /Windows/.test(ua) ? "windows" : /Mac/.test(ua) ? "macos" : /Linux|X11/.test(ua) ? "linux" : "";
+    var el = os && document.querySelector('[data-os="' + os + '"]');
+    if (el) { el.classList.add("mine"); el.parentNode.prepend(el); }
+  })();
+</script>
+</body>
+</html>

@@ -23,7 +23,7 @@ and features, apply a verified catalog of privacy settings, add custom removals 
 reuse your choice as a template. The DISM, CBS and Appx operations it needs are reimplemented natively (offline
 servicing store, component manifests, provisioned apps, offline registry, Task Scheduler cache).
 
-The interface is a CLI and a terminal wizard (TUI).
+The interface is a CLI and a terminal wizard (TUI). Project page with downloads: https://solisinvictum.github.io/lean11/
 
 ![lean11 wizard: from the Windows ISO to a trimmed ISO](docs/media/lean11-demo.gif)
 
