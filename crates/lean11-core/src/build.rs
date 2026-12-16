@@ -227,6 +227,9 @@ impl Recipe {
     }
 }
 
+// Older builds recorded AppX failures as warnings and could checkpoint a partial removal.
+const LEGACY_APPX_WARNING: &str = "provisioned apps were not removed:";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Stage {
@@ -612,6 +615,9 @@ impl<'a> Builder<'a> {
         if job.discarded {
             bail!("This job's working copy was discarded; start a new build.");
         }
+        if job.stage >= Stage::Serviced && job.warnings.iter().any(|w| w.starts_with(LEGACY_APPX_WARNING)) {
+            bail!("This job's saved servicing stage recorded an AppX removal failure and may contain partial changes. Start a new build.");
+        }
         job.recipe.validate()?;
         if let Some(want) = &job.checkpoint.recipe
             && *want != recipe_digest(&job.recipe)?
@@ -794,7 +800,7 @@ impl<'a> Builder<'a> {
             return Err(e.context(format!(
                 "Build {kind}. The source was not changed. Working files and logs are retained at {}.{}",
                 self.dir.display(),
-                if resumable { " Verified saved progress exists; resume with lean11 build --resume <dir> to continue without repeating the finished work." } else { "" }
+                if resumable { " Resume with lean11 build --resume <dir> to verify and continue from saved progress." } else { "" }
             )));
         }
         let out = self.job.recipe.output.clone();
@@ -1291,13 +1297,16 @@ impl<'a> Builder<'a> {
         self.job.capabilities.clear();
         self.job.cleanup.clear();
         self.job.removed.clear();
+        self.job.warnings.retain(|w| !w.starts_with(LEGACY_APPX_WARNING));
         let mount_dir = self.dir.join("mount");
         let mount = Mount::rw(&self.working_wim(), 1, &mount_dir, &mut |l| self.log(l))?;
         let result = self.service_mounted(&mount);
         let r = match result {
             Ok(()) => mount.commit(&mut |l| self.log(l)),
             Err(e) => {
-                let _ = mount.discard(&mut |_| {});
+                if let Err(discard) = mount.discard(&mut |l| self.log(l)) {
+                    self.log(&format!("Could not discard the servicing workspace: {discard:#}"));
+                }
                 Err(e)
             }
         };
@@ -1387,13 +1396,19 @@ impl<'a> Builder<'a> {
         if !app_targets.is_empty() {
             let removed = appx::remove_provisioned(&root, &app_targets, &mut |s| self.log(s));
             match removed {
+                Ok(list) if list.is_empty() => {
+                    self.op("appx".into(), "Remove provisioned apps".into(), "Skipped", Some("No matching provisioned apps.".into()), None);
+                }
                 Ok(list) => {
                     for p in &list {
                         self.op(format!("app:{p}"), format!("Remove provisioned app: {p}"), "Completed", None, None);
                     }
                     self.job.removed.extend(list.into_iter().map(|p| format!("app {p}")));
                 }
-                Err(e) => self.warn(format!("provisioned apps were not removed: {e:#}")),
+                Err(e) => {
+                    self.op("appx".into(), "Remove provisioned apps".into(), "Failed", Some(format!("{e:#}")), None);
+                    return Err(e.context("AppX removal failed"));
+                }
             }
         }
 
