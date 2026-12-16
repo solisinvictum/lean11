@@ -137,7 +137,7 @@ def extract(wim, directory):
     return directory
 
 
-def check_app(image, removed):
+def check_app(image, removed, *, xml_directory=False):
     reg = run("hivexregedit", "--export", "--prefix", r"HKEY_LOCAL_MACHINE\SOFTWARE",
               image / SOFTWARE, rf"\{STORE}")
     assert (rf"\Applications\{APP}]" in reg) != removed
@@ -149,8 +149,12 @@ def check_app(image, removed):
         assert rf"\Staged\{family}\{package}]" in reg
         assert (image / APPS / package / "marker").read_text() == package
     assert rf"\Applications\{OTHER}\{SHARED}]" in reg
-    if (image / XML).is_file():
-        xml = (image / XML).read_text()
+    xml_path = image / XML
+    if xml_directory:
+        assert xml_path.is_dir(), xml_path
+    else:
+        assert xml_path.is_file(), xml_path
+        xml = xml_path.read_text()
         assert (APP in xml) != removed
         assert OTHER in xml and SHARED in xml
 
@@ -245,7 +249,7 @@ def check_updated_resume(binary, root):
     assert (job / "media" / SETUP_UPDATE_MARKER).read_bytes() == UPDATE_BYTES
     image = extract(job / "install-work.wim", root / "updated-working")
     assert (image / UPDATE_MARKER).read_bytes() == UPDATE_BYTES
-    check_app(image, removed=False)
+    check_app(image, removed=False, xml_directory=True)
 
     # A second attempt after the AppX failure still starts from the same update.
     log = run(binary, "build", "--resume", job, expected=1)
@@ -302,13 +306,11 @@ def main():
             assert saved["checkpoint"]["media"]["sources/install.wim"] == digest(staged.read_bytes())
             image = extract(working, case / "working")
             # The failure happens after the registry, payload and license edits.
-            check_app(image, removed=True)
-            assert (image / XML).is_dir()
+            check_app(image, removed=True, xml_directory=True)
             published = case / "published"
             run("7z", "x", f"-o{published}", output, "sources/install.wim")
             published_image = extract(published / "sources/install.wim", published / "applied")
-            check_app(published_image, removed=True)
-            assert (published_image / XML).is_dir()
+            check_app(published_image, removed=True, xml_directory=True)
             print("Baseline reproduced: exit 0 and completed servicing/ISO stages after the XML read failure.")
             print("The working and published WIMs both contained partial registry, payload and license removal.")
             return
@@ -316,7 +318,8 @@ def main():
         assert APP in log and "AppxProvisioning.xml" in log and "cannot read" in log
         assert f"removed provisioned app {APP}" not in log
         saved_image = check_failed(output, job, APP)
-        check_app(extract(job / "install-work.wim", case / "working"), removed=False)
+        image = extract(job / "install-work.wim", case / "working")
+        check_app(image, removed=False, xml_directory=True)
         assert not (job / "mount").exists()
 
         # Model an interrupted attempt with a marked native workspace and an old
