@@ -3,6 +3,13 @@
 Release notes of every version, newest first. The release workflow publishes the section of a tag as its
 GitHub release text (a tag without a section fails the release).
 
+## v0.4.3
+
+### Fixed
+- A failed removal of provisioned apps stops the build instead of publishing an ISO with half removed apps ([#20](https://github.com/solisinvictum/lean11/pull/20)). Before, an error late in the removal (for example while reading `AppxProvisioning.xml`) was only logged as a warning after the registration, the app files and the license were already gone, and the build still reported success. Now the half serviced image is discarded, the working image stays at the last saved checkpoint, no ISO or USB stick is written, and the build log names the package and the file that failed. A selection that matches no app in the image is reported as skipped. A job saved by an older version with such a warning has to be built again. Contributed by [@grassified](https://github.com/grassified).
+
+**Full Changelog**: https://github.com/solisinvictum/lean11/compare/v0.4.2...v0.4.3
+
 ## v0.4.2
 
 ### Changed

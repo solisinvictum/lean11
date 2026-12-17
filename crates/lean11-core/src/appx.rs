@@ -103,13 +103,20 @@ pub fn remove_provisioned(root: &Path, options: &[&CleanupOption], log: &mut dyn
 /// Removes provisioned packages by exact package name (DISM /Remove-ProvisionedAppxPackage /PackageName:).
 pub fn remove_packages(root: &Path, package_names: &BTreeSet<String>, log: &mut dyn FnMut(&str)) -> Result<Vec<String>> {
     let hive_path = lean11_wim::resolve_ci(root, "Windows/System32/config/SOFTWARE").ok_or_else(|| anyhow!("image has no SOFTWARE hive"))?;
-    let mut hive = Hive::open(&hive_path, true)?;
+    let hive = Hive::open(&hive_path, true)?;
     let apps = list_from_hive(&hive)?;
     let targets: Vec<ProvisionedApp> = apps.iter().filter(|a| package_names.contains(&a.package_name)).cloned().collect();
     if targets.is_empty() {
         log("no matching provisioned apps in this image");
         return Ok(Vec::new());
     }
+    remove_targets(root, hive, &apps, &targets, log).with_context(|| {
+        let names: Vec<&str> = targets.iter().map(|t| t.package_name.as_str()).collect();
+        format!("removing provisioned AppX packages: {}", names.join(", "))
+    })
+}
+
+fn remove_targets(root: &Path, mut hive: Hive, apps: &[ProvisionedApp], targets: &[ProvisionedApp], log: &mut dyn FnMut(&str)) -> Result<Vec<String>> {
     let removing: BTreeSet<String> = targets.iter().map(|t| t.package_name.to_lowercase()).collect();
     // dependencies still needed by apps that stay
     let kept_deps: BTreeSet<String> = apps
@@ -124,16 +131,17 @@ pub fn remove_packages(root: &Path, package_names: &BTreeSet<String>, log: &mut 
     let mut orphans: BTreeSet<String> = BTreeSet::new();
     let mut removed = Vec::new();
 
-    for t in &targets {
+    for t in targets {
         let family = t.family();
         let staged_key = format!(r"{STORE}\Staged\{family}");
-        let members: Vec<String> = match hive.key(&staged_key)? {
+        let registry_context = || format!("editing AppX registration for {}", t.package_name);
+        let members: Vec<String> = match hive.key(&staged_key).with_context(registry_context)? {
             Some(n) => hive.children(n).into_iter().map(|(m, _)| m).collect(),
             None => Vec::new(),
         };
-        hive.delete_key(&format!(r"{STORE}\Applications\{}", t.package_name))?;
-        hive.delete_key(&staged_key)?;
-        hive.create_key(&format!(r"{STORE}\Deprovisioned\{family}"))?;
+        hive.delete_key(&format!(r"{STORE}\Applications\{}", t.package_name)).with_context(registry_context)?;
+        hive.delete_key(&staged_key).with_context(registry_context)?;
+        hive.create_key(&format!(r"{STORE}\Deprovisioned\{family}")).with_context(registry_context)?;
         folders.insert(t.package_name.clone());
         xml_entries.insert(t.package_name.clone());
         for m in &members {
@@ -146,8 +154,7 @@ pub fn remove_packages(root: &Path, package_names: &BTreeSet<String>, log: &mut 
                 orphans.insert(d.clone());
             }
         }
-        log(&format!("removed provisioned app {} ({} staged packages)", t.package_name, members.len()));
-        removed.push(t.package_name.clone());
+        removed.push((&t.package_name, members.len()));
     }
 
     // dependencies no remaining app needs: destage them as well
@@ -166,7 +173,7 @@ pub fn remove_packages(root: &Path, package_names: &BTreeSet<String>, log: &mut 
         folders.insert(d.clone());
         xml_entries.insert(d.clone());
     }
-    hive.commit()?;
+    hive.commit().context("committing AppX registry changes to SOFTWARE")?;
     drop(hive);
 
     // files
@@ -178,17 +185,19 @@ pub fn remove_packages(root: &Path, package_names: &BTreeSet<String>, log: &mut 
         }
     }
     if let Some(lic_dir) = lean11_wim::resolve_ci(root, LICENSES) {
-        for e in fs::read_dir(&lic_dir)?.flatten() {
+        let read_licenses = || format!("cannot list AppX licenses in {}", lic_dir.display());
+        for e in fs::read_dir(&lic_dir).with_context(read_licenses)? {
+            let e = e.with_context(read_licenses)?;
             let n = e.file_name().to_string_lossy().to_lowercase();
             if let Some(stem) = n.strip_suffix(".xml")
                 && licenses.contains(stem)
             {
-                fs::remove_file(e.path())?;
+                fs::remove_file(e.path()).with_context(|| format!("cannot delete AppX license {}", e.path().display()))?;
             }
         }
     }
     if let Some(xml_path) = lean11_wim::resolve_ci(root, PROVISION_XML) {
-        let raw = fs::read(&xml_path)?;
+        let raw = fs::read(&xml_path).with_context(|| format!("cannot read {}", xml_path.display()))?;
         let (bom, text) = match raw.strip_prefix(b"\xEF\xBB\xBF") {
             Some(rest) => (true, String::from_utf8_lossy(rest).into_owned()),
             None => (false, String::from_utf8_lossy(&raw).into_owned()),
@@ -197,11 +206,17 @@ pub fn remove_packages(root: &Path, package_names: &BTreeSet<String>, log: &mut 
         if n > 0 {
             let mut out = if bom { b"\xEF\xBB\xBF".to_vec() } else { Vec::new() };
             out.extend_from_slice(new.as_bytes());
-            fs::write(&xml_path, out)?;
+            fs::write(&xml_path, out).with_context(|| format!("cannot write {}", xml_path.display()))?;
             log(&format!("AppxProvisioning.xml: {n} entries removed"));
         }
     }
-    Ok(removed)
+    Ok(removed
+        .into_iter()
+        .map(|(name, members)| {
+            log(&format!("removed provisioned app {name} ({members} staged packages)"));
+            name.clone()
+        })
+        .collect())
 }
 
 /// Removes `<Package FullName="X" …/>` elements (case-insensitive full names) from the provisioning list.
