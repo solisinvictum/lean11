@@ -14,7 +14,7 @@ use wim_format::Header;
 use wim_format::file_archive::FileArchive;
 use wim_format::file_resource::ChunkCache;
 use wim_format::lookup::LookupTable;
-use wim_format::metadata::Metadata;
+use wim_format::metadata::{Dentry, Metadata, StreamType};
 
 use crate::Log;
 
@@ -224,7 +224,23 @@ fn threads() -> usize {
         .max(1)
 }
 
-/// Extracts image `index` of `wim` into `dir` (created; must not exist or be empty).
+/// Select the parsed content slot of a regular file. Slot zero is the dentry's main hash.
+pub(crate) fn file_data_slot(entry: &Dentry<'_>) -> Result<usize> {
+    let mut data = None;
+    for (slot, stream) in entry.streams.iter().enumerate() {
+        match stream.kind {
+            StreamType::Data if !stream.name.is_empty() => {}
+            // Keep exposing encrypted files' raw stream as before.
+            StreamType::Data | StreamType::EncryptedRaw if data.is_none() => data = Some(slot),
+            // WIMs can leave the main slot unused and store all streams in extra entries.
+            StreamType::Unknown if slot == 0 && stream.hash == [0; 20] => {}
+            _ => bail!("ambiguous or unsupported file data stream layout"),
+        }
+    }
+    // The parser leaves the zero main slot untyped for an empty encrypted file.
+    Ok(data.unwrap_or(0))
+}
+
 /// A regular file of an image (path with `/`, relative to the image root).
 #[derive(Debug, Clone)]
 pub struct FileEntry {
@@ -251,8 +267,9 @@ pub fn files(wim: &Wim, index: u32) -> Result<Vec<FileEntry>> {
                 stack.push((c, path));
                 continue;
             }
-            let ie = meta.inode_entry(meta.nodes[c].inode).ok_or_else(|| anyhow!("missing inode entry"))?;
-            let hash = ie.streams.iter().find(|s| s.name.is_empty()).map(|s| s.hash).unwrap_or([0; 20]);
+            let ie = meta.inode_entry(c).ok_or_else(|| anyhow!("missing inode entry"))?;
+            let slot = file_data_slot(ie).with_context(|| format!("reading streams of {path}"))?;
+            let hash = ie.streams[slot].hash;
             let size = if hash == [0; 20] { 0 } else { wim.lookup.find(&hash).map(|b| b.size).ok_or_else(|| anyhow!("blob of {path} missing"))? };
             out.push(FileEntry { path, hash, size });
         }
@@ -271,12 +288,16 @@ pub fn read_file(view: &FileArchive<Reader>, f: &FileEntry) -> Result<Vec<u8>> {
 
 /// Part of a file (no hash check: for slices of large files such as a PSF).
 pub fn read_file_range(view: &FileArchive<Reader>, f: &FileEntry, range: std::ops::Range<u64>) -> Result<Vec<u8>> {
-    if range.end > f.size {
+    if range.start > range.end || range.end > f.size {
         bail!("{}: range {range:?} beyond its {} bytes", f.path, f.size);
+    }
+    if range.is_empty() {
+        return Ok(Vec::new());
     }
     read_blob_range(view, &f.hash, range).with_context(|| format!("reading {}", f.path))
 }
 
+/// Extracts image `index` of `wim` into `dir` (created; must not exist or be empty).
 pub fn extract(wim: &Wim, index: u32, dir: &Path, log: Log) -> Result<Extracted> {
     if dir.exists() && std::fs::read_dir(dir)?.next().is_some() {
         bail!("extraction directory {} is not empty", dir.display());
@@ -340,7 +361,8 @@ pub fn extract(wim: &Wim, index: u32, dir: &Path, log: Log) -> Result<Extracted>
     inodes.sort_unstable_by_key(|(_, p)| p[0]);
     for (inode, paths) in inodes {
         let e = meta.inode_entry(inode).ok_or_else(|| anyhow!("missing inode entry"))?;
-        let hash = e.streams.iter().find(|s| s.name.is_empty()).map(|s| s.hash).unwrap_or([0; 20]);
+        let slot = file_data_slot(e).with_context(|| format!("reading streams of {}", rel[paths[0]].display()))?;
+        let hash = e.streams[slot].hash;
         let ps: Vec<PathBuf> = paths.iter().map(|&p| dir.join(&rel[p])).collect();
         if hash == [0; 20] {
             File::create_new(&ps[0]).with_context(|| format!("cannot create {}", ps[0].display()))?;
