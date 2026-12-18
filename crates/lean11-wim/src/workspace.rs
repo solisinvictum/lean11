@@ -18,10 +18,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, anyhow, bail};
 use sha1::{Digest, Sha1};
-use wim_format::metadata::Metadata;
+use wim_format::metadata::{Metadata, StreamType};
 use wim_format::metadata_write::{OwnedDentry, OwnedMetadata};
 
-use crate::native::{ATTR_DIRECTORY, ATTR_REPARSE_POINT, Extracted, NodeKind, Wim, extract, pe, wim_name};
+use crate::native::{ATTR_DIRECTORY, ATTR_REPARSE_POINT, Extracted, NodeKind, Wim, extract, file_data_slot, pe, wim_name};
 use crate::write::{Blob, BlobSrc, Codec, WimWriter, image_refs, sort_key};
 use crate::{Compression, Log};
 
@@ -244,9 +244,8 @@ pub fn image_stats(meta: &Metadata<'_>, size_of: &dyn Fn(&[u8; 20]) -> u64) -> (
             files += 1;
         }
         let first = seen_inode.insert(n.inode);
-        // the unnamed stream of a reparse point holds its reparse data, which DISM does not count
-        let reparse = e.attributes & ATTR_REPARSE_POINT != 0;
-        for s in e.streams.iter().filter(|s| !(reparse && s.name.is_empty())) {
+        // Exclude the reparse payload itself. The entry may also carry ordinary unnamed data.
+        for s in e.streams.iter().filter(|s| s.kind != StreamType::ReparsePoint) {
             if s.hash != [0; 20] {
                 let sz = size_of(&s.hash);
                 total += sz;
@@ -513,12 +512,20 @@ pub fn commit_image(
     for ((node, p), r) in w.todo.iter().zip(hashes.into_inner().unwrap()) {
         let (hash, size) = r.ok_or_else(|| anyhow!("{} was not hashed", p.display()))??;
         let d = &mut om.nodes[*node];
-        if *node < n0 && d.main_hash != hash {
+        let slot = if *node < n0 {
+            let entry = meta.inode_entry(*node).ok_or_else(|| anyhow!("missing inode entry"))?;
+            file_data_slot(entry).with_context(|| format!("reading streams of {}", p.display()))?
+        } else {
+            0
+        };
+        let stored_hash = if slot == 0 { &mut d.main_hash } else { &mut d.extra_streams[slot - 1].hash };
+        let content_changed = *stored_hash != hash;
+        *stored_hash = hash;
+        if *node < n0 && content_changed {
             changed.insert(*node);
             let st = crate::platform::stat(p)?;
             d.last_write_time = filetime(st.mtime_ns.div_euclid(1_000_000_000), st.mtime_ns.rem_euclid(1_000_000_000));
         }
-        d.main_hash = hash;
         if hash != [0; 20] && src.lookup().find(&hash).is_none() {
             new_blobs.entry(hash).or_insert_with(|| (p.clone(), size));
         }

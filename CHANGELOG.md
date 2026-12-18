@@ -3,6 +3,13 @@
 Release notes of every version, newest first. The release workflow publishes the section of a tag as its
 GitHub release text (a tag without a section fails the release).
 
+## v0.5.1
+
+### Fixed
+- Files with named data streams (alternate data streams) in WIMs written by wimlib read as empty, and changes to them were lost when the image was saved ([#21](https://github.com/solisinvictum/lean11/pull/21)). wimlib can store the file content in an extra stream entry and leave the main entry empty; lean11 took the empty main entry. Now the content stream is chosen by its type, saving writes to that same entry, and an ambiguous layout stops with the file path instead of guessing. Images from Microsoft and DISM do not use this layout, so normal builds are unchanged. Contributed by [@grassified](https://github.com/grassified).
+
+**Full Changelog**: https://github.com/solisinvictum/lean11/compare/v0.5.0...v0.5.1
+
 ## v0.5.0
 
 ### New: drivers built into the image ([#18](https://github.com/solisinvictum/lean11/issues/18))
