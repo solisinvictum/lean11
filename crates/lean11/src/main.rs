@@ -304,6 +304,44 @@ enum Cmd {
         #[command(subcommand)]
         cmd: PrivacyCmd,
     },
+    /// Dry run for driver packages: collect folders/archives, show which INFs would be integrated
+    Drivers {
+        /// Folders, INF files or archives (ZIP, CAB, 7z, 7z self-extractor)
+        #[arg(required_unless_present = "virtio")]
+        paths: Vec<PathBuf>,
+        /// Image architecture (amd64 or arm64)
+        #[arg(long, default_value = "amd64")]
+        arch: String,
+        /// Also the virtio-win drivers: stable (default), latest or a virtio-win ISO
+        #[arg(long, num_args = 0..=1, default_missing_value = "stable", value_name = "stable|latest|ISO")]
+        virtio: Option<String>,
+        /// Job folder for the collected files (default: a temporary folder, removed afterwards)
+        #[arg(long)]
+        work: Option<PathBuf>,
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+        /// Fail when a package is unsigned or its signature is invalid
+        #[arg(long)]
+        strict_signatures: bool,
+    },
+    /// Developer tool: import driver packages into an extracted image (native DISM /Add-Driver)
+    #[command(hide = true)]
+    DriversImport {
+        /// Extracted image root
+        root: PathBuf,
+        /// Folders, INF files or archives
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        #[arg(long, default_value = "amd64")]
+        arch: String,
+        /// Job folder for the collected files (must not exist)
+        #[arg(long)]
+        work: PathBuf,
+        /// Import time as Unix milliseconds (default: now)
+        #[arg(long)]
+        now_ms: Option<u64>,
+    },
     /// Additional software: list the catalog, resolve the current versions in the winget catalog
     Software {
         #[command(subcommand)]
@@ -507,8 +545,8 @@ struct BuildArgs {
     /// Volume label (default: the source's)
     #[arg(long)]
     label: Option<String>,
-    /// Load the recipe from a JSON file (other options are ignored; a SOURCE given replaces the recipe's ISO,
-    /// a missing ISO is offered for download)
+    /// Load the recipe from a JSON file (other options are ignored except the driver options; a SOURCE
+    /// given replaces the recipe's ISO, a missing ISO is offered for download)
     #[arg(long)]
     recipe: Option<PathBuf>,
     /// Start from a template (the choice saved with --save-template or in the TUI, also a recipe file);
@@ -516,6 +554,10 @@ struct BuildArgs {
     /// this image by name.
     #[arg(long, value_name = "FILE")]
     template: Option<PathBuf>,
+    /// Accept driver, virtio or installer paths of --recipe/--template that lie outside the file's
+    /// folder (absolute paths, .. or links leading out)
+    #[arg(long)]
+    allow_external_paths: bool,
     /// Only save the resulting choice as a template (no source needed) and exit
     #[arg(long, value_name = "FILE", conflicts_with = "resume")]
     save_template: Option<PathBuf>,
@@ -535,6 +577,37 @@ struct BuildArgs {
     /// Microsoft into the cache)
     #[arg(long)]
     updates: bool,
+    /// Integrate drivers: a folder (searched recursively for .inf), an INF file or a ZIP/CAB/7z archive;
+    /// repeatable. Setup and WinRE get the storage, network and input classes only.
+    #[arg(long, value_name = "PATH")]
+    drivers: Vec<PathBuf>,
+    /// Put all driver classes into the setup image and WinRE too
+    #[arg(long)]
+    drivers_all_images: bool,
+    /// Stop when a driver package is unsigned or has an invalid signature
+    #[arg(long)]
+    strict_signatures: bool,
+    /// virtio-win drivers for KVM/QEMU/Proxmox guests: stable (default), latest or a virtio-win ISO
+    #[arg(long, num_args = 0..=1, default_missing_value = "stable", value_name = "stable|latest|ISO")]
+    virtio: Option<String>,
+    /// Pin the virtio-win ISO by its sha256
+    #[arg(long, value_name = "HEX", requires = "virtio")]
+    virtio_sha256: Option<String>,
+    /// Guest programs with --virtio: comma list of qemu-ga, spice, guest-tools, winfsp, or none
+    /// (default qemu-ga,spice)
+    #[arg(long, value_name = "LIST", requires = "virtio")]
+    virtio_tools: Option<String>,
+    /// Add an installer (EXE or MSI) that runs silently as SYSTEM at the end of setup; repeatable.
+    /// Known driver installers (NVIDIA, AMD, Intel, Realtek) get their silent switches, MSI gets
+    /// /qn /norestart; other EXEs need --installer-args
+    #[arg(long, value_name = "FILE")]
+    installer: Vec<PathBuf>,
+    /// Command line for the --installer given before it
+    #[arg(long, value_name = "ARGS", allow_hyphen_values = true)]
+    installer_args: Vec<String>,
+    /// --installer with its --installer-args, paired by position on the command line
+    #[arg(skip)]
+    installer_pairs: Vec<(PathBuf, Option<String>)>,
     /// Do not ask before erasing the USB stick
     #[arg(long)]
     yes: bool,
@@ -574,7 +647,11 @@ enum ModeArg {
 
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-    let cli = Cli::parse();
+    let matches = <Cli as clap::CommandFactory>::command().get_matches();
+    let mut cli = <Cli as clap::FromArgMatches>::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    if let (Cmd::Build(b), Some(("build", m))) = (&mut cli.cmd, matches.subcommand()) {
+        b.installer_pairs = pair_installers(m, &b.installer, &b.installer_args)?;
+    }
     // listing commands end quietly when their reader goes away (`lean11 catalog | head`); builds,
     // downloads and the TUI keep Rust's default so a closed pipe never kills a mounted image operation
     // (no SIGPIPE on Windows: a closed pipe is a write error there)
@@ -752,6 +829,25 @@ fn main() -> Result<()> {
         }
         Cmd::Privacy { cmd } => privacy_cmd(cmd),
         Cmd::Software { cmd } => software_cmd(cmd),
+        Cmd::Drivers { paths, arch, virtio, work, json, strict_signatures } => drivers_cmd(&paths, &arch, virtio.as_deref(), work, json, strict_signatures),
+        Cmd::DriversImport { root, paths, arch, work, now_ms } => (|| -> Result<()> {
+            use lean11_core::{driver_import, drivers};
+            let arch = drivers::Arch::parse(&arch)?;
+            let snap = drivers::collect(&paths, &work, drivers::Limits::default(), &mut |m| eprintln!("{}", drivers::printable(m)))?;
+            let (mut pkgs, skipped) = drivers::scan(&snap, arch);
+            for s in &skipped {
+                eprintln!("skipped {}: {}", drivers::printable(&s.inf), drivers::printable(&s.reason));
+            }
+            drivers::check_signatures(&snap, &mut pkgs, lean11_sign::unix_now());
+            let now = match now_ms {
+                Some(ms) => std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms),
+                None => std::time::SystemTime::now(),
+            };
+            let opt = driver_import::Options { oem_root: "X:\\lean11\\drivers".into(), now };
+            let res = driver_import::import(&root, &snap, &pkgs, arch, &opt)?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(())
+        })(),
         Cmd::Updates { cmd } => updates_cmd(cmd),
         Cmd::DrvdbCheck { root, filter, examples } => drvdb_check(&root, filter.as_deref(), examples),
         Cmd::SmiCheck { root, filter, examples } => smi_check(&root, filter.as_deref(), examples),
@@ -1051,6 +1147,21 @@ fn stop_flag() -> std::sync::Arc<std::sync::atomic::AtomicBool> {
     f
 }
 
+/// Pairs each --installer-args with the --installer right before it on the command line.
+fn pair_installers(m: &clap::ArgMatches, files: &[PathBuf], args: &[String]) -> Result<Vec<(PathBuf, Option<String>)>> {
+    let fi: Vec<usize> = m.indices_of("installer").map(|i| i.collect()).unwrap_or_default();
+    let ai: Vec<usize> = m.indices_of("installer_args").map(|i| i.collect()).unwrap_or_default();
+    let mut out: Vec<(PathBuf, Option<String>)> = files.iter().map(|f| (f.clone(), None)).collect();
+    for (k, idx) in ai.iter().enumerate() {
+        let Some(owner) = fi.iter().rposition(|&f| f < *idx) else { anyhow::bail!("--installer-args {:?} comes before any --installer", args[k]) };
+        if out[owner].1.is_some() {
+            anyhow::bail!("--installer {} has more than one --installer-args", out[owner].0.display());
+        }
+        out[owner].1 = Some(args[k].clone());
+    }
+    Ok(out)
+}
+
 fn build(a: BuildArgs) -> Result<()> {
     use lean11_core::build::{Builder, Recipe, recipe_for};
     // a closed stderr must not panic a running build: write errors are ignored
@@ -1068,13 +1179,12 @@ fn build(a: BuildArgs) -> Result<()> {
         let out = b.run()?;
         return finish_build(&a, &out, false);
     }
-    let recipe: Recipe = if let Some(r) = &a.recipe {
+    let mut recipe: Recipe = if let Some(r) = &a.recipe {
         // modified preset recipes load as Custom (Core's removals kept)
-        let mut r: Recipe = serde_json::from_slice(&std::fs::read(r)?)?;
-        r.normalize_mode();
         // a saved acknowledgement was given for another build: irreversible options, custom actions and
-        // red choices are accepted again on this command line
-        r.forget_acknowledgements();
+        // red choices are accepted again on this command line (load() drops them)
+        let mut r = Recipe::load(r, &external_allow(a.allow_external_paths))?;
+        r.normalize_mode();
         r.core_acknowledged = a.accept_core;
         r.expert_acknowledged = a.accept_expert;
         r.breaking_acknowledged = a.accept_breaking;
@@ -1093,7 +1203,7 @@ fn build(a: BuildArgs) -> Result<()> {
         };
         let mut r = recipe_for(mode_of(a.mode), source, PathBuf::new());
         if let Some(t) = &a.template {
-            for n in lean11_core::template::Template::load(t)?.apply(&mut r) {
+            for n in lean11_core::template::Template::load(t, &external_allow(a.allow_external_paths))?.apply(&mut r) {
                 eprintln!("template: {n}");
             }
         }
@@ -1217,6 +1327,55 @@ fn build(a: BuildArgs) -> Result<()> {
         }
         r
     };
+    // drivers and installers of a loaded file: the consent to unsigned code is never carried over
+    if (a.recipe.is_some() || a.template.is_some()) && (recipe.has_drivers() || !recipe.installers.is_empty()) && !recipe.strict_signatures && !a.strict_signatures {
+        eprintln!(
+            "note: the loaded file adds drivers or installers (kernel and SYSTEM code); unsigned ones are integrated with a warning, --strict-signatures refuses them"
+        );
+    }
+    // driver options add to a loaded recipe as well (--strict-signatures must never be ignored)
+    for d in &a.drivers {
+        let p = std::path::absolute(d).with_context(|| format!("{}", d.display()))?;
+        if !p.exists() {
+            anyhow::bail!("driver path {} not found", d.display());
+        }
+        if !recipe.drivers.contains(&p) {
+            recipe.drivers.push(p);
+        }
+    }
+    recipe.drivers_all_images |= a.drivers_all_images;
+    recipe.strict_signatures |= a.strict_signatures;
+    if let Some(v) = &a.virtio {
+        recipe.virtio = Some(match v.as_str() {
+            "stable" | "latest" => v.clone(),
+            p => {
+                let p = std::path::absolute(p).with_context(|| p.to_string())?;
+                if !p.is_file() {
+                    anyhow::bail!("--virtio: {} is not a file (stable, latest or a virtio-win ISO)", p.display());
+                }
+                p.display().to_string()
+            }
+        });
+    }
+    if let Some(h) = &a.virtio_sha256 {
+        if h.len() != 64 || !h.chars().all(|c| c.is_ascii_hexdigit()) {
+            anyhow::bail!("--virtio-sha256 needs 64 hex digits");
+        }
+        recipe.virtio_sha256 = Some(h.to_lowercase());
+    }
+    if let Some(t) = &a.virtio_tools {
+        recipe.virtio_tools = Some(lean11_core::virtio::parse_tools(t)?);
+    }
+    for (f, args) in &a.installer_pairs {
+        let path = std::path::absolute(f).with_context(|| format!("{}", f.display()))?;
+        if !path.is_file() {
+            anyhow::bail!("installer {} not found", f.display());
+        }
+        if let Some(a) = args {
+            lean11_core::software::check_args(a).with_context(|| format!("--installer-args for {}", f.display()))?;
+        }
+        recipe.installers.push(lean11_core::software::InstallerSpec { path, args: args.clone(), sha256: None });
+    }
     if let Some(path) = &a.save_template {
         if recipe.setup_answers.has_password() {
             eprintln!("note: templates carry no account password; give it with --account-password-file when building");
@@ -1238,7 +1397,6 @@ fn build(a: BuildArgs) -> Result<()> {
         Some(w) => w.clone(),
         None => out_abs.parent().unwrap_or(std::path::Path::new(".")).join("lean11-work"),
     };
-    let mut recipe = recipe;
     recipe.no_iso = a.usb_only;
     // refused acknowledgements are reported before a USB stick is asked for
     recipe.validate()?;
@@ -1255,6 +1413,10 @@ fn build(a: BuildArgs) -> Result<()> {
     eprintln!("Ctrl+C stops after the current stage; the job stays resumable.");
     let out = b.run()?;
     finish_build(&a, &out, usb_done)
+}
+
+fn external_allow(all: bool) -> lean11_core::recipe_paths::Allow {
+    if all { lean11_core::recipe_paths::Allow::All } else { lean11_core::recipe_paths::Allow::No }
 }
 
 /// The recipe's ISO is not here (a recipe from another machine): on a terminal offer to download the ISO its
@@ -1781,6 +1943,93 @@ fn updates_cmd(cmd: UpdatesCmd) -> Result<()> {
             Ok(())
         }
     }
+}
+
+fn drivers_cmd(paths: &[PathBuf], arch: &str, virtio: Option<&str>, work: Option<PathBuf>, json: bool, strict: bool) -> Result<()> {
+    use lean11_core::drivers;
+    let arch = drivers::Arch::parse(arch)?;
+    let (job, temp) = match work {
+        Some(w) => (w, false),
+        None => (std::env::temp_dir().join(format!("lean11-drivers-{}", uuid::Uuid::new_v4())), true),
+    };
+    let virtio_dir = PathBuf::from(format!("{}-virtio", job.display()));
+    let res = (|| -> Result<()> {
+        let mut paths = paths.to_vec();
+        if let Some(v) = virtio {
+            let prep = lean11_core::virtio::prepare(v, None, &[], arch, &virtio_dir, &mut |m| eprintln!("{}", drivers::printable(m)))?;
+            eprintln!("virtio-win {} sha256 {} ({})", prep.version, prep.sha256, prep.source);
+            paths.push(prep.drivers);
+        }
+        let snap = drivers::collect(&paths, &job, drivers::Limits::default(), &mut |m| eprintln!("{}", drivers::printable(m)))?;
+        let pr = drivers::printable;
+        let (mut pkgs, skipped) = drivers::scan(&snap, arch);
+        drivers::check_signatures(&snap, &mut pkgs, lean11_sign::unix_now());
+        let bad: Vec<&drivers::Package> = pkgs
+            .iter()
+            .filter(|p| p.signature.as_ref().is_some_and(|s| matches!(s.status, lean11_sign::Status::Unsigned | lean11_sign::Status::Invalid)))
+            .collect();
+        if json {
+            println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "arch": arch, "packages": pkgs, "skipped": skipped, "notes": snap.notes }))?);
+        } else {
+            for n in &snap.notes {
+                println!("note: {}", pr(n));
+            }
+            println!("{} package(s) for {}:", pkgs.len(), arch.name());
+            for p in &pkgs {
+                let sig = p.signature.as_ref();
+                let status = sig.map(|s| s.status.label()).unwrap_or("not checked");
+                println!("  {:<14} {:<28} {:<34} {:>3} dev  {}", pr(&p.class), pr(&p.provider), pr(&p.driver_ver), p.devices, pr(&p.inf));
+                let mut line = format!("      signature: {status}");
+                if let Some(s) = sig {
+                    if let Some(si) = &s.signature {
+                        line.push_str(&format!(" by {} (root {})", pr(&si.signer), pr(&si.chain.root)));
+                        match &si.timestamp {
+                            Some(t) => line.push_str(&format!(", timestamp {}", t.time_text)),
+                            None => line.push_str(", no timestamp"),
+                        }
+                    }
+                    if let Some(r) = &s.reason {
+                        line.push_str(&format!(": {}", pr(r)));
+                    }
+                }
+                println!("{line}");
+                if let Some(s) = sig {
+                    for f in s.files.iter().filter(|f| !f.ok) {
+                        println!("      not in catalog: {} ({})", pr(&f.path), pr(f.detail.as_deref().unwrap_or("")));
+                    }
+                    for w in &s.weak {
+                        println!("      weak: {}", pr(w));
+                    }
+                }
+                for w in &p.warnings {
+                    println!("      warning: {}", pr(w));
+                }
+            }
+            if !skipped.is_empty() {
+                println!("{} INF(s) skipped:", skipped.len());
+                for s in &skipped {
+                    println!("  {}: {}", pr(&s.inf), pr(&s.reason));
+                }
+            }
+            if !bad.is_empty() {
+                println!(
+                    "{} package(s) unsigned or with an invalid signature: with Secure Boot on their driver loads only \
+                     if its own files carry a Microsoft signature; revocation is not checked",
+                    bad.len()
+                );
+            }
+        }
+        if strict && !bad.is_empty() {
+            anyhow::bail!("--strict-signatures: {} package(s) unsigned or with an invalid signature", bad.len());
+        }
+        Ok(())
+    })();
+    if temp {
+        std::fs::remove_dir_all(&job).ok();
+        std::fs::remove_dir_all(&virtio_dir).ok();
+    }
+    // error texts may quote names from the packages
+    res.map_err(|e| anyhow::anyhow!(drivers::printable(&format!("{e:#}"))))
 }
 
 fn software_cmd(cmd: SoftwareCmd) -> Result<()> {

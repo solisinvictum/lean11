@@ -896,15 +896,17 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
             }
         }
     }
-    while graph_complete {
-        let before = gone.len();
-        for (child, parents) in &parents_of {
-            if !gone.contains(child) && !keep.contains(child) && parents.iter().all(|p| gone.contains(p)) {
-                gone.insert(child.clone());
+    if graph_complete {
+        loop {
+            let before = gone.len();
+            for (child, parents) in &parents_of {
+                if !gone.contains(child) && !keep.contains(child) && parents.iter().all(|p| gone.contains(p)) {
+                    gone.insert(child.clone());
+                }
             }
-        }
-        if gone.len() == before {
-            break;
+            if gone.len() == before {
+                break;
+            }
         }
     }
     log::info!("{} packages replaced, {} dropped", replaced.len(), gone.len() - replaced.len());
@@ -8207,7 +8209,7 @@ fn unregister_driver_packages(out: &std::path::Path, leaving: &[String]) -> Resu
 /// them (`%SystemRoot%/System32/drivers/x.sys`): CopyFiles sections and `@file` entries, with
 /// [DestinationDirs] (the section's entry or DefaultDestDir) DIRID 10 Windows, 11 System32,
 /// 12 drivers (+ subdirectory); DIRID 13 (the store folder) and others are skipped.
-fn inf_copied_files(y: &crate::inf::Inf, sec: &str) -> Vec<String> {
+pub(crate) fn inf_copied_files(y: &crate::inf::Inf, sec: &str) -> Vec<String> {
     let strings = y.strings();
     let dest = |name: &str| -> Option<String> {
         let line = y.directives("DestinationDirs", name).next().or_else(|| y.directives("DestinationDirs", "DefaultDestDir").next())?;
@@ -8247,7 +8249,7 @@ fn inf_copied_files(y: &crate::inf::Inf, sec: &str) -> Vec<String> {
 /// PnP resource ownership: the INF goes to the front of
 /// `Setup\PnpResources\Registry\HKLM\<hklm_path>\<value>\Owners` (SOFTWARE hive; the default
 /// value's entry is named " ", as in the DISM references: "/" there would be the key itself).
-fn add_pnp_owner(sw: &mut lean11_hive::Hive, hklm_path: &str, value: &str, owner: &str) -> Result<()> {
+pub(crate) fn add_pnp_owner(sw: &mut lean11_hive::Hive, hklm_path: &str, value: &str, owner: &str) -> Result<()> {
     const PR: &str = "Microsoft\\Windows\\CurrentVersion\\Setup\\PnpResources\\Registry\\HKLM";
     let k = format!("{PR}\\{}\\{}", hklm_path.trim_matches('\\'), if value.is_empty() { " " } else { value });
     let mut list: Vec<String> = sw.get(&k, "Owners")?.and_then(|d| d.as_multi()).unwrap_or_default().into_iter().filter(|x| !x.is_empty()).collect();
@@ -8258,14 +8260,14 @@ fn add_pnp_owner(sw: &mut lean11_hive::Hive, hklm_path: &str, value: &str, owner
 }
 
 /// A number field of an INF (decimal or 0x hex, after string substitution).
-fn inf_num(v: &str) -> u32 {
+pub(crate) fn inf_num(v: &str) -> u32 {
     let t = v.split(';').next().unwrap_or("").trim();
     if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) { u32::from_str_radix(h, 16).unwrap_or(0) } else { t.parse::<i64>().map(|x| x as u32).unwrap_or(0) }
 }
 
 /// A localizable text as drvstore stores it: a single `%token%` becomes
 /// `@<inf>,%token%;<text>` (the INF's own [Strings]), anything else its substituted text.
-fn inf_loc_text(inf_name: &str, raw: &str, strings: &std::collections::HashMap<String, String>) -> String {
+pub(crate) fn inf_loc_text(inf_name: &str, raw: &str, strings: &std::collections::HashMap<String, String>) -> String {
     let t = raw.trim();
     if let Some(tok) = t.strip_prefix('%').and_then(|r| r.strip_suffix('%')).filter(|k| !k.is_empty() && !k.contains('%'))
         && let Some(text) = strings.get(&tok.to_ascii_lowercase())
@@ -8297,6 +8299,24 @@ fn write_inf_service(
     isec: &str,
     folder: &str,
     flags: u32,
+) -> Result<()> {
+    write_inf_service_ex(sys, sw, ccs, svc, inf_name, y, isec, folder, flags, false)
+}
+
+/// [`write_inf_service`]; `tag_gap`: a new tag is the lowest free one of the group (third-party
+/// packages, DISM /Add-Driver: vioscsi 0x21, PVPanic 0xa) instead of the highest + 1.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_inf_service_ex(
+    sys: &mut lean11_hive::Hive,
+    sw: &mut lean11_hive::Hive,
+    ccs: &str,
+    svc: &str,
+    inf_name: &str,
+    y: &crate::inf::Inf,
+    isec: &str,
+    folder: &str,
+    flags: u32,
+    tag_gap: bool,
 ) -> Result<()> {
     use lean11_hive::RegData;
     let strings = y.strings();
@@ -8378,7 +8398,7 @@ fn write_inf_service(
         let gol = format!("{ccs}\\Control\\GroupOrderList");
         if let Some(d) = sys.get(&gol, g)?.filter(|d| d.data.len() >= 4) {
             let mut tags: Vec<u32> = d.data.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-            let tag = tags[1..].iter().copied().max().unwrap_or(0) + 1;
+            let tag = if tag_gap { (1u32..).find(|t| !tags[1..].contains(t)).unwrap_or(1) } else { tags[1..].iter().copied().max().unwrap_or(0) + 1 };
             tags.push(tag);
             tags[0] += 1;
             sys.set(&gol, g, &RegData { kind: d.kind, data: tags.iter().flat_map(|t| t.to_le_bytes()).collect() })?;
@@ -8473,7 +8493,7 @@ fn update_existing_class(sys: &mut lean11_hive::Hive, _sw: &mut lean11_hive::Hiv
 /// -DefaultLevel as DEVPKEY {52d7010d-...} 4/5/6/7), the Configurable class property
 /// ({6a3433f4-...}\0006 = TRUE) and the class services (ClassInstall32.Services). DISM 24H2:
 /// c_thermal (Thermal), c_midi (MidiEndpoint).
-fn configure_new_class(sys: &mut lean11_hive::Hive, sw: &mut lean11_hive::Hive, ccs: &str, inf_name: &str, folder: &str, p: &crate::inf::Inf, arch: &str) -> Result<bool> {
+pub(crate) fn configure_new_class(sys: &mut lean11_hive::Hive, sw: &mut lean11_hive::Hive, ccs: &str, inf_name: &str, folder: &str, p: &crate::inf::Inf, arch: &str) -> Result<bool> {
     use lean11_hive::RegData;
     let strings = p.strings();
     let version = |k: &str| -> Option<String> { p.directives("Version", k).next().and_then(|l| l.fields.first()).map(|v| crate::inf::subst(v, &strings).trim().to_string()) };
@@ -8562,7 +8582,7 @@ fn configure_new_class(sys: &mut lean11_hive::Hive, sw: &mut lean11_hive::Hive, 
 }
 
 /// A GUID string ({...} or bare) as its 16 bytes in Windows (little-endian fields) order.
-fn uuid_bytes_le(g: &str) -> Result<[u8; 16]> {
+pub(crate) fn uuid_bytes_le(g: &str) -> Result<[u8; 16]> {
     let t: String = g.trim().trim_matches(|c| c == '{' || c == '}').chars().filter(|c| *c != '-').collect();
     anyhow::ensure!(t.len() == 32 && t.is_ascii(), "bad GUID {g}");
     let b = |i: usize| u8::from_str_radix(&t[i * 2..i * 2 + 2], 16);

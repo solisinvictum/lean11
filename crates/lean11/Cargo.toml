@@ -16,6 +16,7 @@ regex.workspace = true
 uuid.workspace = true
 env_logger.workspace = true
 lean11-core.workspace = true
+lean11-sign.workspace = true
 lean11-msdl.workspace = true
 lean11-iso.workspace = true
 lean11-wim.workspace = true

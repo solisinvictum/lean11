@@ -64,6 +64,23 @@ pub struct Template {
     /// Setup answers without the account password (templates are meant to be passed on).
     #[serde(default)]
     pub setup_answers: crate::unattend::SetupAnswers,
+    /// Driver folders, INF files or archives; saved relative to the template's folder (#18).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drivers: Vec<std::path::PathBuf>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub drivers_all_images: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strict_signatures: bool,
+    /// `stable`, `latest` or a virtio-win ISO (relative to the template's folder).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtio: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtio_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtio_tools: Option<Vec<crate::virtio::Tool>>,
+    /// Installers, each bound by its sha256.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub installers: Vec<crate::software::InstallerSpec>,
 }
 
 impl Template {
@@ -94,7 +111,23 @@ impl Template {
             expert_acknowledged: false,
             breaking_acknowledged: false,
             setup_answers: crate::unattend::SetupAnswers { password: None, ..r.setup_answers.clone() },
+            drivers: r.drivers.clone(),
+            drivers_all_images: r.drivers_all_images,
+            strict_signatures: r.strict_signatures,
+            virtio: r.virtio.clone(),
+            virtio_sha256: r.virtio_sha256.clone(),
+            virtio_tools: r.virtio_tools.clone(),
+            installers: r.installers.clone(),
         }
+    }
+
+    fn driver_inputs(&mut self) -> crate::recipe_paths::Inputs<'_> {
+        crate::recipe_paths::Inputs { drivers: &mut self.drivers, virtio: &mut self.virtio, installers: &mut self.installers }
+    }
+
+    /// Whether the template brings drivers or programs that run as kernel or SYSTEM code.
+    pub fn has_driver_inputs(&self) -> bool {
+        !self.drivers.is_empty() || self.virtio.is_some() || !self.installers.is_empty()
     }
 
     /// Puts the template's choice into a recipe (source, edition, output and working options stay).
@@ -152,6 +185,13 @@ impl Template {
         r.updates = self.updates;
         r.ssh_authorized_key = self.ssh_authorized_key.clone();
         r.label = self.label.clone();
+        r.drivers = self.drivers.clone();
+        r.drivers_all_images = self.drivers_all_images;
+        r.strict_signatures = self.strict_signatures;
+        r.virtio = self.virtio.clone();
+        r.virtio_sha256 = self.virtio_sha256.clone();
+        r.virtio_tools = self.virtio_tools.clone();
+        r.installers = self.installers.clone();
         r.forget_acknowledgements();
         // the password stays when the template names the account the recipe already has
         let keep = (self.setup_answers.account.is_some() && self.setup_answers.account == r.setup_answers.account)
@@ -163,18 +203,20 @@ impl Template {
     }
 
     /// Reads a template; a saved recipe is accepted too (its source, edition and output are ignored).
-    pub fn load(path: &Path) -> Result<Self> {
+    /// Driver and installer paths are resolved against the file's folder; paths outside it need
+    /// `allow` (else the error is a `recipe_paths::ExternalPaths`).
+    pub fn load(path: &Path, allow: &crate::recipe_paths::Allow) -> Result<Self> {
         let bytes = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
         let v: serde_json::Value = serde_json::from_slice(&bytes).with_context(|| format!("{} is not JSON", path.display()))?;
         if v.get("lean11_template").is_some() {
-            let t: Template = serde_json::from_value(v).with_context(|| format!("{} is not a valid lean11 template", path.display()))?;
+            let mut t: Template = serde_json::from_value(v).with_context(|| format!("{} is not a valid lean11 template", path.display()))?;
             if t.lean11_template > VERSION {
                 bail!("{} is a template of a newer lean11 (format {}); update lean11", path.display(), t.lean11_template);
             }
+            crate::recipe_paths::resolve(path, t.driver_inputs(), allow)?;
             Ok(t)
         } else if v.get("source").is_some() {
-            let r: Recipe = serde_json::from_value(v).with_context(|| format!("{} is neither a template nor a recipe", path.display()))?;
-            Ok(Template::from_recipe(&r))
+            Ok(Template::from_recipe(&Recipe::load(path, allow)?))
         } else {
             bail!("{} is not a lean11 template", path.display())
         }
@@ -184,6 +226,7 @@ impl Template {
         // a template never carries a password, also not one from a hand-edited file it was loaded from
         let mut t = self.clone();
         t.setup_answers.password = None;
+        crate::recipe_paths::store(path, t.driver_inputs())?;
         std::fs::write(path, serde_json::to_vec_pretty(&t)?).with_context(|| format!("cannot write {}", path.display()))
     }
 }
@@ -263,6 +306,35 @@ mod tests {
         t.label = None;
         t.apply(&mut r);
         assert_eq!(r.label, None);
+    }
+
+    #[test]
+    fn driver_inputs_travel_with_the_template_folder() {
+        let base = std::env::temp_dir().join(format!("lean11-tpl-drv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let a = base.join("a");
+        std::fs::create_dir_all(a.join("drv")).unwrap();
+        std::fs::write(a.join("tool.msi"), b"msi").unwrap();
+        let mut r = recipe_for(Mode::Custom, PathBuf::from("x.iso"), PathBuf::from("y.iso"));
+        r.drivers = vec![a.join("drv")];
+        r.virtio = Some("stable".into());
+        r.installers = vec![crate::software::InstallerSpec { path: a.join("tool.msi"), args: Some("/qn".into()), sha256: None }];
+        Template::from_recipe(&r).save(&a.join("t.json")).unwrap();
+        let saved = std::fs::read_to_string(a.join("t.json")).unwrap();
+        assert!(saved.contains("\"drv\"") && saved.contains("\"tool.msi\"") && saved.contains("sha256"), "{saved}");
+        // the whole folder moved: still loads, without confirmation
+        let b = base.join("b");
+        std::fs::rename(&a, &b).unwrap();
+        let t = Template::load(&b.join("t.json"), &crate::recipe_paths::Allow::No).unwrap();
+        let mut n = recipe_for(Mode::Lean, PathBuf::from("n.iso"), PathBuf::from("o.iso"));
+        t.apply(&mut n);
+        let b = std::fs::canonicalize(&b).unwrap();
+        assert_eq!(n.drivers, vec![b.join("drv")]);
+        assert_eq!(n.installers[0].path, b.join("tool.msi"));
+        assert_eq!(n.virtio.as_deref(), Some("stable"));
+        // a changed installer is refused
+        std::fs::write(b.join("tool.msi"), b"other").unwrap();
+        assert!(Template::load(&b.join("t.json"), &crate::recipe_paths::Allow::No).unwrap_err().to_string().contains("does not match"));
     }
 
     #[test]

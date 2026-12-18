@@ -1,9 +1,11 @@
 //! Windows installation media: read UDF ISOs and write bootable UDF/El Torito ISOs.
 
+pub mod iso9660;
 pub mod reader;
 pub mod udf;
 pub mod writer;
 
+pub use iso9660::Iso9660Reader;
 pub use reader::{Entry, UdfReader};
 pub use writer::{WriteOptions, write_iso, write_iso_to_file};
 

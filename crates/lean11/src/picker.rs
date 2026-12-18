@@ -22,6 +22,12 @@ pub enum Kind {
     Dir,
     /// A directory to save a file in; the name is typed afterwards.
     SaveIn,
+    /// Drivers: a folder, an INF file or an archive (ZIP, CAB, 7z, 7-Zip SFX).
+    Driver,
+    /// An ISO image (virtio-win).
+    Iso,
+    /// An installer (EXE or MSI).
+    Installer,
 }
 
 /// Result of a key press.
@@ -70,7 +76,9 @@ fn is_media(dir: &Path) -> bool {
 fn wanted_file(kind: Kind, name: &str) -> bool {
     let l = name.to_ascii_lowercase();
     match kind {
-        Kind::Source => l.ends_with(".iso"),
+        Kind::Source | Kind::Iso => l.ends_with(".iso"),
+        Kind::Driver => [".inf", ".zip", ".cab", ".7z", ".exe"].iter().any(|e| l.ends_with(e)),
+        Kind::Installer => l.ends_with(".exe") || l.ends_with(".msi"),
         Kind::PubKey => l.ends_with(".pub"),
         Kind::Recipe => l.ends_with(".json"),
         Kind::Dir | Kind::SaveIn => false,
@@ -190,7 +198,7 @@ impl Picker {
                     _ => self.dir.clone(),
                 };
                 match self.kind {
-                    Kind::Dir => return Outcome::Pick(target),
+                    Kind::Dir | Kind::Driver => return Outcome::Pick(target),
                     Kind::Source => {
                         if is_media(&target) {
                             return Outcome::Pick(target);
@@ -198,7 +206,7 @@ impl Picker {
                         self.error = Some(format!("{} has no sources/install.wim or install.esd", target.display()));
                     }
                     Kind::SaveIn => return Outcome::Type(target.join(&self.save_name).display().to_string()),
-                    Kind::PubKey | Kind::Recipe => {}
+                    Kind::PubKey | Kind::Recipe | Kind::Iso | Kind::Installer => {}
                 }
             }
             KeyCode::Char('.') => {
@@ -230,6 +238,9 @@ impl Picker {
             Kind::Recipe => "Enter choose recipe",
             Kind::Dir => "Enter open folder   s use the folder shown above",
             Kind::SaveIn => "Enter open folder   s save in the folder shown above",
+            Kind::Driver => "Enter open folder/choose file   s use the folder shown above",
+            Kind::Iso => "Enter choose ISO",
+            Kind::Installer => "Enter choose installer",
         };
         format!("↑↓ move   ←/Backspace up   {pick}   . hidden   ~ home   t type a path   Esc cancel")
     }
@@ -277,6 +288,9 @@ impl Picker {
                 Kind::PubKey => "no .pub files or folders here",
                 Kind::Recipe => "no .json files or folders here",
                 Kind::Dir | Kind::SaveIn => "no subfolders here",
+                Kind::Driver => "no .inf files, archives or folders here",
+                Kind::Iso => "no .iso files or folders here",
+                Kind::Installer => "no .exe/.msi files or folders here",
             };
             let r2 = Rect::new(body.x + 2, body.y + 2.min(body.height.saturating_sub(1)), body.width.saturating_sub(4), 1);
             f.render_widget(Paragraph::new(what).dark_gray(), r2);

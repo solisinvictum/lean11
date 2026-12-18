@@ -1,0 +1,16 @@
+[package]
+name = "lean11-sign"
+description = "Authenticode and driver catalog (PKCS#7/CTL) verification without WinVerifyTrust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sha1.workspace = true
+sha2.workspace = true
+hex.workspace = true
+num-bigint.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

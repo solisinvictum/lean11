@@ -87,6 +87,11 @@ impl Inf {
         Inf::parse(&decode(raw))
     }
 
+    /// Section names in file order.
+    pub fn section_names(&self) -> Vec<String> {
+        self.sections.iter().map(|(n, _)| n.clone()).collect()
+    }
+
     pub fn section(&self, name: &str) -> Option<&[InfLine]> {
         self.index.get(&name.to_ascii_lowercase()).map(|&i| self.sections[i].1.as_slice())
     }
@@ -243,27 +248,59 @@ fn unquote(s: &str) -> (String, bool) {
 /// An install section with its `Include=`/`Needs=` expansion: `(inf name, section name)` pairs in
 /// processing order (the section itself first, then each needed section of the included INFs).
 pub fn needed_sections(inf_name: &str, inf: &Inf, section: &str, load: &dyn Fn(&str) -> Option<Inf>) -> Vec<(String, String)> {
-    let mut out = vec![(inf_name.to_ascii_lowercase(), section.to_string())];
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    expand_needs(inf_name, inf, section, load, 0, &mut seen, &mut out);
+    out
+}
+
+/// Deepest `Needs=` chain followed; real INFs use one level, a cycle (A needs B needs A) must not recurse forever.
+const MAX_NEEDS_DEPTH: usize = 8;
+
+fn expand_needs(
+    inf_name: &str,
+    inf: &Inf,
+    section: &str,
+    load: &dyn Fn(&str) -> Option<Inf>,
+    depth: usize,
+    seen: &mut std::collections::HashSet<(String, String)>,
+    out: &mut Vec<(String, String)>,
+) {
+    let entry = (inf_name.to_ascii_lowercase(), section.to_string());
+    // each section once: a cycle or a diamond adds nothing new
+    if !seen.insert((entry.0.clone(), section.to_ascii_lowercase())) {
+        return;
+    }
+    out.push(entry);
+    if depth >= MAX_NEEDS_DEPTH {
+        return;
+    }
     let includes: Vec<String> = inf.directive_values(section, "Include").into_iter().map(|s| s.to_ascii_lowercase()).collect();
     let needs = inf.directive_values(section, "Needs");
     if needs.is_empty() {
-        return out;
+        return;
     }
     let loaded: Vec<(String, Inf)> = includes.iter().filter_map(|n| load(n).map(|i| (n.clone(), i))).collect();
     for need in needs {
         // a needed section comes from the first included INF that has it (or this INF)
         if let Some((n, i)) = loaded.iter().find(|(_, i)| i.section(&need).is_some()) {
-            out.extend(needed_sections(n, i, &need, load));
+            expand_needs(n, i, &need, load, depth + 1, seen, out);
         } else if inf.section(&need).is_some() {
-            out.extend(needed_sections(inf_name, inf, &need, load));
+            expand_needs(inf_name, inf, &need, load, depth + 1, seen, out);
         }
     }
-    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn needs_cycle_terminates() {
+        let inf = Inf::parse("[A]\nNeeds=B\n[B]\nNeeds=A,B\nX=1\n");
+        let v = needed_sections("x.inf", &inf, "A", &|_| None);
+        assert_eq!(v, vec![("x.inf".to_string(), "A".to_string()), ("x.inf".to_string(), "B".to_string())]);
+    }
 
     #[test]
     fn lines_fields_comments_continuation() {

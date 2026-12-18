@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 
 pub mod psf;
+
+/// Largest buffer reserved up front for a member, whatever size its header claims.
+const PREALLOC: u64 = 16 << 20;
 pub mod sxs;
 
 /// One file of a package.
@@ -99,8 +102,9 @@ impl Package {
                 let e = &self.entries[i];
                 let mut cab = cab::Cabinet::new(File::open(&self.path)?)?;
                 let mut r = cab.read_file(&raw[i])?;
-                let mut out = Vec::with_capacity(e.size as usize);
-                r.read_to_end(&mut out).with_context(|| format!("reading {name} from {}", self.path.display()))?;
+                // the size is the header's claim: reserve at most PREALLOC, the rest grows with the data
+                let mut out = Vec::with_capacity(e.size.min(PREALLOC) as usize);
+                r.take(e.size).read_to_end(&mut out).with_context(|| format!("reading {name} from {}", self.path.display()))?;
                 Ok(out)
             }
             Kind::Wim { wim, .. } => lean11_wim::native::read_file(&wim.view()?, self.wim_file(name)?),
@@ -154,7 +158,7 @@ impl Package {
                             continue;
                         }
                         std::io::copy(&mut (&mut r).take(off - pos), &mut std::io::sink())?;
-                        let mut data = Vec::with_capacity(size as usize);
+                        let mut data = Vec::with_capacity(size.min(PREALLOC) as usize);
                         (&mut r).take(size).read_to_end(&mut data)?;
                         if data.len() as u64 != size {
                             bail!("{}: {} is truncated", self.path.display(), e.name);

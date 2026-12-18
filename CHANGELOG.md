@@ -3,6 +3,30 @@
 Release notes of every version, newest first. The release workflow publishes the section of a tag as its
 GitHub release text (a tag without a section fails the release).
 
+## v0.5.0
+
+### New: drivers built into the image ([#18](https://github.com/solisinvictum/lean11/issues/18))
+Setup finds disks and network adapters Windows has no driver for, and the installed Windows has the drivers from the first start.
+- `lean11 build ... --drivers PATH` (repeatable) takes driver folders, INF files and archives (ZIP, CAB, 7z, 7-Zip self-extractors). lean11 imports them natively like `DISM /Add-Driver` (driver store, INF, registry), checked against DISM on Windows 11 26H2. The installed Windows gets every package, setup and WinRE the storage, network and input classes (`--drivers-all-images` for all).
+- Signatures are verified before the import with lean11's own Authenticode and catalog checker (chains to Microsoft's roots, file hashes against the catalog, timestamps), compared against Windows' WinVerifyTrust on 95 files without a difference. Unsigned packages go in with a warning and are listed in the report; `--strict-signatures` refuses them.
+- `--virtio [stable|latest|ISO]` adds the virtio-win drivers for KVM, QEMU and Proxmox guests, `--virtio-tools` the QEMU guest agent and SPICE agent (default), the whole guest tools or WinFsp. `--virtio-sha256` pins the ISO.
+- `--installer FILE [--installer-args ARGS]` runs vendor installers (EXE or MSI) silently as SYSTEM at the end of setup, bound by SHA-256. Known driver installers (NVIDIA, AMD chipset, Intel graphics and Wi-Fi) get their silent switches when their signature checks out.
+- `lean11 drivers PATH...` shows which packages a build would take and their signature status (`--json`).
+- TUI: new step Drivers (folders and archives, virtio-win, guest programs, installers). The consent to unsigned drivers is asked before each build and never stored.
+- Templates and recipes keep the driver choice with paths relative to their folder; paths outside it need a confirmation when the file is loaded (`--allow-external-paths`), installers are bound by their SHA-256.
+
+### Changed
+- Programs from `--software` and the new installers share a hardened end-of-setup runner: a fixed script with a JSON manifest, payloads under neutral names in a folder only SYSTEM and administrators can write, arguments as a list, and the SHA-256 checked again right before each start.
+
+### Fixed
+- Damaged cabinets (file entries past the end of their folder, data blocks shorter than announced) made the reader panic; they are now reported as damaged files. Found by fuzzing.
+- An INF whose `Needs=` sections name each other in a cycle made the build overflow its stack; each section is now expanded once. Found by fuzzing.
+- Authenticode: a certificate table inside the PE headers is rejected, and the signing certificate must allow digital signatures (key usage).
+- Driver archives: a ZIP announcing more entries or a larger directory than allowed is refused before it is read, and folders count against the entry limit.
+- Additional software: the installer script stops if it cannot lock its folder down to SYSTEM and Administrators, and skips list entries whose file name contains a path.
+
+**Full Changelog**: https://github.com/solisinvictum/lean11/compare/v0.4.3...v0.5.0
+
 ## v0.4.3
 
 ### Fixed

@@ -126,7 +126,7 @@ folder and copy it. If publication fails after verification, lean11 reports wher
 unattended setup passwords. On Windows, staging inherits permissions from the output directory.
 
 ```sh
-lean11 tui                                   # wizard: mode, source/download, edition, components, privacy, custom, software, settings
+lean11 tui                                   # wizard: mode, source/download, edition, components, privacy, custom, software, drivers, settings
 lean11 download --lang de-DE --out ~/iso          # latest Windows 11 ISO from Microsoft (x64; --arch arm64 for ARM PCs)
 lean11 build Win11.iso --out lean11.iso      # Lean11 (serviceable), recovery ESD
 lean11 build Win11.iso --mode core --accept-core --out lean11-core.iso
@@ -250,6 +250,48 @@ lean11 build Win11.iso --mode custom --software firefox,vlc,gimp --out apps.iso
 
 In the TUI the Software step comes after Custom. Additional software builds as Custom.
 
+### Drivers
+
+Drivers can be built into the image, so setup finds the disk and the network of a PC or VM that Windows has no
+driver for, and the installed Windows has them from the first start ([#18](https://github.com/solisinvictum/lean11/issues/18)).
+lean11 imports them itself, the way `DISM /Add-Driver` does (driver store, INF, registry), without Windows or DISM.
+
+```sh
+lean11 drivers ~/drivers/intel-lan.zip ~/drivers/raid/       # dry run: which packages would go in, signatures
+lean11 build Win11.iso --mode custom --drivers ~/drivers/intel-lan.zip --drivers ~/drivers/raid/ --out drv.iso
+lean11 build Win11.iso --mode custom --virtio --out vm.iso    # KVM, QEMU, Proxmox: virtio-win drivers + guest agent
+lean11 build Win11.iso --mode custom --installer nvidia.exe --installer tool.exe --installer-args "/S" --out gpu.iso
+```
+
+- `--drivers PATH` (repeatable): a folder (searched for `.inf` files), an INF file or an archive (ZIP, CAB, 7z, a
+  7-Zip self-extracting EXE). Other EXE files are vendor installers: give them with `--installer` or unpack them
+  first. Only packages for the image's architecture are taken.
+- The installed Windows gets every package. Setup (boot.wim) and the recovery environment (WinRE) get the storage,
+  network and input classes only, which keeps them small; `--drivers-all-images` gives them everything.
+- Signatures are checked before the import: catalog and Authenticode signatures up to Microsoft's roots, the file
+  hashes against the catalog, timestamps. Revocation is not checked. Unsigned packages or packages with an invalid
+  signature are integrated with a warning and listed in the build report (a test-signed driver for a machine with
+  signature enforcement turned off, for example). With Secure Boot on, 64-bit Windows loads the driver of such a
+  package only if its `.sys` file carries a Microsoft signature of its own.
+  `--strict-signatures` stops the build instead.
+- `--virtio [stable|latest|ISO]` adds the virtio-win drivers for KVM/QEMU/Proxmox guests (storage, network, balloon,
+  serial, input, GPU, RNG, virtiofs, ...). `stable` (default) and `latest` download the ISO from fedorapeople.org into
+  the cache; a local ISO works too. The ISO as a whole has no published checksum, so it is not authenticated: each
+  driver in it is checked by its Microsoft signature. The guest programs are MSI packages whose signatures lean11 does
+  not check (virtio-win ships some of them unsigned): the build warns, `--strict-signatures` stops it, and the TUI asks.
+  Pin a known ISO with `--virtio-sha256`. `--virtio-tools` chooses the guest programs installed at the end of setup: `qemu-ga` (QEMU guest
+  agent) and `spice` (SPICE agent) by default, `guest-tools` (the whole installer), `winfsp` (for virtiofs) or `none`.
+  Proxmox still recommends virtio-win 0.1.271 and reports failing VSS backups with the guest agent of 0.1.302: if you
+  rely on guest agent backups, give an older ISO with `--virtio <file>`.
+- `--installer FILE` (repeatable) runs a vendor installer (EXE or MSI) silently as SYSTEM at the end of setup. Known
+  driver installers (NVIDIA, AMD chipset, Intel graphics and Wi-Fi) get their silent switches when their signature is
+  valid; MSI files get `/qn /norestart`; any other EXE needs `--installer-args` (given after the `--installer` it
+  belongs to). The installer is bound by its SHA-256 and checked again before it runs.
+
+Drivers run as kernel code and installers as SYSTEM: only add what you trust. ARM64 images take the ARM64
+packages (and virtio-win's `ARM64` folders), but only amd64 is tested so far. In the TUI the Drivers step comes after
+Software.
+
 ### Templates
 
 A template stores your whole choice without the ISO, edition and output: mode, Components options, privacy
@@ -268,6 +310,13 @@ recipe (`s` in Review) is different: it records one build including source and o
 loaded as a template. When the ISO a recipe names is missing (a recipe from another machine), lean11 takes the
 same file from its downloads folder or offers to download it (language and architecture from the file name);
 `lean11 build NEW.iso --recipe recipe.json` uses another ISO.
+
+Templates and recipes also keep the drivers, virtio-win and installer choices (TUI step Drivers). Their paths
+are saved relative to the file's folder, so a folder with the template, the driver packages and the installers
+can be moved or passed on. Paths outside that folder (absolute, `..` or a link leading out) are shown and need a
+confirmation when the file is loaded (CLI `--allow-external-paths`). Installers are bound by their sha256: a
+changed file is refused. The consent to unsigned drivers and installers is never taken from a file; the TUI
+asks before each build, the CLI warns (`--strict-signatures` refuses them).
 
 The image inventory for custom actions is read in the background as soon as the edition is chosen (it takes a
 few minutes); `l` in the Custom step reads it again.

@@ -1,4 +1,5 @@
-//! Terminal wizard: mode → source → edition → components → privacy → custom (inventory) → settings → review → build.
+//! Terminal wizard: mode → source → edition → components → privacy → custom (inventory) → software →
+//! drivers → settings → review → build.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
@@ -28,12 +29,13 @@ enum Step {
     Privacy,
     Custom,
     Software,
+    Drivers,
     Settings,
     Review,
     Build,
 }
 
-const STEPS: [(Step, &str); 10] = [
+const STEPS: [(Step, &str); 11] = [
     (Step::Mode, "Mode"),
     (Step::Source, "Source"),
     (Step::Edition, "Edition"),
@@ -41,6 +43,7 @@ const STEPS: [(Step, &str); 10] = [
     (Step::Privacy, "Privacy"),
     (Step::Custom, "Custom"),
     (Step::Software, "Software"),
+    (Step::Drivers, "Drivers"),
     (Step::Settings, "Settings"),
     (Step::Review, "Review"),
     (Step::Build, "Build"),
@@ -106,7 +109,37 @@ enum Field {
     Keyboard,
     Account,
     Password,
+    /// A driver folder, INF file or archive to add
+    DriverPath,
+    /// A virtio-win ISO
+    VirtioIso,
+    VirtioSha,
+    /// An installer (EXE/MSI) to add
+    Installer,
+    /// Arguments of the installer `App::args_idx`
+    InstallerArgs,
 }
+
+/// A row of the Drivers step.
+#[derive(Clone, Copy, PartialEq)]
+enum DrvRow {
+    AddDriver,
+    Driver(usize),
+    AllImages,
+    Strict,
+    Virtio,
+    VirtioSha,
+    VirtioTool(lean11_core::virtio::Tool),
+    AddInstaller,
+    Installer(usize),
+}
+
+const VIRTIO_TOOLS: [(lean11_core::virtio::Tool, &str); 4] = [
+    (lean11_core::virtio::Tool::QemuGa, "QEMU guest agent (Proxmox sees the IP, clean shutdown, backup freeze)"),
+    (lean11_core::virtio::Tool::Spice, "SPICE agent (clipboard, display resize)"),
+    (lean11_core::virtio::Tool::GuestTools, "virtio-win guest tools installer (drivers and both agents in one)"),
+    (lean11_core::virtio::Tool::Winfsp, "WinFsp (for the virtiofs service)"),
+];
 
 /// A row of the privacy step: a category heading or a setting with its state for the current recipe.
 enum PrivRow {
@@ -185,6 +218,24 @@ struct App {
     /// Chosen additional programs (ids of the software catalog)
     software: Vec<String>,
     sw_state: ListState,
+    /// Drivers step (#18): own packages, virtio-win, installers
+    drivers: Vec<PathBuf>,
+    drivers_all_images: bool,
+    strict_signatures: bool,
+    virtio: Option<String>,
+    virtio_sha256: Option<String>,
+    virtio_tools: Vec<lean11_core::virtio::Tool>,
+    installers: Vec<lean11_core::software::InstallerSpec>,
+    drv_state: ListState,
+    /// Installer whose arguments are edited
+    args_idx: usize,
+    /// Unsigned drivers and installers were accepted for exactly this driver choice (its fingerprint;
+    /// never taken from a file, void once the choice changes)
+    drivers_ack: Option<String>,
+    confirm_drivers: bool,
+    /// A recipe or template names paths outside its folder: (load field, file, the paths shown); the
+    /// confirmation permits exactly these paths, a file changed meanwhile is asked again
+    confirm_external: Option<(Field, String, Vec<String>)>,
     expert_ack: bool,
     confirm_expert: bool,
     /// Red choices were accepted (popup before the build).
@@ -263,6 +314,18 @@ impl App {
             priv_state: ListState::default().with_selected(Some(0)),
             software: Vec::new(),
             sw_state: ListState::default().with_selected(Some(0)),
+            drivers: Vec::new(),
+            drivers_all_images: false,
+            strict_signatures: false,
+            virtio: None,
+            virtio_sha256: None,
+            virtio_tools: lean11_core::virtio::DEFAULT_TOOLS.to_vec(),
+            installers: Vec::new(),
+            drv_state: ListState::default().with_selected(Some(0)),
+            args_idx: 0,
+            drivers_ack: None,
+            confirm_drivers: false,
+            confirm_external: None,
             expert_ack: false,
             confirm_expert: false,
             breaking_ack: false,
@@ -343,7 +406,103 @@ impl App {
             .collect();
         // catalog order
         r.software = lean11_core::software::catalog().iter().filter(|p| self.software.contains(&p.id)).map(|p| p.id.clone()).collect();
+        r.drivers = self.drivers.clone();
+        r.drivers_all_images = self.drivers_all_images;
+        r.strict_signatures = self.strict_signatures;
+        r.virtio = self.virtio.clone();
+        r.virtio_sha256 = self.virtio_sha256.clone().filter(|_| self.virtio.is_some());
+        r.virtio_tools = self.virtio.is_some().then(|| VIRTIO_TOOLS.iter().map(|t| t.0).filter(|t| self.virtio_tools.contains(t)).collect());
+        r.installers = self.installers.clone();
         r
+    }
+
+    /// Takes over the driver inputs of a loaded recipe or template; unsigned code is accepted again.
+    fn take_drivers(&mut self, r: &Recipe) {
+        self.drivers = r.drivers.clone();
+        self.drivers_all_images = r.drivers_all_images;
+        self.strict_signatures = r.strict_signatures;
+        self.virtio = r.virtio.clone();
+        self.virtio_sha256 = r.virtio_sha256.clone();
+        self.virtio_tools = r.virtio_tools.clone().unwrap_or_else(|| lean11_core::virtio::DEFAULT_TOOLS.to_vec());
+        self.installers = r.installers.clone();
+        self.drivers_ack = None;
+    }
+
+    /// Identifies the driver choice the unsigned-code consent was given for.
+    fn drivers_fingerprint(&self) -> String {
+        let r = self.recipe_with(false);
+        serde_json::to_string(&(&r.drivers, &r.virtio, &r.virtio_sha256, &r.virtio_tools, &r.installers, r.drivers_all_images)).unwrap_or_default()
+    }
+
+    fn drv_rows(&self) -> Vec<DrvRow> {
+        let mut v = vec![DrvRow::AddDriver];
+        v.extend((0..self.drivers.len()).map(DrvRow::Driver));
+        v.extend([DrvRow::AllImages, DrvRow::Strict, DrvRow::Virtio]);
+        if self.virtio.is_some() {
+            v.push(DrvRow::VirtioSha);
+            v.extend(VIRTIO_TOOLS.iter().map(|t| DrvRow::VirtioTool(t.0)));
+        }
+        v.push(DrvRow::AddInstaller);
+        v.extend((0..self.installers.len()).map(DrvRow::Installer));
+        v
+    }
+
+    fn drv_selected(&self) -> Option<DrvRow> {
+        self.drv_state.selected().and_then(|i| self.drv_rows().get(i).copied())
+    }
+
+    /// Space in the Drivers step.
+    fn drivers_activate(&mut self) {
+        match self.drv_selected() {
+            Some(DrvRow::AddDriver) => self.browse(Field::DriverPath),
+            Some(DrvRow::AllImages) => self.drivers_all_images = !self.drivers_all_images,
+            Some(DrvRow::Strict) => self.strict_signatures = !self.strict_signatures,
+            Some(DrvRow::Virtio) => {
+                self.virtio = match self.virtio.as_deref() {
+                    None => Some("stable".into()),
+                    Some("stable") => Some("latest".into()),
+                    _ => None,
+                };
+                if self.virtio.is_none() {
+                    self.virtio_sha256 = None;
+                }
+            }
+            Some(DrvRow::VirtioSha) => self.editing = Some((Field::VirtioSha, self.virtio_sha256.clone().unwrap_or_default())),
+            Some(DrvRow::VirtioTool(t)) => {
+                if self.virtio_tools.contains(&t) {
+                    self.virtio_tools.retain(|x| *x != t);
+                } else {
+                    self.virtio_tools.push(t);
+                }
+            }
+            Some(DrvRow::AddInstaller) => self.browse(Field::Installer),
+            Some(DrvRow::Installer(i)) => {
+                self.args_idx = i;
+                self.editing = Some((Field::InstallerArgs, self.installers[i].args.clone().unwrap_or_default()));
+            }
+            Some(DrvRow::Driver(_)) | None => {}
+        }
+    }
+
+    /// Delete in the Drivers step: removes the driver path or installer under the cursor.
+    fn drivers_remove(&mut self) {
+        match self.drv_selected() {
+            Some(DrvRow::Driver(i)) => {
+                self.drivers.remove(i);
+            }
+            Some(DrvRow::Installer(i)) => {
+                self.installers.remove(i);
+            }
+            Some(DrvRow::Virtio) => {
+                self.virtio = None;
+                self.virtio_sha256 = None;
+            }
+            _ => return,
+        }
+        let n = self.drv_rows().len();
+        if self.drv_state.selected().is_some_and(|i| i >= n) {
+            self.drv_state.select(Some(n.saturating_sub(1)));
+        }
     }
 
     /// Space in the Software step: adds or removes the program under the cursor (a preset becomes Custom).
@@ -482,6 +641,7 @@ impl App {
         self.editions = editions;
         self.inv.clear();
         self.inv_key = Some(self.image_key());
+        self.take_drivers(&r);
         for (o, on) in self.options.iter_mut() {
             *on = r.options.iter().any(|id| id == o.id);
         }
@@ -515,6 +675,7 @@ impl App {
         let mut notes = t.apply(&mut r);
         // apply() drops the acknowledgements: loaded choices are confirmed again before the build
         self.breaking_ack = false;
+        self.take_drivers(&r);
         self.mode = r.mode;
         self.mode_state.select(MODES.iter().position(|(m, ..)| *m == r.mode));
         self.core_ack = r.core_acknowledged;
@@ -579,6 +740,11 @@ impl App {
             && !lean11_core::knowledge::breaking_choices(&self.recipe(), (!self.inv.is_empty()).then_some(self.inv.as_slice())).is_empty()
         {
             self.confirm_breaking = true;
+        } else if !self.strict_signatures
+            && (!self.drivers.is_empty() || self.virtio.is_some() || !self.installers.is_empty())
+            && self.drivers_ack.as_deref() != Some(self.drivers_fingerprint().as_str())
+        {
+            self.confirm_drivers = true;
         } else {
             self.begin_build();
         }
@@ -1022,7 +1188,10 @@ impl App {
             | Field::SaveTemplate
             | Field::LoadTemplate
             | Field::SaveRecipe
-            | Field::LoadRecipe => expand_home(&text),
+            | Field::LoadRecipe
+            | Field::DriverPath
+            | Field::VirtioIso
+            | Field::Installer => expand_home(&text),
             _ => text,
         };
         match field {
@@ -1101,21 +1270,10 @@ impl App {
                     Err(e) => format!("Cannot save the template: {e:#}"),
                 });
             }
-            Field::LoadTemplate => match lean11_core::template::Template::load(std::path::Path::new(text.trim())) {
-                Ok(t) => {
-                    self.apply_template(t);
-                    if self.step == Step::Mode {
-                        self.step = Step::Source;
-                    }
-                }
-                Err(e) => self.message = Some(format!("Cannot load the template: {e:#}")),
-            },
+            Field::LoadTemplate => self.load_template_file(text.trim(), &lean11_core::recipe_paths::Allow::No),
             Field::SaveRecipe => {
                 let recipe = self.recipe();
-                let r = recipe
-                    .validate()
-                    .and_then(|()| Ok(serde_json::to_vec_pretty(&recipe)?))
-                    .and_then(|j| Ok(lean11_core::build::write_private(std::path::Path::new(&text), &j)?));
+                let r = recipe.validate().and_then(|()| recipe.save(std::path::Path::new(&text)));
                 self.message = Some(match r {
                     Ok(()) if recipe.setup_answers.has_password() => {
                         format!("Recipe saved to {text} (it holds the account password; only you can read the file)")
@@ -1124,35 +1282,130 @@ impl App {
                     Err(e) => format!("Cannot save the recipe: {e:#}"),
                 });
             }
-            Field::LoadRecipe => {
-                let r = std::fs::read(&text).map_err(anyhow::Error::from).and_then(|b| Ok(serde_json::from_slice::<Recipe>(&b)?));
-                // the ISO the recipe names is not here (e.g. a recipe from another machine): offer the download
-                if let Ok(rec) = &r
-                    && !rec.source.exists()
-                {
-                    let name = rec.source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    // downloaded into this workspace before: use that copy
-                    let here = self.work_dir().join("downloads").join(&name);
-                    if !name.is_empty() && here.is_file() {
-                        let mut rec = rec.clone();
-                        rec.source = here.clone();
-                        self.message = Some(match self.apply_recipe(rec) {
-                            Ok(()) => format!("Recipe loaded from {text}, with {} (the recipe's ISO is not here){}", here.display(), self.irreversible_note()),
-                            Err(e) => format!("Cannot load the recipe: {e:#}"),
-                        });
-                        return;
-                    }
-                    let (lang, arch) = lean11_msdl::media_from_file_name(&name).unwrap_or((self.language.clone(), self.dl_arch));
-                    self.confirm_recipe_dl = Some((rec.clone(), lang, arch, rec.source.display().to_string()));
-                    return;
+            Field::LoadRecipe => self.load_recipe_file(&text, &lean11_core::recipe_paths::Allow::No),
+            Field::DriverPath => {
+                let p = std::path::absolute(text.trim()).unwrap_or_else(|_| PathBuf::from(text.trim()));
+                if text.trim().is_empty() {
+                } else if !p.exists() {
+                    self.message = Some(format!("{} not found", p.display()));
+                } else if !self.drivers.contains(&p) {
+                    self.drivers.push(p);
                 }
-                let r = r.and_then(|r| self.apply_recipe(r));
-                self.message = Some(match r {
-                    Ok(()) => format!("Recipe loaded from {text}{}", self.irreversible_note()),
-                    Err(e) => format!("Cannot load the recipe: {e:#}"),
-                });
+            }
+            Field::VirtioIso => {
+                let p = std::path::absolute(text.trim()).unwrap_or_else(|_| PathBuf::from(text.trim()));
+                if p.is_file() {
+                    self.virtio = Some(p.display().to_string());
+                } else if !text.trim().is_empty() {
+                    self.message = Some(format!("{} is not a file", p.display()));
+                }
+            }
+            Field::VirtioSha => {
+                let t = text.trim().to_lowercase();
+                if t.is_empty() {
+                    self.virtio_sha256 = None;
+                } else if t.len() == 64 && t.chars().all(|c| c.is_ascii_hexdigit()) {
+                    self.virtio_sha256 = Some(t);
+                } else {
+                    self.message = Some("The sha256 needs 64 hex digits.".into());
+                }
+            }
+            Field::Installer => {
+                let p = std::path::absolute(text.trim()).unwrap_or_else(|_| PathBuf::from(text.trim()));
+                if p.is_file() {
+                    self.installers.push(lean11_core::software::InstallerSpec { path: p, args: None, sha256: None });
+                    self.args_idx = self.installers.len() - 1;
+                    // EXEs without a known vendor need arguments; asked right away (empty = vendor table / MSI default)
+                    self.editing = Some((Field::InstallerArgs, String::new()));
+                } else if !text.trim().is_empty() {
+                    self.message = Some(format!("{} is not a file", p.display()));
+                }
+            }
+            Field::InstallerArgs => {
+                let t = text.trim().to_string();
+                if let Some(spec) = self.installers.get_mut(self.args_idx) {
+                    match lean11_core::software::check_args(&t) {
+                        Err(e) if !t.is_empty() => self.message = Some(format!("{e:#}")),
+                        _ => spec.args = (!t.is_empty()).then_some(t),
+                    }
+                }
             }
         }
+    }
+
+    /// Appended to a load message when the loaded file brings drivers or installers.
+    fn drivers_note(&self) -> &'static str {
+        if self.drivers.is_empty() && self.virtio.is_none() && self.installers.is_empty() {
+            ""
+        } else {
+            " It adds drivers or installers: check them on the Drivers page."
+        }
+    }
+
+    /// Notes appended to "Recipe loaded from …": irreversible choices, drivers and installers.
+    fn load_suffix(&self) -> String {
+        let (irr, drv) = (self.irreversible_note(), self.drivers_note());
+        match (irr.is_empty(), drv.is_empty()) {
+            (_, true) => irr,
+            (true, false) => format!(".{drv}"),
+            (false, false) => format!("{irr}{drv}"),
+        }
+    }
+
+    /// Loads a template; paths outside its folder are confirmed first.
+    fn load_template_file(&mut self, text: &str, allow: &lean11_core::recipe_paths::Allow) {
+        match lean11_core::template::Template::load(std::path::Path::new(text), allow) {
+            Ok(t) => {
+                self.apply_template(t);
+                let note = self.drivers_note();
+                if !note.is_empty() {
+                    self.message = Some(format!("{}{note}", self.message.take().unwrap_or_default()));
+                }
+                if self.step == Step::Mode {
+                    self.step = Step::Source;
+                }
+            }
+            Err(e) => match e.downcast_ref::<lean11_core::recipe_paths::ExternalPaths>() {
+                Some(x) => self.confirm_external = Some((Field::LoadTemplate, text.to_string(), x.0.clone())),
+                _ => self.message = Some(format!("Cannot load the template: {e:#}")),
+            },
+        }
+    }
+
+    /// Loads a recipe; paths outside its folder are confirmed first, a missing ISO is offered for download.
+    fn load_recipe_file(&mut self, text: &str, allow: &lean11_core::recipe_paths::Allow) {
+        let r = Recipe::load(std::path::Path::new(text), allow);
+        if let Err(e) = &r
+            && let Some(x) = e.downcast_ref::<lean11_core::recipe_paths::ExternalPaths>()
+        {
+            self.confirm_external = Some((Field::LoadRecipe, text.to_string(), x.0.clone()));
+            return;
+        }
+        // the ISO the recipe names is not here (e.g. a recipe from another machine): offer the download
+        if let Ok(rec) = &r
+            && !rec.source.exists()
+        {
+            let name = rec.source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            // downloaded into this workspace before: use that copy
+            let here = self.work_dir().join("downloads").join(&name);
+            if !name.is_empty() && here.is_file() {
+                let mut rec = rec.clone();
+                rec.source = here.clone();
+                self.message = Some(match self.apply_recipe(rec) {
+                    Ok(()) => format!("Recipe loaded from {text}, with {} (the recipe's ISO is not here){}", here.display(), self.load_suffix()),
+                    Err(e) => format!("Cannot load the recipe: {e:#}"),
+                });
+                return;
+            }
+            let (lang, arch) = lean11_msdl::media_from_file_name(&name).unwrap_or((self.language.clone(), self.dl_arch));
+            self.confirm_recipe_dl = Some((rec.clone(), lang, arch, rec.source.display().to_string()));
+            return;
+        }
+        let r = r.and_then(|r| self.apply_recipe(r));
+        self.message = Some(match r {
+            Ok(()) => format!("Recipe loaded from {text}{}", self.load_suffix()),
+            Err(e) => format!("Cannot load the recipe: {e:#}"),
+        });
     }
 
     /// Opens the file browser for a path field.
@@ -1169,6 +1422,12 @@ impl App {
                 p
             }
             Field::Work => Picker::new(Kind::Dir, "Choose the working directory", &self.work, &[]),
+            Field::DriverPath => Picker::new(Kind::Driver, "Choose a driver folder, INF file or archive (ZIP, CAB, 7z, SFX)", "", &["Downloads", "Desktop"]),
+            Field::VirtioIso => {
+                let cur = self.virtio.clone().filter(|v| v != "stable" && v != "latest").unwrap_or_default();
+                Picker::new(Kind::Iso, "Choose a virtio-win ISO", &cur, &["Downloads", "Desktop"])
+            }
+            Field::Installer => Picker::new(Kind::Installer, "Choose an installer (EXE or MSI)", "", &["Downloads", "Desktop"]),
             Field::Output => {
                 let mut p = Picker::new(Kind::SaveIn, "Choose where to save the ISO", &self.output, &["Downloads", "Desktop"]);
                 p.save_name = PathBuf::from(&self.output).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "lean11.iso".into());
@@ -1291,6 +1550,42 @@ impl App {
             }
             return;
         }
+        if let Some((field, file, shown)) = self.confirm_external.clone() {
+            match code {
+                KeyCode::Char('y') => {
+                    self.confirm_external = None;
+                    let allow = lean11_core::recipe_paths::Allow::Listed(shown);
+                    if field == Field::LoadRecipe {
+                        self.load_recipe_file(&file, &allow);
+                    } else {
+                        self.load_template_file(&file, &allow);
+                    }
+                }
+                KeyCode::Char('n') | KeyCode::Esc => {
+                    self.confirm_external = None;
+                    self.message = Some("Not loaded.".into());
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.confirm_drivers {
+            match code {
+                KeyCode::Char('y') => {
+                    self.drivers_ack = Some(self.drivers_fingerprint());
+                    self.confirm_drivers = false;
+                    self.begin_build();
+                }
+                KeyCode::Char('s') => {
+                    self.strict_signatures = true;
+                    self.confirm_drivers = false;
+                    self.begin_build();
+                }
+                KeyCode::Char('n') | KeyCode::Esc => self.confirm_drivers = false,
+                _ => {}
+            }
+            return;
+        }
         if self.confirm_breaking {
             if code == KeyCode::Char('y') {
                 self.breaking_ack = true;
@@ -1372,7 +1667,7 @@ impl App {
             return;
         }
         // templates: import (t) and export (x) wherever the choice is made
-        if matches!(self.step, Step::Mode | Step::Components | Step::Privacy | Step::Software | Step::Settings | Step::Review) {
+        if matches!(self.step, Step::Mode | Step::Components | Step::Privacy | Step::Software | Step::Drivers | Step::Settings | Step::Review) {
             match code {
                 KeyCode::Char('t') => return self.browse(Field::LoadTemplate),
                 KeyCode::Char('x') => return self.browse(Field::SaveTemplate),
@@ -1518,6 +1813,17 @@ impl App {
                 KeyCode::Home => self.sw_state.select_first(),
                 KeyCode::End => self.sw_state.select_last(),
                 KeyCode::Char(' ') => self.toggle_software(),
+                KeyCode::Enter | KeyCode::Right => self.step = Step::Drivers,
+                _ => {}
+            },
+            Step::Drivers => match code {
+                KeyCode::Up => self.drv_state.select_previous(),
+                KeyCode::Down => self.drv_state.select_next(),
+                KeyCode::Home => self.drv_state.select_first(),
+                KeyCode::End => self.drv_state.select_last(),
+                KeyCode::Char(' ') | KeyCode::Char('e') => self.drivers_activate(),
+                KeyCode::Char('b') if self.drv_selected() == Some(DrvRow::Virtio) => self.browse(Field::VirtioIso),
+                KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace => self.drivers_remove(),
                 KeyCode::Enter | KeyCode::Right => self.step = Step::Settings,
                 _ => {}
             },
@@ -1914,6 +2220,81 @@ fn render(f: &mut Frame, app: &mut App) {
             };
             f.render_widget(Paragraph::new(d).wrap(Wrap { trim: true }).block(Block::bordered()), desc);
         }
+        Step::Drivers => {
+            let [list_area, desc] = Layout::vertical([Constraint::Fill(1), Constraint::Length(6)]).areas(body);
+            let rows = app.drv_rows();
+            let on = |b: bool| if b { "[x] " } else { "[ ] " };
+            let items: Vec<ListItem> = rows
+                .iter()
+                .map(|row| {
+                    let line = match *row {
+                        DrvRow::AddDriver => Line::from("+ Add drivers (folder, INF file or archive)".bold()),
+                        DrvRow::Driver(i) => Line::from(vec![Span::raw("    "), Span::raw(app.drivers[i].display().to_string()).cyan()]),
+                        DrvRow::AllImages => Line::raw(format!("{}All driver classes in setup and WinRE too (default: storage, network, input)", on(app.drivers_all_images))),
+                        DrvRow::Strict => Line::raw(format!("{}Strict signatures: refuse unsigned drivers and installers", on(app.strict_signatures))),
+                        DrvRow::Virtio => Line::from(vec![
+                            Span::raw("virtio-win (KVM/QEMU/Proxmox): "),
+                            Span::raw(match app.virtio.as_deref() {
+                                None => "off".to_string(),
+                                Some("stable") => "stable channel".into(),
+                                Some("latest") => "latest channel".into(),
+                                Some(p) => p.to_string(),
+                            })
+                            .cyan(),
+                        ]),
+                        DrvRow::VirtioSha => Line::from(vec![
+                            Span::raw("    sha256 pin: "),
+                            Span::raw(app.virtio_sha256.clone().unwrap_or_else(|| "-".into())).cyan(),
+                        ]),
+                        DrvRow::VirtioTool(t) => {
+                            let d = VIRTIO_TOOLS.iter().find(|x| x.0 == t).map_or("", |x| x.1);
+                            Line::raw(format!("    {}{d}", on(app.virtio_tools.contains(&t))))
+                        }
+                        DrvRow::AddInstaller => Line::from("+ Add installer (EXE or MSI, runs silently as SYSTEM at the end of setup)".bold()),
+                        DrvRow::Installer(i) => {
+                            let s = &app.installers[i];
+                            Line::from(vec![
+                                Span::raw("    "),
+                                Span::raw(s.path.display().to_string()).cyan(),
+                                Span::raw(match &s.args {
+                                    Some(a) => format!("   {a}"),
+                                    None => "   (default arguments)".into(),
+                                })
+                                .dark_gray(),
+                            ])
+                        }
+                    };
+                    ListItem::new(line)
+                })
+                .collect();
+            let title = format!(
+                " Drivers: {} paths, virtio {}, {} installers ",
+                app.drivers.len(),
+                if app.virtio.is_some() { "on" } else { "off" },
+                app.installers.len()
+            );
+            let list = List::new(items).block(Block::bordered().title(title)).highlight_symbol("▶ ").highlight_style(Style::new().fg(Color::Cyan));
+            f.render_stateful_widget(list, list_area, &mut app.drv_state);
+            let d: &str = match app.drv_selected() {
+                Some(DrvRow::AddDriver | DrvRow::Driver(_)) => {
+                    "Folders are searched for .inf files; ZIP, CAB, 7z and 7-Zip SFX archives are read, never run. \
+                     install.wim gets every class, setup and WinRE storage, network and input drivers. d removes an entry."
+                }
+                Some(DrvRow::AllImages) => "Also GPU, audio and other classes into boot.wim and WinRE (larger setup and recovery images).",
+                Some(DrvRow::Strict) => "Unsigned or invalidly signed driver packages and installers stop the build instead of a warning.",
+                Some(DrvRow::Virtio | DrvRow::VirtioSha) => {
+                    "Space: off, stable, latest (downloaded from fedorapeople.org); b: a local virtio-win ISO. \
+                     Its drivers must be Microsoft-signed. The sha256 pin checks the ISO."
+                }
+                Some(DrvRow::VirtioTool(_)) => "Guest programs from the virtio-win ISO, installed at the end of setup (the MSIs are unsigned).",
+                Some(DrvRow::AddInstaller | DrvRow::Installer(_)) => {
+                    "Space edits the arguments. Known vendors (NVIDIA, AMD, Intel) get their silent switches when the \
+                     signature matches, MSI /qn /norestart; other EXEs need arguments. Saved recipes bind it by sha256."
+                }
+                None => "",
+            };
+            f.render_widget(Paragraph::new(d).wrap(Wrap { trim: true }).block(Block::bordered()), desc);
+        }
         Step::Settings => {
             let rows = app.settings_rows();
             let w = rows.iter().map(|(k, _)| k.chars().count()).max().unwrap_or(0) + 3;
@@ -1966,6 +2347,21 @@ fn render(f: &mut Frame, app: &mut App) {
             if !r.software.is_empty() {
                 let names: Vec<&str> = r.software.iter().filter_map(|id| lean11_core::software::program(id)).map(|p| p.name.as_str()).collect();
                 lines.push(Line::from(vec!["Software:    ".into(), Span::raw(names.join(", "))]));
+            }
+            if r.has_drivers() || !r.installers.is_empty() {
+                let mut parts = Vec::new();
+                if !r.drivers.is_empty() {
+                    parts.push(format!("{} driver paths", r.drivers.len()));
+                }
+                if let Some(v) = &r.virtio {
+                    let tools: Vec<&str> = r.virtio_tools().iter().map(|t| t.name()).collect();
+                    parts.push(format!("virtio-win {v}{}", if tools.is_empty() { String::new() } else { format!(" with {}", tools.join(", ")) }));
+                }
+                if !r.installers.is_empty() {
+                    parts.push(format!("{} installers", r.installers.len()));
+                }
+                parts.push(if r.strict_signatures { "strict signatures".into() } else { "unsigned ones with a warning".into() });
+                lines.push(Line::from(vec!["Drivers:     ".into(), Span::raw(parts.join(", "))]));
             }
             if !r.privacy.is_empty() {
                 use lean11_core::privacy::Level;
@@ -2070,6 +2466,7 @@ fn render(f: &mut Frame, app: &mut App) {
         Step::Privacy => "↑↓ move   Space toggle   r recommended   s strict   n none   / filter   t/x template   Enter next   Esc back",
         Step::Custom => "l reload   Tab kind   / filter   Space remove/disable/none   Enter next   Esc back",
         Step::Software => "↑↓ move   Space toggle   t/x load/save template   Enter next   Esc back",
+        Step::Drivers => "↑↓ move   Space add/change/edit   d remove   b virtio ISO   t/x template   Enter next   Esc back",
         Step::Settings => "↑↓ move   Space change/edit   t/x load/save template   Enter next   Esc back",
         Step::Build if app.usb_out == 0 && app.build.as_ref().is_some_and(|b| matches!(b.result, Some(Ok(_)))) => "u write the ISO to a USB stick   q quit",
         Step::Build if app.build.as_ref().is_some_and(|b| b.result.is_some()) => "q quit",
@@ -2165,6 +2562,28 @@ fn render(f: &mut Frame, app: &mut App) {
             ),
         );
     }
+    if let Some((_, file, paths)) = &app.confirm_external {
+        popup(
+            f,
+            "Paths outside the file's folder",
+            &format!(
+                "{file} names drivers or installers outside its folder:\n\n  {}\n\n\
+                 They run as kernel or SYSTEM code in the installed Windows. Load them only if you know these files.\n\n\
+                 Press y to load, n to cancel.",
+                paths.join("\n  ")
+            ),
+        );
+    }
+    if app.confirm_drivers {
+        popup(
+            f,
+            "Drivers and installers",
+            "Drivers run as kernel code and installers as SYSTEM in the installed Windows. Unsigned or invalidly \
+             signed driver packages and installers are integrated with a warning (with Secure Boot on, an unsigned \
+             driver loads only if its own files carry a Microsoft signature); the build report lists them.\n\n\
+             Press y to accept and build, s to refuse unsigned ones (strict signatures) and build, n to go back.",
+        );
+    }
     if app.confirm_expert {
         popup(
             f,
@@ -2190,6 +2609,11 @@ fn render(f: &mut Frame, app: &mut App) {
             Field::Keyboard => "Keyboard, e.g. de-DE, de-CH or 0407:00000407, several separated by ; (empty = as the region)",
             Field::Account => "Local administrator account created by setup (empty = setup asks)",
             Field::Password => "Password of the account (empty = none); it is readable in autounattend.xml on the media",
+            Field::DriverPath => "Driver folder, INF file or archive",
+            Field::VirtioIso => "virtio-win ISO",
+            Field::VirtioSha => "sha256 of the virtio-win ISO (64 hex digits, empty = not pinned)",
+            Field::Installer => "Installer (EXE or MSI)",
+            Field::InstallerArgs => "Installer arguments (empty = known vendor switches, MSI /qn /norestart; other EXEs need them)",
         };
         let shown = if matches!(field, Field::Password) { "•".repeat(text.chars().count()) } else { text.clone() };
         popup(f, title, &format!("{shown}▏\n\nEnter accept, Esc cancel"));

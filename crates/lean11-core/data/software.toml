@@ -116,3 +116,13 @@ github = "Nonary/Vibepollo"
 asset = "VibepolloSetup-*.exe"
 args = "/qn /norestart"
 description = "Game streaming host for Moonlight clients (fork of Sunshine and Apollo) with its own virtual display and gamepad drivers: streams in the client's native resolution, also from hybrid-GPU laptops. Set it up in its web interface (https://localhost:47990) after the first sign-in."
+
+[[program]]
+id = "winfsp"
+name = "WinFsp"
+category = "System"
+kind = "github"
+github = "winfsp/winfsp"
+asset = "winfsp-*.msi"
+args = "/qn /norestart"
+description = "File system driver framework for user mode file systems. Needed by the virtiofs service of virtio-win (shared folders from a KVM/Proxmox host), also by SSHFS-Win and rclone mount."

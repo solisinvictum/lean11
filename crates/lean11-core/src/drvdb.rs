@@ -542,6 +542,8 @@ impl Gen<'_> {
         }
         // services
         let mut service: Option<String> = None;
+        // SPSVCINST_STARTSERVICE (0x800) marks user-mode services started after install
+        let mut win32: Vec<String> = Vec::new();
         for (_, y, s) in &svc {
             let strings = y.strings();
             for l in y.directives(s, "AddService") {
@@ -549,6 +551,9 @@ impl Gen<'_> {
                 let flags = l.fields.get(1).map(|v| num(&subst(v, &strings))).unwrap_or(0);
                 if flags & 0x2 != 0 && service.is_none() {
                     service = Some(name.clone());
+                }
+                if flags & 0x800 != 0 && !win32.iter().any(|w| w.eq_ignore_ascii_case(&name)) {
+                    win32.push(name.clone());
                 }
                 if let Some(isec) = l.fields.get(2).filter(|v| !v.is_empty()) {
                     let sp = format!("{cp}\\Services\\{name}");
@@ -559,6 +564,9 @@ impl Gen<'_> {
         }
         if let Some(sv) = &service {
             tree.set(&cp, "Service", RegData { kind: 1, data: sz(sv) });
+        }
+        if !win32.is_empty() {
+            tree.set(&cp, "Win32Services", crate::update_apply::multi_sz_data(&win32));
         }
         self.addreg(tree, &hw, &format!("{cp}\\Device"), &cp, Kind::Hw);
         // DDInstall directives kept in the driver key: FeatureScore (display drivers default to

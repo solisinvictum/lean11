@@ -1,0 +1,57 @@
+[package]
+name = "lean11-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+lean11-core = { path = "../crates/lean11-core" }
+lean11-sign = { path = "../crates/lean11-sign" }
+lean11-iso = { path = "../crates/lean11-iso" }
+lean11-cab = { path = "../crates/lean11-cab" }
+
+# not part of the main workspace
+[workspace]
+
+[[bin]]
+name = "inf"
+path = "fuzz_targets/inf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sign"
+path = "fuzz_targets/sign.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "archive"
+path = "fuzz_targets/archive.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "iso9660"
+path = "fuzz_targets/iso9660.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cab"
+path = "fuzz_targets/cab.rs"
+test = false
+doc = false
+bench = false
+
+# same patched crates as the main workspace
+[patch.crates-io]
+cab = { path = "../vendor/cab" }

@@ -131,9 +131,18 @@ impl<'a, R: Read + Seek> FolderReader<'a, R> {
         if new_offset > 0 {
             // TODO: If folder is uncompressed, we should just jump straight to
             // the correct block without "decompressing" those in between.
-            while self.data_blocks[self.current_block_index].cumulative_size
-                < new_offset
-            {
+            // lean11: an offset past the folder's last block is an error, not an index panic
+            loop {
+                let Some(block) = self.data_blocks.get(self.current_block_index)
+                else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "file offset beyond the end of its folder",
+                    ));
+                };
+                if block.cumulative_size >= new_offset {
+                    break;
+                }
                 self.current_block_index += 1;
                 self.load_block()?;
             }
@@ -222,6 +231,11 @@ impl<'a, R: Read + Seek + 'a> Read for FolderReader<'a, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if buf.is_empty() || self.current_block_index >= self.num_data_blocks {
             return Ok(0);
+        }
+        // lean11: a block that decompressed to less than its header claims leaves the offset past
+        // the data; that is a damaged file, not an index panic
+        if self.current_offset_within_block > self.current_block_data.len() {
+            invalid_data!("data block {} is shorter than its header says", self.current_block_index);
         }
         if self.current_offset_within_block == self.current_block_data.len() {
             self.current_block_index += 1;

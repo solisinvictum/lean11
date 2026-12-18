@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 
 pub mod github;
 pub mod openssh;
+pub mod virtio;
 pub mod winget;
 
 const PROFILE: &str = "606624d44113";
@@ -401,6 +402,22 @@ pub fn fetch_cancellable(
     progress: Progress,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(PathBuf, String)> {
+    fetch_as(USER_AGENT, url, sha256, check_url, check_file, dest, progress, cancel)
+}
+
+/// [`fetch_cancellable`] with another User-Agent (fedorapeople.org shows browsers a JavaScript
+/// challenge, plain clients get the file).
+#[allow(clippy::too_many_arguments)]
+pub fn fetch_as(
+    user_agent: &str,
+    url: &str,
+    sha256: Option<&str>,
+    check_url: &dyn Fn(&str) -> Result<()>,
+    check_file: Option<&dyn Fn(&Path) -> Result<()>>,
+    dest: &Path,
+    progress: Progress,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(PathBuf, String)> {
     let cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst));
     if dest.exists() {
         bail!("{} already exists", dest.display());
@@ -414,7 +431,7 @@ pub fn fetch_cancellable(
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(30)))
         .timeout_recv_body(None)
-        .user_agent(USER_AGENT)
+        .user_agent(user_agent)
         .http_status_as_error(false)
         .max_redirects(0)
         .build()

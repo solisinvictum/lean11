@@ -81,9 +81,73 @@ pub struct Recipe {
     /// Integrate the current cumulative update (with its servicing stack) into the image (#13).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub updates: bool,
+    /// Driver folders, INF files or archives to integrate (#18).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drivers: Vec<PathBuf>,
+    /// Put every driver class into the setup image and WinRE too (default: storage, network and
+    /// input classes only).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub drivers_all_images: bool,
+    /// Unsigned or invalidly signed driver packages stop the build.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strict_signatures: bool,
+    /// virtio-win drivers for KVM/QEMU guests: `stable`, `latest` or the path of a virtio-win ISO.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtio: Option<String>,
+    /// Pins the virtio-win ISO (sha256, hex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtio_sha256: Option<String>,
+    /// Guest programs with virtio (None: the default, QEMU and SPICE agents).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtio_tools: Option<Vec<crate::virtio::Tool>>,
+    /// Installers (EXE/MSI) run silently as SYSTEM at the end of setup (#18).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub installers: Vec<crate::software::InstallerSpec>,
 }
 
 impl Recipe {
+    /// The driver, virtio and installer inputs (paths saved relative to the recipe, see `recipe_paths`).
+    pub fn driver_inputs(&mut self) -> crate::recipe_paths::Inputs<'_> {
+        crate::recipe_paths::Inputs { drivers: &mut self.drivers, virtio: &mut self.virtio, installers: &mut self.installers }
+    }
+
+    /// Reads a saved recipe: driver and installer paths resolved against its folder (paths outside it
+    /// only as `allow` permits, installers checked against their sha256), acknowledgements dropped.
+    pub fn load(path: &Path, allow: &crate::recipe_paths::Allow) -> Result<Recipe> {
+        let bytes = fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+        let mut r: Recipe = serde_json::from_slice(&bytes).with_context(|| format!("{} is not a valid lean11 recipe", path.display()))?;
+        crate::recipe_paths::resolve(path, r.driver_inputs(), allow)?;
+        r.forget_acknowledgements();
+        Ok(r)
+    }
+
+    /// Saves the recipe for a later build (owner-only file, it may hold the account password): driver and
+    /// installer paths relative to its folder where they lie inside it, installers bound by sha256.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let mut r = self.clone();
+        crate::recipe_paths::store(path, r.driver_inputs())?;
+        write_private(path, &serde_json::to_vec_pretty(&r)?).with_context(|| format!("cannot write {}", path.display()))
+    }
+
+    /// Drivers to integrate (own packages or virtio-win).
+    pub fn has_drivers(&self) -> bool {
+        !self.drivers.is_empty() || self.virtio.is_some()
+    }
+
+    /// Whether the build stages installers for the end of setup (catalog programs, virtio guest
+    /// programs, the user's installers).
+    pub fn stages_software(&self) -> bool {
+        !self.software.is_empty() || !self.virtio_tools().is_empty() || !self.installers.is_empty()
+    }
+
+    /// The virtio guest programs of this recipe.
+    pub fn virtio_tools(&self) -> Vec<crate::virtio::Tool> {
+        if self.virtio.is_none() {
+            return Vec::new();
+        }
+        self.virtio_tools.clone().unwrap_or_else(|| crate::virtio::DEFAULT_TOOLS.to_vec())
+    }
+
     /// Core pruning, Core registry changes and the legacy installer apply.
     pub fn is_core(&self) -> bool {
         self.core || self.mode == Mode::Core
@@ -236,6 +300,7 @@ pub enum Stage {
     Start,
     Media,
     Exported,
+    Drivers,
     Updated,
     Serviced,
     Compressed,
@@ -281,7 +346,37 @@ pub struct Job {
     /// Updates integrated into the image (KB, role, build).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub updates: Vec<IntegratedUpdate>,
+    /// Driver packages chosen for the build and the images they went into.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drivers: Vec<IntegratedDriver>,
+    /// The virtio-win ISO and guest programs taken from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtio: Option<crate::virtio::Prepared>,
+    /// The user's installers as checked for this build.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub installers: Vec<crate::software::PreparedInstaller>,
 }
+
+/// One driver package of the build.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct IntegratedDriver {
+    /// INF path in the collected snapshot.
+    pub inf: String,
+    pub class: String,
+    pub provider: String,
+    pub version: String,
+    /// Signature status label (signed by Microsoft, signed by a third party, unsigned, invalid).
+    pub signature: String,
+    /// Images it was imported into (install.wim, WinRE, boot.wim), with the published oemN.inf.
+    pub images: Vec<String>,
+    /// Why it was left out or what to know about it.
+    pub notes: Vec<String>,
+}
+
+/// Driver classes the setup image and WinRE get without `drivers_all_images`: what setup and recovery
+/// need to see disks, reach the network and take input.
+pub const BOOT_DRIVER_CLASSES: &[&str] = &["SCSIAdapter", "HDC", "Net", "Keyboard", "Mouse", "HIDClass"];
 
 /// One update the build integrated.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -597,6 +692,9 @@ impl<'a> Builder<'a> {
             omitted_setup_bytes: 0,
             discarded: false,
             updates: Vec::new(),
+            drivers: Vec::new(),
+            virtio: None,
+            installers: Vec::new(),
         };
         Self::with(dir, job, lock, sink)
     }
@@ -815,6 +913,8 @@ impl<'a> Builder<'a> {
     }
 
     fn run_stages(&mut self) -> Result<()> {
+        // installers are checked before any long work (and again on resume: the files may have changed)
+        self.prepare_installers()?;
         self.stage(Stage::Media, "Prepare media", |b| {
             b.prepare_media()?;
             for rel in list_files(&b.media())? {
@@ -827,6 +927,9 @@ impl<'a> Builder<'a> {
             b.job.checkpoint.working = Some(file_digest(&b.working_wim())?);
             Ok(())
         })?;
+        if self.job.recipe.has_drivers() {
+            self.stage(Stage::Drivers, "Collect drivers", Self::collect_drivers)?;
+        }
         if self.job.recipe.updates {
             self.stage(Stage::Updated, "Integrate updates", |b| {
                 b.update_image()?;
@@ -914,6 +1017,9 @@ impl<'a> Builder<'a> {
             "RedundantData": self.job.cleanup,
             "RemovedLogicalBytes": removed_bytes,
             "IntegratedUpdates": self.job.updates,
+            "IntegratedDrivers": self.job.drivers,
+            "Virtio": self.job.virtio,
+            "Installers": self.job.installers,
             "OptionalFeatures": self.job.features,
             "Capabilities": self.job.capabilities,
             "Resumed": self.job.resumed_from.is_some(),
@@ -1496,6 +1602,14 @@ impl<'a> Builder<'a> {
             self.job.cleanup = results;
         }
 
+        // third-party drivers: the installed system and its recovery environment
+        if self.job.recipe.has_drivers() {
+            self.import_drivers(&root, "install.wim", false)?;
+            if !self.job.recipe.removes_winre() {
+                self.drivers_winre(&root)?;
+            }
+        }
+
         // registry
         self.apply_registry(&root)?;
 
@@ -1507,18 +1621,72 @@ impl<'a> Builder<'a> {
     }
 
     /// Resolves, downloads and stages the selected programs; SetupComplete.cmd installs them as SYSTEM.
+    /// Checks the user's installers: content type, sha256, signature, arguments.
+    fn prepare_installers(&mut self) -> Result<()> {
+        self.job.installers.clear();
+        let specs = self.job.recipe.installers.clone();
+        for (i, spec) in specs.iter().enumerate() {
+            let p = crate::software::prepare_installer(i + 1, spec)?;
+            let shown = crate::drivers::printable(&p.staged.name);
+            let sig = p.signature.label();
+            // (the arguments themselves stay out of the log: they may carry keys or passwords)
+            self.log(&format!("installer {shown}: {} {}, {sig}, arguments from {}", p.staged.kind, &p.staged.sha256[..12], p.args_from));
+            if !p.signature.anchored() {
+                if self.job.recipe.strict_signatures {
+                    bail!("--strict-signatures: installer {shown} is {sig}");
+                }
+                self.warn(format!("Installer {shown}: {sig}. It runs as SYSTEM at the end of setup; only you vouch for it (sha256 {}).", p.staged.sha256));
+            }
+            self.job.installers.push(p);
+        }
+        Ok(())
+    }
+
     fn inject_software(&mut self, root: &Path, arch: &str) -> Result<()> {
-        if self.job.recipe.software.is_empty() {
+        let mut ids = self.job.recipe.software.clone();
+        let tools = self.job.recipe.virtio_tools();
+        if tools.contains(&crate::virtio::Tool::Winfsp) && !ids.iter().any(|i| i == "winfsp") {
+            ids.push("winfsp".into());
+        }
+        let local: Vec<(crate::software::Staged, PathBuf)> = self
+            .job
+            .virtio
+            .as_ref()
+            .map(|v| {
+                v.tools
+                    .iter()
+                    .map(|t| {
+                        let st = crate::software::Staged {
+                            id: format!("virtio-{}", t.tool.name()),
+                            name: t.name.clone(),
+                            version: t.version.clone(),
+                            winget_id: String::new(),
+                            url: t.url.clone(),
+                            sha256: t.sha256.clone(),
+                            kind: t.kind.clone(),
+                            args: t.args.clone(),
+                            file: t.file.clone(),
+                        };
+                        (st, t.path.clone())
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+            .into_iter()
+            // the user's installers after the guest programs, before the catalog's programs
+            .chain(self.job.installers.iter().map(|p| (p.staged.clone(), p.path.clone())))
+            .collect::<Vec<_>>();
+        if ids.is_empty() && local.is_empty() {
             return Ok(());
         }
         let lang = self.job.image.as_ref().map(|i| i.default_language.clone()).filter(|l| !l.is_empty()).unwrap_or_else(|| "en-US".into());
-        self.log(&format!("Adding software ({}), language {lang}", self.job.recipe.software.join(", ")));
+        let names: Vec<String> = local.iter().map(|(s, _)| s.id.clone()).chain(ids.iter().cloned()).collect();
+        self.log(&format!("Adding software ({}), language {lang}", names.join(", ")));
         lean11_wim::resolve_ci(root, "Windows").ok_or_else(|| anyhow!("image has no Windows directory"))?;
-        let setup = lean11_wim::resolve_or_new(root, "Windows/Setup")?;
-        let files = lean11_wim::resolve_or_new(&setup, "Files")?;
-        let dir = lean11_wim::resolve_or_new(&files, "Software")?;
-        let ids = self.job.recipe.software.clone();
-        let staged = crate::software::stage(&ids, arch, &lang, &dir, &mut |m| self.log(&format!("   {m}")))?;
+        // one lookup: parts missing in the image (Setup\Files without SSH) are created below
+        let dir = lean11_wim::resolve_or_new(root, "Windows/Setup/Files/Software")?;
+        fs::create_dir_all(&dir)?;
+        let staged = crate::software::stage(&ids, &local, arch, &lang, &dir, &mut |m| self.log(&format!("   {m}")))?;
         add_setupcomplete(root, crate::software::SETUPCOMPLETE_LINE)?;
         for st in &staged {
             self.op(
@@ -1842,6 +2010,278 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    // ---------------------------------------------------------------- drivers
+
+    fn drivers_dir(&self) -> PathBuf {
+        self.dir.join("drivers")
+    }
+
+    fn driver_arch(&self) -> Result<crate::drivers::Arch> {
+        let img = self.job.image.as_ref().ok_or_else(|| anyhow!("the job has no selected image yet"))?;
+        crate::drivers::Arch::parse(img.arch()).map_err(|_| anyhow!("drivers cannot be integrated into a {} image", img.arch()))
+    }
+
+    /// Copies the driver inputs into the job (archives opened, limits and path checks applied),
+    /// picks the packages for the image's architecture and checks their signatures. Later stages
+    /// import exactly these bytes (re-verified against the snapshot manifest).
+    fn collect_drivers(&mut self) -> Result<()> {
+        use crate::drivers;
+        let arch = self.driver_arch()?;
+        let dir = self.drivers_dir();
+        // a retried stage collects again from the inputs
+        if dir.exists() {
+            fs::remove_dir_all(&dir)?;
+        }
+        let mut inputs = self.job.recipe.drivers.clone();
+        let virtio_dir = self.dir.join("virtio");
+        if virtio_dir.exists() {
+            fs::remove_dir_all(&virtio_dir)?;
+        }
+        self.job.virtio = None;
+        if let Some(src) = self.job.recipe.virtio.clone() {
+            let tools = self.job.recipe.virtio_tools();
+            let want = self.job.recipe.virtio_sha256.clone();
+            let prep = crate::virtio::prepare(&src, want.as_deref(), &tools, arch, &virtio_dir, &mut |m| self.log(&drivers::printable(m)))?;
+            if !prep.reproducible {
+                self.warn(format!("virtio-win latest ({}) follows new releases: a rebuild may get other drivers", prep.version));
+            }
+            for n in &prep.notes {
+                self.warn(format!("virtio: {}", drivers::printable(n)));
+            }
+            inputs.push(prep.drivers.clone());
+            self.job.virtio = Some(prep);
+        }
+        let snap = drivers::collect(&inputs, &dir, drivers::Limits::default(), &mut |m| self.log(&drivers::printable(m)))?;
+        let (pkgs, skipped) = self.driver_packages(&snap, arch);
+        // virtio drivers are attestation/WHQL signed by Microsoft: a broken signature means a changed
+        // ISO (stop), other signers (smbus 2017 is signed by Red Hat only) are left out
+        let mut virtio_excluded = Vec::new();
+        if let Some(prep) = self.job.virtio.clone() {
+            let vdir = snap
+                .sources
+                .iter()
+                .find(|s| s.input == prep.drivers)
+                .map(|s| format!("{}/", s.dir))
+                .filter(|d| d.len() > 1)
+                .ok_or_else(|| anyhow!("virtio-win: the collected drivers are not in the snapshot"))?;
+            for p in pkgs.iter().filter(|p| p.inf.starts_with(&vdir)) {
+                match p.signature.as_ref().map(|s| s.status) {
+                    Some(lean11_sign::Status::SignedMicrosoft) => {}
+                    Some(lean11_sign::Status::Invalid) => {
+                        bail!("virtio-win {}: {} has an invalid signature; the ISO is not the published one", prep.version, drivers::printable(&p.inf))
+                    }
+                    st => {
+                        let st = st.map(|s| s.label()).unwrap_or("not checked");
+                        self.warn(format!("virtio-win {}: {} is {st}, not signed by Microsoft: left out", prep.version, drivers::printable(&p.inf)));
+                        virtio_excluded.push(p.inf.clone());
+                    }
+                }
+            }
+            if !pkgs.iter().any(|p| {
+                p.inf.starts_with(&vdir) && p.signature.as_ref().map(|s| s.status) == Some(lean11_sign::Status::SignedMicrosoft)
+            }) {
+                bail!("virtio-win {}: no Microsoft-signed driver package for {} found", prep.version, arch.name());
+            }
+            // guest installers: virtio-win 0.1.302 ships them unsigned
+            let mut unsigned = Vec::new();
+            for t in &prep.tools {
+                match crate::virtio::installer_signature(t) {
+                    Some(signer) => self.log(&format!("virtio: {} signed by {}", t.file, drivers::printable(&signer))),
+                    None => unsigned.push(t.file.clone()),
+                }
+            }
+            if !unsigned.is_empty() {
+                if self.job.recipe.strict_signatures {
+                    bail!("--strict-signatures: the virtio guest installers {} carry no verified signature", unsigned.join(", "));
+                }
+                self.warn(format!(
+                    "The virtio guest installers {} carry no verified signature (MSI signatures are not checked; virtio-win {} ships them unsigned). They run as SYSTEM after setup; integrity rests on HTTPS{}.",
+                    unsigned.join(", "),
+                    prep.version,
+                    if self.job.recipe.virtio_sha256.is_some() { " and the pinned sha256" } else { " (pin the ISO with --virtio-sha256)" }
+                ));
+            }
+            if let Some(v) = &mut self.job.virtio {
+                v.excluded = virtio_excluded.clone();
+            }
+        }
+        for n in &snap.notes {
+            self.log(&format!("drivers: {}", drivers::printable(n)));
+        }
+        for s in &skipped {
+            self.log(&format!("drivers: skipped {}: {}", drivers::printable(&s.inf), drivers::printable(&s.reason)));
+        }
+        self.job.drivers.clear();
+        let mut bad = Vec::new();
+        for p in &pkgs {
+            let status = p.signature.as_ref().map(|s| s.status);
+            let mut notes: Vec<String> = p.warnings.iter().map(|w| drivers::printable(w)).collect();
+            if virtio_excluded.contains(&p.inf) {
+                notes.push("left out: virtio-win drivers must be signed by Microsoft".into());
+            }
+            match status {
+                Some(lean11_sign::Status::Unsigned) => {
+                    bad.push(p.inf.clone());
+                    notes.push("unsigned: Windows loads it only with Secure Boot and driver signature enforcement off".into());
+                }
+                Some(lean11_sign::Status::Invalid) => {
+                    bad.push(p.inf.clone());
+                    let why = p.signature.as_ref().and_then(|s| s.reason.clone()).unwrap_or_default();
+                    notes.push(format!("invalid signature, not integrated: {}", drivers::printable(&why)));
+                }
+                Some(lean11_sign::Status::SignedMicrosoft | lean11_sign::Status::SignedThirdParty) => {}
+                None => {
+                    bad.push(p.inf.clone());
+                    notes.push("signature not checked".into());
+                }
+            }
+            self.log(&format!(
+                "drivers: {} ({}, {}, {}): {}",
+                drivers::printable(&p.inf),
+                drivers::printable(&p.class),
+                drivers::printable(&p.provider),
+                drivers::printable(&p.driver_ver),
+                status.map(|s| s.label()).unwrap_or("not checked")
+            ));
+            self.job.drivers.push(IntegratedDriver {
+                inf: drivers::printable(&p.inf),
+                class: drivers::printable(&p.class),
+                provider: drivers::printable(&p.provider),
+                version: drivers::printable(&p.driver_ver),
+                signature: status.map(|s| s.label()).unwrap_or("not checked").to_string(),
+                images: Vec::new(),
+                notes,
+            });
+        }
+        if self.job.recipe.strict_signatures && !bad.is_empty() {
+            bail!("--strict-signatures: {} driver package(s) not validly signed: {}", bad.len(), drivers::printable(&bad.join(", ")));
+        }
+        if !bad.is_empty() {
+            self.warn(format!(
+                "{} driver package(s) are not validly signed (with Secure Boot on, an unsigned package's driver loads only if its own files carry a Microsoft signature; invalid ones are left out): {}",
+                bad.len(),
+                drivers::printable(&bad.join(", "))
+            ));
+        }
+        if pkgs.is_empty() {
+            self.warn(format!("No driver package for {} was found in the given driver paths.", arch.name()));
+        }
+        Ok(())
+    }
+
+    fn driver_packages(&self, snap: &crate::drivers::Snapshot, arch: crate::drivers::Arch) -> (Vec<crate::drivers::Package>, Vec<crate::drivers::Skipped>) {
+        let (mut pkgs, skipped) = crate::drivers::scan(snap, arch);
+        crate::drivers::check_signatures(snap, &mut pkgs, lean11_sign::unix_now());
+        (pkgs, skipped)
+    }
+
+    /// Imports the collected packages into a mounted image (`setup` limits them to the boot classes
+    /// unless the recipe asks for all). Packages with an invalid signature are never imported.
+    fn import_drivers(&mut self, root: &Path, image: &str, setup: bool) -> Result<usize> {
+        use crate::{driver_import, drivers};
+        let arch = self.driver_arch()?;
+        let raw = fs::read(self.drivers_dir().join("manifest.json")).context("the job has no driver snapshot; start a new build")?;
+        let snap: drivers::Snapshot = serde_json::from_slice(&raw).context("reading the driver snapshot")?;
+        if snap.policy != drivers::POLICY_VERSION || snap.root != self.drivers_dir().join("src") {
+            bail!("The driver snapshot of this job was made by another lean11 version or moved; start a new build.");
+        }
+        snap.verify_all().context("the collected driver files changed after they were collected; start a new build")?;
+        let (pkgs, _) = self.driver_packages(&snap, arch);
+        let all = self.job.recipe.drivers_all_images;
+        let strict = self.job.recipe.strict_signatures;
+        let excluded = self.job.virtio.as_ref().map(|v| v.excluded.clone()).unwrap_or_default();
+        let pkgs: Vec<drivers::Package> = pkgs
+            .into_iter()
+            .filter(|p| !excluded.contains(&p.inf))
+            .filter(|p| {
+                let st = p.signature.as_ref().map(|s| s.status);
+                match st {
+                    Some(lean11_sign::Status::Invalid) => false,
+                    // the snapshot was checked when collected; strict imports only signed packages
+                    Some(lean11_sign::Status::SignedMicrosoft | lean11_sign::Status::SignedThirdParty) => true,
+                    _ => !strict,
+                }
+            })
+            .filter(|p| !setup || all || BOOT_DRIVER_CLASSES.iter().any(|c| c.eq_ignore_ascii_case(p.class.trim())))
+            .collect();
+        // a retried stage imports again into a fresh image
+        for d in &mut self.job.drivers {
+            d.images.retain(|i| !i.starts_with(&format!("{image} ")));
+        }
+        if pkgs.is_empty() {
+            self.log(&format!("{image}: no driver package for this image"));
+            return Ok(0);
+        }
+        let opt = driver_import::Options { oem_root: "X:\\lean11\\drivers".into(), now: std::time::SystemTime::now() };
+        let res = driver_import::import(root, &snap, &pkgs, arch, &opt).with_context(|| format!("importing drivers into {image}"))?;
+        // the report shows the signature as checked at this import (it was checked again above)
+        let labels: std::collections::HashMap<String, &'static str> = pkgs
+            .iter()
+            .map(|p| (drivers::printable(&p.inf), p.signature.as_ref().map(|s| s.status.label()).unwrap_or("not checked")))
+            .collect();
+        let mut n = 0;
+        for r in &res {
+            let inf = drivers::printable(&r.inf);
+            match &r.skipped {
+                Some(why) => self.log(&format!("{image}: {inf} not imported: {}", drivers::printable(why))),
+                None => {
+                    n += 1;
+                    self.log(&format!("{image}: {inf} -> {} ({})", drivers::printable(&r.oem), drivers::printable(&r.store)));
+                    for w in &r.warnings {
+                        self.warn(format!("{image}: {inf}: {}", drivers::printable(w)));
+                    }
+                    if let Some(d) = self.job.drivers.iter_mut().find(|d| d.inf == inf) {
+                        if let Some(l) = labels.get(&inf) {
+                            d.signature = l.to_string();
+                        }
+                        d.images.push(format!("{image} {}", drivers::printable(&r.oem)));
+                    }
+                }
+            }
+        }
+        self.op(format!("drivers:{image}"), format!("Import drivers into {image}"), "Completed", Some(format!("{n} of {} package(s) imported.", pkgs.len())), None);
+        Ok(n)
+    }
+
+    /// Imports the boot-class drivers into the WinRE image inside the mounted install image.
+    fn drivers_winre(&mut self, root: &Path) -> Result<()> {
+        let Some(target) = lean11_wim::resolve_ci(root, "Windows/System32/Recovery/Winre.wim") else {
+            self.log("WinRE: not in this image, no drivers to add");
+            return Ok(());
+        };
+        let (copy, fresh) = (self.dir.join("winre.wim"), self.dir.join("winre-new.wim"));
+        let mount_dir = self.dir.join("mount-winre");
+        for f in [&copy, &fresh] {
+            let _ = fs::remove_file(f);
+        }
+        fs::copy(&target, &copy).context("copying Winre.wim")?;
+        let mount = Mount::rw(&copy, 1, &mount_dir, &mut |l| self.log(l))?;
+        let dir = mount.dir.clone();
+        match self.import_drivers(&dir, "WinRE", true) {
+            Ok(0) => {
+                // nothing for WinRE: leave Winre.wim as it is
+                mount.discard(&mut |l| self.log(l))?;
+                let _ = fs::remove_file(&copy);
+                return Ok(());
+            }
+            Ok(_) => {}
+            Err(e) => {
+                let _ = mount.discard(&mut |_| {});
+                return Err(e);
+            }
+        }
+        mount.commit(&mut |l| self.log(l))?;
+        if !lean11_wim::is_mountpoint(&mount_dir) {
+            let _ = lean11_wim::release_stale(&copy, &mount_dir, &mut |_| {});
+        }
+        lean11_wim::export(&copy, 1, &fresh, Compression::Lzx, &mut |l| self.log(l))?;
+        replace_file(&fresh, &target).context("writing Winre.wim back")?;
+        for f in [&copy, &fresh] {
+            let _ = fs::remove_file(f);
+        }
+        Ok(())
+    }
+
     fn apply_registry(&mut self, root: &Path) -> Result<()> {
         let path = |rel: &str| lean11_wim::resolve_ci(root, rel).ok_or_else(|| anyhow!("image has no {rel}"));
         let mut software = Hive::open(&path("Windows/System32/config/SOFTWARE")?, true)?;
@@ -2098,7 +2538,8 @@ impl<'a> Builder<'a> {
         let legacy = self.job.recipe.trims_winsxs()
             || self.job.recipe.removes_winre()
             || self.job.recipe.actions.iter().any(|a| a.kind == inventory::Kind::ComponentPayload && a.mode == inventory::Mode::Remove);
-        if !bypass && !legacy {
+        let drivers = self.job.recipe.has_drivers();
+        if !bypass && !legacy && !drivers {
             self.log("setup image unchanged");
             return Ok(());
         }
@@ -2145,6 +2586,9 @@ impl<'a> Builder<'a> {
                 fs::write(&ini, &content)?;
                 self.log(&format!("setup image: legacy installer {exe}"));
             }
+            if drivers {
+                self.import_drivers(&m.dir, "boot.wim", true)?;
+            }
             Ok(())
         })();
         match r {
@@ -2190,7 +2634,7 @@ impl<'a> Builder<'a> {
                 // SetupComplete.cmd is skipped when setup uses an OEM product key: the first sign-in sets up SSH and
                 // installs the software then (each script does nothing when SetupComplete ran it)
                 .chain(self.job.recipe.ssh_authorized_key.is_some().then_some((ssh::FIRST_LOGON_COMMAND, "lean11 SSH access")))
-                .chain((!self.job.recipe.software.is_empty()).then_some((crate::software::FIRST_LOGON_COMMAND, "lean11 software")))
+                .chain(self.job.recipe.stages_software().then_some((crate::software::FIRST_LOGON_COMMAND, "lean11 software")))
                 .chain(
                     self.job.updates.iter().any(|u| u.kb == "KB5007651").then_some((crate::secapp::PLATFORM_FIRST_LOGON_COMMAND, "lean11 Windows Security platform")),
                 )
@@ -2383,6 +2827,13 @@ pub fn recipe_for(mode: Mode, source: PathBuf, output: PathBuf) -> Recipe {
         no_iso: false,
         setup_answers: unattend::SetupAnswers::default(),
         updates: false,
+        drivers: Vec::new(),
+        drivers_all_images: false,
+        strict_signatures: false,
+        virtio: None,
+        virtio_sha256: None,
+        virtio_tools: None,
+        installers: Vec::new(),
     }
 }
 
