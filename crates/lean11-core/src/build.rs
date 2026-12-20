@@ -492,6 +492,41 @@ fn validate_image(img: &ImageInfo) -> Result<()> {
     Ok(())
 }
 
+/// An installation-image export must contain the selected image at its new index 1.
+/// Missing optional source metadata supplies no expectation; known metadata must survive.
+fn validate_install_image<'a>(images: &'a [ImageInfo], expected: &ImageInfo, compare_revision: bool) -> Result<&'a ImageInfo> {
+    let [actual] = images else {
+        bail!("Installation image count: expected 1, found {}", images.len());
+    };
+    if actual.index != 1 {
+        bail!("Installation image index: expected 1, found {}", actual.index);
+    }
+    for (field, want, got) in [
+        ("build", expected.build.as_str(), actual.build.as_str()),
+        ("architecture", expected.arch(), actual.arch()),
+    ] {
+        if want != got {
+            bail!("Installation image {field}: expected {want:?}, found {got:?}");
+        }
+    }
+    for (field, want, got) in [
+        ("edition ID", &expected.edition_id, &actual.edition_id),
+        ("installation type", &expected.installation_type, &actual.installation_type),
+        ("product type", &expected.product_type, &actual.product_type),
+        ("major version", &expected.major, &actual.major),
+        ("minor version", &expected.minor, &actual.minor),
+        ("default language", &expected.default_language, &actual.default_language),
+    ] {
+        if !want.is_empty() && want != got {
+            bail!("Installation image {field}: expected {want:?}, found {got:?}");
+        }
+    }
+    if compare_revision && !expected.service_pack_build.is_empty() && actual.service_pack_build != expected.service_pack_build {
+        bail!("Installation image version revision: expected {:?}, found {:?}", expected.service_pack_build, actual.service_pack_build);
+    }
+    Ok(actual)
+}
+
 /// Editions of an ISO (read from the install image header, no extraction) or a media directory.
 pub fn source_images(source: &Path) -> Result<Vec<ImageInfo>> {
     let images = if source.is_dir() {
@@ -1146,6 +1181,7 @@ impl<'a> Builder<'a> {
             self.log("Turbo: using fast intermediate compression to accelerate commit. Final compression remains as selected.");
         }
         lean11_wim::export(&src, img.index, &work, working, &mut |l| self.log(l))?;
+        validate_install_image(&lean11_wim::info(&work)?, &img, true).context("Checking the exported installation image")?;
         self.job.image = Some(img);
         Ok(())
     }
@@ -2498,6 +2534,11 @@ impl<'a> Builder<'a> {
 
     fn compress(&mut self) -> Result<()> {
         let comp = self.job.recipe.compression;
+        let want = self.job.image.as_ref().ok_or_else(|| anyhow!("the job has no image record"))?;
+        let working = lean11_wim::info(&self.working_wim())?;
+        // Servicing may change the revision, including when the saved update target differs from
+        // the already installed revision. Compression must preserve the actual working revision.
+        let current = validate_install_image(&working, want, false).context("Checking the serviced installation image")?;
         let sources = self.media().join("sources");
         for old in ["install.wim", "install.esd"] {
             let _ = fs::remove_file(sources.join(old));
@@ -2509,10 +2550,7 @@ impl<'a> Builder<'a> {
         let partial = partial_dir.join(comp.file_name());
         lean11_wim::export(&self.working_wim(), 1, &partial, comp, &mut |l| self.log(l))?;
         let images = lean11_wim::info(&partial)?;
-        let want = self.job.image.clone().ok_or_else(|| anyhow!("the job has no image record"))?;
-        if images.len() != 1 || images[0].build != want.build || images[0].arch() != want.arch() {
-            bail!("The final installation image failed its edition/build/architecture check.");
-        }
+        validate_install_image(&images, current, true).context("Checking the final installation image")?;
         let dest = sources.join(comp.file_name());
         fs::rename(&partial, &dest)?;
         let _ = fs::remove_dir_all(&partial_dir);
@@ -2836,6 +2874,9 @@ pub fn recipe_for(mode: Mode, source: PathBuf, output: PathBuf) -> Recipe {
         installers: Vec::new(),
     }
 }
+
+#[cfg(test)]
+mod metadata_tests;
 
 #[cfg(test)]
 mod tests {
