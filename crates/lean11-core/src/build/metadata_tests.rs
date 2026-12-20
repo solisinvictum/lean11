@@ -363,12 +363,59 @@ fn wrong_edition_is_refused_before_publication() -> Result<()> {
     )?;
     let mut log = |_: &str| {};
     let mut b = builder(&scratch.0, &source, &mut log)?;
-    b.export_edition()?;
-    fixture(&b.working_wim(), &["Core"], "100", true)?;
-    let error = b.compress().unwrap_err();
-    assert!(format!("{error:#}").contains("edition ID"));
+    b.job.recipe.keep_work = false;
+    b.job.checkpoint.recipe = Some(recipe_digest(&b.job.recipe)?);
+    let staged_file = b.media().join("sources/fixture.txt");
+    fs::write(&staged_file, b"staged media")?;
+    b.record_media("sources/fixture.txt")?;
+    b.stage(Stage::Exported, "Export edition", |b| {
+        b.export_edition()?;
+        b.job.checkpoint.working = Some(file_digest(&b.working_wim())?);
+        Ok(())
+    })?;
+    // Model a successfully checkpointed servicing result with inconsistent edition metadata.
+    b.stage(
+        Stage::Serviced,
+        "Remove components and apply settings",
+        |b| {
+            fixture(&b.working_wim(), &["Core"], "100", true)?;
+            b.job.checkpoint.working = Some(file_digest(&b.working_wim())?);
+            Ok(())
+        },
+    )?;
+    let checkpoint = b.job.checkpoint.clone();
+    let timings = b.job.timings.clone();
+    let error = b
+        .stage(Stage::Compressed, "Compress image", Builder::compress)
+        .unwrap_err();
+    let detail = format!("{error:#}");
+    assert!(detail.contains("edition ID"), "{detail}");
+    assert_eq!(b.job.stage, Stage::Serviced);
+    assert_eq!(b.job.timings, timings);
+    let saved: Job = serde_json::from_slice(&fs::read(b.dir.join("job.json"))?)?;
+    assert_eq!(saved.stage, Stage::Serviced);
+    for job in [&b.job, &saved] {
+        let operations: Vec<_> = job
+            .operations
+            .iter()
+            .filter(|op| op.id == "stage:Compressed")
+            .collect();
+        assert_eq!(operations.len(), 1);
+        let operation = operations[0];
+        assert_eq!(operation.state, "Failed");
+        assert_eq!(operation.title, "Compress image");
+        assert_eq!(operation.detail.as_deref(), Some(detail.as_str()));
+        assert_eq!(job.checkpoint.recipe, checkpoint.recipe);
+        assert_eq!(job.checkpoint.working, checkpoint.working);
+        assert_eq!(job.checkpoint.media, checkpoint.media);
+    }
+    assert_eq!(Some(file_digest(&b.working_wim())?), checkpoint.working);
+    assert_eq!(
+        file_digest(&staged_file)?,
+        checkpoint.media["sources/fixture.txt"]
+    );
+    assert!(!b.media().join("sources/install.wim").exists());
     assert!(!b.media().join("sources/install.esd").exists());
-    assert!(b.working_wim().exists());
-    assert!(b.job.checkpoint.media.is_empty());
+    assert!(!b.job.recipe.output.exists());
     Ok(())
 }
