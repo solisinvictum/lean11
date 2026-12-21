@@ -251,6 +251,41 @@ fn assert_stream(
 }
 
 #[test]
+fn commit_and_export_preserve_rp_fix_default() -> anyhow::Result<()> {
+    const RP_FIX: u32 = 0x80;
+    for expected in [0, RP_FIX] {
+        let scratch = Scratch::new()?;
+        let dir = &scratch.0;
+        let source = dir.join("source.wim");
+        let selected = dir.join("selected.wim");
+        let all = dir.join("all.wim");
+        write_fixture(&source)?;
+        // The archive default is independent of the individual reparse records.
+        let mut bytes = fs::read(&source)?;
+        let mut header = wim_format::Header::parse_seekable(&bytes).map_err(pe)?;
+        header.flags = (header.flags & !RP_FIX) | expected;
+        bytes[..wim_format::HEADER_SIZE].copy_from_slice(&header.encode());
+        fs::write(&source, bytes)?;
+
+        // Exercise both export paths directly so a commit cannot mask an export bug.
+        write::export(&source, 2, &selected, Compression::Fast, &mut |_| {})?;
+        write::export_images(&source, &[], &all, Compression::Lzx, &mut |_| {})?;
+        let workspace = Workspace::rw(&source, 2, &dir.join("workspace"), &mut |_| {})?;
+        fs::write(workspace.path(EDITED_PATH), NEW_CONTENT)?;
+        workspace.commit(&mut |_| {})?;
+
+        for path in [&source, &selected, &all] {
+            assert_eq!(
+                Wim::open(path)?.header().flags & RP_FIX,
+                expected,
+                "{path:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn setup_commit_and_export_preserve_windows_metadata() -> anyhow::Result<()> {
     let scratch = Scratch::new()?;
     exercise_setup(&scratch.0)
