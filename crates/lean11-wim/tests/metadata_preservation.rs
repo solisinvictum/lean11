@@ -586,6 +586,7 @@ fn wimlib_reads_setup_and_recovery_outputs() -> anyhow::Result<()> {
         let path = scratch.0.join(file);
         let run = |action: &str, args: &[&str]| -> anyhow::Result<Vec<u8>> {
             let result = Command::new("wimlib-imagex")
+                .env("LC_ALL", "C")
                 .arg(action)
                 .arg(&path)
                 .args(args)
