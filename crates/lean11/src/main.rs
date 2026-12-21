@@ -138,6 +138,9 @@ enum Cmd {
         pkg: PathBuf,
         #[arg(long)]
         checkpoint: Option<PathBuf>,
+        /// optional feature to turn on (DISM /Enable-Feature), repeatable
+        #[arg(long)]
+        enable: Vec<String>,
         #[arg(long)]
         work: PathBuf,
     },
@@ -148,6 +151,9 @@ enum Cmd {
         wim: PathBuf,
         #[arg(long, default_value_t = 1)]
         index: u32,
+        /// NetFx3 OnDemand CAB (sources\sxs): .NET Framework 3.5 turned on before the updates (#22)
+        #[arg(long)]
+        netfx3: Option<PathBuf>,
         #[arg(long)]
         lcu: Option<PathBuf>,
         #[arg(long)]
@@ -484,6 +490,9 @@ struct BuildArgs {
     /// Leave sources\sxs (.NET 3.5 payload) out of the ISO
     #[arg(long)]
     omit_sxs: bool,
+    /// Turn on .NET Framework 3.5 in the image (from the source's sources\sxs, x64 24H2/25H2/26H2)
+    #[arg(long)]
+    netfx3: bool,
     /// Remove offline caches, archived logs and crash reports from the image
     #[arg(long)]
     remove_redundant_data: bool,
@@ -854,10 +863,14 @@ fn main() -> Result<()> {
         Cmd::FilemapCheck { dir } => filemap_check(&dir),
         Cmd::UpdatePayload { root, pkg, plan, out, checkpoint } => update_payload_cmd(&root, &pkg, &plan, &out, checkpoint.as_deref()),
         Cmd::HiveCopySd { hive, reference } => hive_copy_sd(&hive, &reference),
-        Cmd::UpdateWim { wim, index, lcu, checkpoint, ndp, defender, msrt, secapp, safeos, reset_base, work } => (|| -> anyhow::Result<()> {
+        Cmd::UpdateWim { wim, index, netfx3, lcu, checkpoint, ndp, defender, msrt, secapp, safeos, reset_base, work } => (|| -> anyhow::Result<()> {
             let mut log = |l: &str| eprintln!("{l}");
             let mut mount = lean11_wim::Mount::rw(&wim, index, &work.join("mount"), &mut log)?;
             let mut run = || -> anyhow::Result<()> {
+                if let Some(c) = &netfx3 {
+                    println!("{}", lean11_core::update_apply::install_package_enable(&mount.dir, c, &work.join("nfx-work"), &["NetFx3".to_string()])?);
+                    lean11_core::filesec::apply_security_plan(&mut mount, lean11_core::filesec::read_security_plan(&work.join("nfx-work")));
+                }
                 if let Some(l) = &lcu {
                     // (with a Safe OS update the image is WinRE: only the servicing stack, as the build does)
                     println!("{}", lean11_core::update_apply::install_update_ext(&mount.dir, l, checkpoint.as_deref(), &work.join("lcu-work"), safeos.is_some())?);
@@ -911,7 +924,12 @@ fn main() -> Result<()> {
         }),
         Cmd::MsrtAdd { root, exe, work } => lean11_core::defender::add_msrt(&root, &exe, &work).map(|s| println!("{s}")),
         Cmd::DefenderAdd { root, kit, arch, work } => lean11_core::defender::add_defender_kit(&root, &kit, &arch, &work).map(|s| println!("{s}")),
-        Cmd::UpdateInstall { root, pkg, checkpoint, work } => install_update(&root, &pkg, checkpoint.as_deref(), &work).map(|s| println!("{s}")),
+        Cmd::UpdateInstall { root, pkg, checkpoint, enable, work } => if enable.is_empty() {
+            install_update(&root, &pkg, checkpoint.as_deref(), &work)
+        } else {
+            lean11_core::update_apply::install_package_enable(&root, &pkg, &work, &enable)
+        }
+        .map(|s| println!("{s}")),
         Cmd::TaskDump { dir } => task_dump(&dir),
         Cmd::UpdatePlan { root, meta, out, decode_to, stage } => match decode_to {
             Some(dir) => decode_manifests_cmd(&root, &meta, &dir),
@@ -1231,6 +1249,7 @@ fn build(a: BuildArgs) -> Result<()> {
         r.no_prompt |= a.no_prompt;
         r.keep_work = a.keep_work;
         r.omit_sxs |= a.omit_sxs;
+        r.netfx3 |= a.netfx3;
         r.remove_redundant_data |= a.remove_redundant_data;
         let sa = &mut r.setup_answers;
         sa.enabled &= !a.ask_setup_questions;

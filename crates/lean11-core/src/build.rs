@@ -43,6 +43,10 @@ pub struct Recipe {
     pub keep_work: bool,
     /// Do not stage sources\sxs (.NET 3.5 payload) into the output media.
     pub omit_sxs: bool,
+    /// Turn on .NET Framework 3.5 (NetFx3) in the image from the source's sources\sxs CAB, before the
+    /// updates (#22).
+    #[serde(default)]
+    pub netfx3: bool,
     /// Remove offline caches, archived logs and crash reports.
     #[serde(default)]
     pub remove_redundant_data: bool,
@@ -259,6 +263,9 @@ impl Recipe {
             bail!("Core requires acknowledgement of the loss of updates, recovery and antivirus protection.");
         }
         crate::privacy::resolve(self, &mut |_| {})?;
+        if self.netfx3 && self.trims_winsxs() {
+            bail!(".NET Framework 3.5 cannot be combined with Core or WinSxS trimming.");
+        }
         if (self.removes_winre() || self.trims_winsxs()) && !self.core_acknowledged {
             bail!("Irreversible on the installed system, acknowledgement required (--accept-core): {}.", self.irreversible_choices().join(", "));
         }
@@ -346,6 +353,9 @@ pub struct Job {
     /// Updates integrated into the image (KB, role, build).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub updates: Vec<IntegratedUpdate>,
+    /// Outcome of turning on .NET Framework 3.5 (recipe netfx3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub netfx3: Option<String>,
     /// Driver packages chosen for the build and the images they went into.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub drivers: Vec<IntegratedDriver>,
@@ -481,6 +491,20 @@ pub struct Checkpoint {
 }
 
 /// Windows 11 client, build 22621 or newer.
+/// The .NET Framework 3.5 OnDemand CAB of the setup media (x64), and its copy in the job directory.
+const NETFX3_CAB: &str = "sources/sxs/Microsoft-Windows-NetFx3-OnDemand-Package~31bf3856ad364e35~amd64~~.cab";
+const NETFX3_CAB_LOCAL: &str = "netfx3-ondemand.cab";
+
+/// .NET Framework 3.5 is built in for x64 images of the 26100 line (24H2, 25H2, 26H2), the builds the
+/// DISM comparison covers (#22).
+fn netfx3_supported(img: &ImageInfo) -> Result<()> {
+    let build: u32 = img.build.parse().unwrap_or(0);
+    if img.arch() != "x64" || !(26100..=26300).contains(&build) {
+        bail!(".NET Framework 3.5 is only available for x64 images of Windows 11 24H2, 25H2 and 26H2 (this image: {} build {build}).", img.arch());
+    }
+    Ok(())
+}
+
 fn validate_image(img: &ImageInfo) -> Result<()> {
     let build: u32 = img.build.parse().unwrap_or(0);
     if build < 22621 {
@@ -692,6 +716,7 @@ impl<'a> Builder<'a> {
             omitted_setup_bytes: 0,
             discarded: false,
             updates: Vec::new(),
+            netfx3: None,
             drivers: Vec::new(),
             virtio: None,
             installers: Vec::new(),
@@ -930,8 +955,9 @@ impl<'a> Builder<'a> {
         if self.job.recipe.has_drivers() {
             self.stage(Stage::Drivers, "Collect drivers", Self::collect_drivers)?;
         }
-        if self.job.recipe.updates {
-            self.stage(Stage::Updated, "Integrate updates", |b| {
+        if self.job.recipe.updates || self.job.recipe.netfx3 {
+            let title = if self.job.recipe.updates { "Integrate updates" } else { "Turn on .NET Framework 3.5" };
+            self.stage(Stage::Updated, title, |b| {
                 b.update_image()?;
                 b.log("Hashing the committed image…");
                 b.job.checkpoint.working = Some(file_digest(&b.working_wim())?);
@@ -1013,6 +1039,7 @@ impl<'a> Builder<'a> {
             "TurboMode": r.turbo,
             "RemoveRedundantData": r.remove_redundant_data,
             "OmitNetFx3SetupPayload": r.omit_sxs,
+            "NetFx3": self.job.netfx3,
             "SetupMedia": { "OmittedBytes": self.job.omitted_setup_bytes },
             "RedundantData": self.job.cleanup,
             "RemovedLogicalBytes": removed_bytes,
@@ -1092,6 +1119,15 @@ impl<'a> Builder<'a> {
             }
             self.log(&format!("extracting {:.1} GiB of setup files", total as f64 / 1073741824.0));
             r.extract(&media, &skip, &mut |_, _| {})?;
+            if self.job.recipe.netfx3 {
+                let cab = entries
+                    .iter()
+                    .find(|e| !e.is_dir && e.path.eq_ignore_ascii_case(NETFX3_CAB))
+                    .ok_or_else(|| anyhow!("the ISO has no {NETFX3_CAB} (needed for .NET Framework 3.5)"))?;
+                let mut f = std::io::BufWriter::new(fs::File::create(self.dir.join(NETFX3_CAB_LOCAL))?);
+                r.copy_file(cab, &mut f)?;
+                f.flush()?;
+            }
             let inst = entries
                 .iter()
                 .find(|e| is_install(&e.path) && !e.is_dir)
@@ -1108,6 +1144,11 @@ impl<'a> Builder<'a> {
                 self.job.omitted_setup_bytes = dir_size(&sxs);
             }
             copy_tree(&src, &media, "", &skip)?;
+            if self.job.recipe.netfx3 {
+                let cab = lean11_wim::resolve_ci_user(&src, NETFX3_CAB)
+                    .ok_or_else(|| anyhow!("the source has no {NETFX3_CAB} (needed for .NET Framework 3.5)"))?;
+                fs::copy(&cab, self.dir.join(NETFX3_CAB_LOCAL))?;
+            }
         } else {
             bail!("source {} not found", src.display());
         }
@@ -1154,10 +1195,49 @@ impl<'a> Builder<'a> {
 
     /// Installs the current cumulative update with its servicing stack natively, the way DISM does
     /// (#13; crate::update_apply). The update files come from the cache (downloaded when missing).
+    /// Turns on .NET Framework 3.5 from the source's OnDemand CAB (copied by prepare_media) like DISM
+    /// /Enable-Feature /FeatureName:NetFx3 /All /Source /LimitAccess (#22, crate::update_apply).
+    fn enable_netfx3(&mut self, mount: &mut Mount) -> Result<()> {
+        let cab = self.dir.join(NETFX3_CAB_LOCAL);
+        if !cab.is_file() {
+            bail!("{} is missing (prepared from the source's {NETFX3_CAB})", cab.display());
+        }
+        let work = self.dir.join("update-nfx");
+        let _ = fs::remove_dir_all(&work);
+        self.log("   turning on .NET Framework 3.5 (NetFx3) from sources\\sxs");
+        let summary = crate::update_apply::install_package_enable(&mount.dir, &cab, &work, &["NetFx3".to_string()])
+            .context("turning on .NET Framework 3.5")?;
+        self.log(&format!("   {summary}"));
+        crate::filesec::apply_security_plan(mount, crate::filesec::read_security_plan(&work));
+        self.op("feature:NetFx3".into(), "Turn on .NET Framework 3.5".into(), "Completed", Some(summary.clone()), None);
+        self.job.netfx3 = Some(summary);
+        if !self.job.recipe.keep_work {
+            let _ = fs::remove_dir_all(&work);
+        }
+        Ok(())
+    }
+
     fn update_image(&mut self) -> Result<()> {
         use lean11_updates::Role;
         self.job.updates.clear();
+        self.job.netfx3 = None;
         let img = self.job.image.clone().ok_or_else(|| anyhow!("the image information is missing"))?;
+        if self.job.recipe.netfx3 {
+            netfx3_supported(&img)?;
+        }
+        if !self.job.recipe.updates {
+            let mount_dir = self.dir.join("mount");
+            let mut mount = Mount::rw(&self.working_wim(), 1, &mount_dir, &mut |l| self.log(l))?;
+            if let Err(e) = self.enable_netfx3(&mut mount) {
+                let _ = mount.discard(&mut |_| {});
+                return Err(e);
+            }
+            mount.commit(&mut |l| self.log(l))?;
+            if !lean11_wim::is_mountpoint(&mount_dir) {
+                let _ = lean11_wim::release_stale(&self.working_wim(), &mount_dir, &mut |_| {});
+            }
+            return Ok(());
+        }
         if img.arch() != "x64" {
             bail!("Integrating updates is only available for x64 images so far ({} image).", img.arch());
         }
@@ -1189,6 +1269,13 @@ impl<'a> Builder<'a> {
         let work = self.dir.join("update");
         let _ = fs::remove_dir_all(&work);
         let mut mount = Mount::rw(&self.working_wim(), 1, &mount_dir, &mut |l| self.log(l))?;
+        // .NET Framework 3.5 first, so the cumulative updates service its packages too (DISM order)
+        if self.job.recipe.netfx3 {
+            if let Err(e) = self.enable_netfx3(&mut mount) {
+                let _ = mount.discard(&mut |_| {});
+                return Err(e);
+            }
+        }
         if lcu_current {
             self.log(&format!("   The image is already at build {}.{image_rev} ({} brings {}): its cumulative update is skipped", img.build, lcu.kb, set.target_build));
         } else {
@@ -2815,6 +2902,7 @@ pub fn recipe_for(mode: Mode, source: PathBuf, output: PathBuf) -> Recipe {
         no_prompt: false,
         keep_work: false,
         omit_sxs: false,
+        netfx3: false,
         remove_redundant_data: false,
         actions: Vec::new(),
         turbo: false,

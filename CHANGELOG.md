@@ -3,6 +3,21 @@
 Release notes of every version, newest first. The release workflow publishes the section of a tag as its
 GitHub release text (a tag without a section fails the release).
 
+## v0.6.0
+
+### New: .NET Framework 3.5 built into the image ([#22](https://github.com/solisinvictum/lean11/issues/22))
+Programs that need .NET Framework 3.5 (or 2.0) run right after setup, without Windows downloading the feature first.
+- `lean11 build ... --netfx3` (in the TUI: Settings, ".NET Framework 3.5") turns on the feature NetFx3 in the image from the source media's own `sources\sxs` package, like `DISM /Enable-Feature /FeatureName:NetFx3 /All /Source:... /LimitAccess`. Nothing is downloaded for it. Off by default; templates and recipes keep the choice.
+- Works alone or together with `--updates`: .NET 3.5 is turned on before the cumulative update and the .NET Framework update, so they service it too, in the same order DISM uses.
+- The enable session is a native reimplementation checked against DISM on 24H2, 25H2 and 26H2 (component store, hives, FileMaps, WMI): the results match apart from values DISM itself varies between runs.
+- Tested in installed VMs on 24H2, 25H2 and 26H2 (Lean and Custom, with and without updates): the feature is on, a .NET 2.0/3.5 test program runs, `DISM /ScanHealth` finds no corruption, and Windows Update offers no cumulative or .NET update for an image built with `--updates`. A 25H2 Lean image with .NET 3.5 took the feature update to 26H2 and kept .NET 3.5.
+- x64 images of 24H2, 25H2 and 26H2 only; refused with Core mode and with WinSxS trimming, which leave no component store to service.
+
+### Fixed
+- The Lean option "Legacy Internet Explorer" left installed Windows unable to take some updates. It removed the files of the feature `Internet-Explorer-Optional` while the capability `Browser.InternetExplorer`, which owns that feature, stayed registered as installed. Updates that service Internet Explorer mode then failed with `0x800f081f`; seen with the 26H2 feature update on a 25H2 Lean install. The option now removes the capability itself, the same 13 packages `DISM /Remove-Capability` removes, and the updated install takes the cumulative update and the 26H2 feature update. Images built with Lean mode or this option by earlier versions are affected; rebuild them with v0.6.0.
+
+**Full Changelog**: https://github.com/solisinvictum/lean11/compare/v0.5.1...v0.6.0
+
 ## v0.5.1
 
 ### Fixed

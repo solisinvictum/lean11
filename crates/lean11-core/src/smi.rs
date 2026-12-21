@@ -29,9 +29,11 @@ fn multi(items: &[String]) -> Vec<u8> {
     v
 }
 
-/// Root key name of a manifest identity.
-pub fn root_name(name: &str, version: &str, arch: &str, token: &str) -> String {
-    format!("wcm://{name}?version={version}&language=neutral&processorArchitecture={arch}&publicKeyToken={token}&versionScope=nonSxS&scope=allUsers")
+/// Root key name of a manifest identity; the versionScope part only when the identity has one
+/// (NetFx-mscorsvw has none: `...&publicKeyToken=b03f5f7f11d50a3a&scope=allUsers`).
+pub fn root_name(name: &str, version: &str, arch: &str, token: &str, scope: Option<&str>) -> String {
+    let vs = scope.map(|s| format!("&versionScope={s}")).unwrap_or_default();
+    format!("wcm://{name}?version={version}&language=neutral&processorArchitecture={arch}&publicKeyToken={token}{vs}&scope=allUsers")
 }
 
 /// Base type code of an XSD / WCM type name (without derived/list flags).
@@ -251,7 +253,7 @@ pub fn schema_tree(xml: &str, sd_names: Option<&[String]>) -> Result<Option<(Str
     let conf = schema.ancestors().find(|a| a.tag_name().name() == "configuration");
     let conf_meta = conf.and_then(|c| c.children().find(|m| m.is_element() && m.tag_name().name() == "metadata"));
     let attr = |n: &str| id.attribute(n).unwrap_or("").to_string();
-    let name = root_name(&attr("name"), &attr("version"), &attr("processorArchitecture"), &attr("publicKeyToken"));
+    let name = root_name(&attr("name"), &attr("version"), &attr("processorArchitecture"), &attr("publicKeyToken"), id.attribute("versionScope"));
     let mut ctx = Ctx { simple: HashMap::new(), complex: HashMap::new() };
     let (mut simples, mut complexes, mut elements) = (Vec::new(), Vec::new(), Vec::new());
     for c in schema.children().filter(|c| c.is_element()) {
@@ -296,7 +298,9 @@ pub fn schema_tree(xml: &str, sd_names: Option<&[String]>) -> Result<Option<(Str
     meta.push(("@processorArchitecture".to_string(), 0x1000_000c, sz(&attr("processorArchitecture"))));
     meta.push(("@publicKeyToken".to_string(), 0x1000_000c, sz(&attr("publicKeyToken"))));
     meta.push(("@version".to_string(), 0x1000_000c, sz(&attr("version"))));
-    meta.push(("@versionScope".to_string(), 0x1000_000c, sz("nonSxS")));
+    if let Some(vs) = id.attribute("versionScope") {
+        meta.push(("@versionScope".to_string(), 0x1000_000c, sz(vs)));
+    }
     meta.push(("@xmlns:asmv3".to_string(), 0x1000_000c, sz("urn:schemas-microsoft-com:asm.v3")));
     meta.push(("@xmlns:wcm".to_string(), 0x1000_000c, sz(WCM)));
     meta.push(("@xmlns:xmlns".to_string(), 0x1000_000c, sz("http://www.w3.org/2000/xmlns/")));

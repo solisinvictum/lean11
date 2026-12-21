@@ -180,6 +180,7 @@ struct App {
     compact: bool,
     no_prompt: bool,
     omit_sxs: bool,
+    netfx3: bool,
     remove_redundant_data: bool,
     /// Answers for the Windows setup pages (region, keyboard, network, account, privacy)
     answers: SetupAnswers,
@@ -289,6 +290,7 @@ impl App {
             compact: true,
             no_prompt: false,
             omit_sxs: false,
+            netfx3: false,
             remove_redundant_data: false,
             ssh_key: String::new(),
             ssh_key_text: None,
@@ -378,6 +380,7 @@ impl App {
         r.compact = self.compact;
         r.no_prompt = self.no_prompt;
         r.omit_sxs = self.omit_sxs;
+        r.netfx3 = self.netfx3;
         r.remove_redundant_data = self.remove_redundant_data;
         if self.mode == Mode::Custom && read_key {
             if !self.ssh_key.trim().is_empty() {
@@ -651,6 +654,7 @@ impl App {
         self.compact = r.compact;
         self.no_prompt = r.no_prompt;
         self.omit_sxs = r.omit_sxs;
+        self.netfx3 = r.netfx3;
         self.remove_redundant_data = r.remove_redundant_data;
         self.turbo = r.turbo;
         self.updates = r.updates;
@@ -691,6 +695,7 @@ impl App {
         self.compact = r.compact;
         self.no_prompt = r.no_prompt;
         self.omit_sxs = r.omit_sxs;
+        self.netfx3 = r.netfx3;
         self.remove_redundant_data = r.remove_redundant_data;
         self.turbo = r.turbo;
         self.updates = r.updates;
@@ -1155,6 +1160,7 @@ impl App {
                 "none".into()
             }),
             ("Integrate current updates (x64)".into(), self.updates_row()),
+            (".NET Framework 3.5 (x64, from the ISO)".into(), yn(self.netfx3)),
         ]
     }
 
@@ -1859,6 +1865,7 @@ impl App {
                     16 if self.answers.enabled => self.editing = Some((Field::Account, self.answers.account.clone().unwrap_or_default())),
                     17 if self.answers.enabled && self.answers.account.is_some() => self.editing = Some((Field::Password, String::new())),
                     18 => self.updates = !self.updates,
+                    19 => self.netfx3 = !self.netfx3,
                     _ => {}
                 },
                 KeyCode::Enter | KeyCode::Right => self.step = Step::Review,

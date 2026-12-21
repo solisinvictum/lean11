@@ -280,3 +280,138 @@ mod tests {
         assert_eq!((s.counters[2].name_res, s.counters[2].help_res, s.counters[2].aggregate), (31, 33, 1));
     }
 }
+
+/// Text of a legacy counter INI or symbol file: UTF-16LE with BOM, else UTF-8 (lossy).
+pub fn ini_text(b: &[u8]) -> String {
+    match b.strip_prefix(&[0xff, 0xfe]) {
+        Some(r) => String::from_utf16_lossy(&r.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()),
+        None => String::from_utf8_lossy(b.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(b)).into_owned(),
+    }
+}
+
+/// The sections of an INI: lowercase section name -> (key, value) in file order (comments and
+/// lines without `=` dropped).
+pub fn ini_sections(t: &str) -> std::collections::HashMap<String, Vec<(String, String)>> {
+    let mut s: std::collections::HashMap<String, Vec<(String, String)>> = Default::default();
+    let mut cur: Option<String> = None;
+    for l in t.lines() {
+        let l = l.trim();
+        if l.is_empty() || l.starts_with(';') {
+            continue;
+        }
+        if let Some(n) = l.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+            let n = n.trim().to_ascii_lowercase();
+            s.entry(n.clone()).or_default();
+            cur = Some(n);
+            continue;
+        }
+        if let (Some(c), Some((k, v))) = (&cur, l.split_once('=')) {
+            s.entry(c.clone()).or_default().push((k.trim().to_string(), v.trim().to_string()));
+        }
+    }
+    s
+}
+
+/// A legacy (lodctr INI) counter driver ready to register at `base` (Perflib Last Counter + 2):
+/// its object indexes, the last index and per language code (`009`) the name and help strings
+/// sorted by index.
+pub struct LegacyDriver {
+    pub name: String,
+    pub objects: Vec<u32>,
+    pub last: u32,
+    pub strings: std::collections::BTreeMap<String, (Vec<(u32, String)>, Vec<(u32, String)>)>,
+}
+
+/// Lays out a legacy counter INI (`[info] drivername/symbolfile`, `[objects]`, `[text]`
+/// SYMBOL_LLL_NAME/HELP) with its symbol file (`#define SYMBOL offset`) from index `base`: a
+/// symbol's name gets base + offset, its help base + offset + 1; the first value of a key counts;
+/// a symbol without text in a language gets no string there. The driver's last index is the
+/// highest name index. Checked byte for byte against DISM's lodctr of the six WCF/WWF 3.0
+/// drivers (NetFx3 on 26H2: perfc/perfh 009 and 007).
+pub fn legacy_driver(ini: &str, symbols: &str, base: u32) -> Option<LegacyDriver> {
+    let s = ini_sections(ini);
+    let info: std::collections::HashMap<String, String> = s.get("info")?.iter().map(|(k, v)| (k.to_ascii_lowercase(), v.clone())).collect();
+    let name = info.get("drivername")?.clone();
+    let mut sym: Vec<(String, u32)> = Vec::new();
+    for l in symbols.lines() {
+        let mut w = l.split_whitespace();
+        if w.next() != Some("#define") {
+            continue;
+        }
+        let (Some(k), Some(v)) = (w.next(), w.next()) else { continue };
+        if let Ok(o) = v.trim_end_matches(';').parse::<u32>() {
+            sym.push((k.to_ascii_uppercase(), o));
+        }
+    }
+    let offset = |k: &str| sym.iter().find(|(n, _)| n == k).map(|(_, o)| *o);
+    let mut text: std::collections::HashMap<String, String> = Default::default();
+    for (k, v) in s.get("text").into_iter().flatten() {
+        text.entry(k.to_ascii_uppercase()).or_insert_with(|| v.clone());
+    }
+    let mut objects: Vec<u32> = Vec::new();
+    for (k, _) in s.get("objects").into_iter().flatten() {
+        let k = k.to_ascii_uppercase();
+        if let Some(o) = k.strip_suffix("_009_NAME").and_then(offset)
+            && let Some(i) = base.checked_add(o)
+            && !objects.contains(&i)
+        {
+            objects.push(i);
+        }
+    }
+    let langs: Vec<String> = s.get("languages").into_iter().flatten().map(|(k, _)| k.to_ascii_uppercase()).collect();
+    let mut last = base;
+    let mut strings: std::collections::BTreeMap<String, (Vec<(u32, String)>, Vec<(u32, String)>)> = Default::default();
+    for lang in &langs {
+        let (mut names, mut helps) = (Vec::new(), Vec::new());
+        for (k, o) in &sym {
+            let Some(n) = base.checked_add(*o) else { continue };
+            if let Some(v) = text.get(&format!("{k}_{lang}_NAME")) {
+                names.push((n, v.clone()));
+                last = last.max(n);
+            }
+            if let (Some(v), Some(h)) = (text.get(&format!("{k}_{lang}_HELP")), n.checked_add(1)) {
+                helps.push((h, v.clone()));
+            }
+        }
+        names.sort();
+        helps.sort();
+        strings.insert(lang.clone(), (names, helps));
+    }
+    Some(LegacyDriver { name, objects, last, strings })
+}
+
+/// Appends strings to a perfcLLL/perfhLLL.dat (UTF-16LE `index\0text\0`..., closed by one more
+/// `\0`).
+pub fn append_perf_strings(data: &[u8], add: &[(u32, String)]) -> Vec<u8> {
+    let mut v = data.strip_suffix(&[0, 0]).unwrap_or(data).to_vec();
+    for (i, t) in add {
+        for s in [i.to_string(), t.clone()] {
+            v.extend(s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+        }
+    }
+    v.extend([0, 0]);
+    v
+}
+
+#[cfg(test)]
+mod legacy_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_driver_layout_and_append() {
+        let ini = "[info]\r\ndrivername=Demo 3.0.0.0\r\nsymbolfile=demo.h\r\n\r\n[languages]\r\n009=English\r\n007=German\r\n\r\n[objects]\r\nDEMO_OBJ_009_NAME=Demo\r\nDEMO_OBJ_007_NAME=Demo\r\n\r\n[text]\r\nDEMO_OBJ_009_NAME=Demo\r\nDEMO_OBJ_009_HELP=Demo help\r\nDEMO_CALLS_009_NAME=Calls\r\nDEMO_CALLS_009_HELP=Number of calls\r\nDEMO_CALLS_009_NAME=ignored\r\nDEMO_OBJ_007_NAME=Demo\r\nDEMO_OBJ_007_HELP=Demo Hilfe\r\n";
+        let h = "#define DEMO_OBJ 0;\r\n#define DEMO_CALLS 2;\r\n";
+        let d = legacy_driver(ini, h, 100).unwrap();
+        assert_eq!(d.name, "Demo 3.0.0.0");
+        assert_eq!(d.objects, vec![100]);
+        assert_eq!(d.last, 102);
+        let (n, hl) = &d.strings["009"];
+        assert_eq!(n, &vec![(100, "Demo".to_string()), (102, "Calls".to_string())]);
+        assert_eq!(hl, &vec![(101, "Demo help".to_string()), (103, "Number of calls".to_string())]);
+        assert_eq!(d.strings["007"].0, vec![(100, "Demo".to_string())]);
+        let base: Vec<u8> = "1\0x\0\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let out = append_perf_strings(&base, &[(100, "Demo".into())]);
+        let want: Vec<u8> = "1\0x\0100\0Demo\0\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(out, want);
+    }
+}

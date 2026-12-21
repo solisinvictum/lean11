@@ -74,7 +74,7 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
     comps.dedup();
     let (mut n_comp, mut n_files, mut n_rev, mut failed) = (0usize, 0usize, 0usize, 0usize);
     // decoded manifests of the update (`update-plan --decode-to`), next to the plan directory
-    let manifests: std::collections::HashMap<String, std::path::PathBuf> = std::fs::read_dir(plan.join("../lcu-xml"))
+    let mut manifests: std::collections::HashMap<String, std::path::PathBuf> = std::fs::read_dir(plan.join("../lcu-xml"))
         .into_iter()
         .flatten()
         .flatten()
@@ -92,6 +92,36 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
     }
     let man_dir = lean11_wim::resolve_ci(root, "Windows/WinSxS/Manifests");
     let man_base = crate::cbs::manifest_base(root)?;
+    // components the plan installs from the image's own store (staged ones an enable session turns
+    // on: NetFx3's mscorlib 10.0.27000.370 of the CU, the de-DE satellites): their manifests are only
+    // in WinSxS\Manifests, decoded next to the update's so every writer (GAC, registry, WMI, perf
+    // counters) sees them as new components
+    // (enable sessions only: an LCU's image manifests are installed components it keeps as they are)
+    if plan.join(ENABLED_FEATURES).is_file()
+        && let Ok(t) = std::fs::read_to_string(plan.join("image-manifests.txt"))
+        && let Some(md) = man_dir.as_ref()
+    {
+        let img_xml = plan.join("../img-xml");
+        let mut n_img = 0usize;
+        for c in t.lines().map(str::trim).filter(|c| !c.is_empty()) {
+            let key = format!("{}.manifest", c.to_ascii_lowercase());
+            if manifests.contains_key(&key) {
+                continue;
+            }
+            let Some(src) = lean11_wim::resolve_ci(md, &format!("{c}.manifest")) else { continue };
+            let Ok(x) = std::fs::read(&src).map_err(anyhow::Error::from).and_then(|raw| crate::cbs::decode_manifest(&man_base, &raw)) else {
+                log::warn!("image manifest {c} not decodable");
+                continue;
+            };
+            std::fs::create_dir_all(&img_xml)?;
+            let dst = img_xml.join(&key);
+            std::fs::write(&dst, x)?;
+            manifests.insert(key, dst);
+            n_img += 1;
+        }
+        log::info!("image manifests decoded: {n_img}");
+    }
+    let manifests = manifests;
     let mut n_unprojected = 0usize;
     let mut proj_deleted: Vec<String> = Vec::new();
     // installed components whose GAC folder the projection removes (the GAC installer uninstalls
@@ -99,6 +129,9 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
     let mut gac_gone: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut backup_comps: Vec<String> = Vec::new();
     // f! values of the new component keys (COMPONENTS hive), from the written files
+    // a session that turns optional features on (DISM /Enable-Feature, write_plan_enable)
+    let enable_session = plan.join(ENABLED_FEATURES).is_file();
+    let comp_set: std::collections::HashSet<String> = comps.iter().map(|c| c.to_ascii_lowercase()).collect();
     let base_co = lean11_wim::resolve_ci(root, "Windows/System32/config/COMPONENTS").map(|p| lean11_hive::Hive::open(&p, false)).transpose()?;
     // components of the image an installed deployment dropped: in no installed deployment, but named
     // by an older version of a deployment family that is installed (25H2 UUP 26200.6584: ctl3d32
@@ -106,6 +139,11 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
     let base_dropped: std::collections::HashSet<String> = match &base_co {
         Some(co) => dropped_components(co)?,
         None => Default::default(),
+    };
+    // components of the image's installed deployments (an enable session's staged ones are not)
+    let base_installed: std::collections::HashSet<String> = match (&base_co, enable_session) {
+        (Some(co), true) => installed_components(co)?.into_keys().map(|k| k.to_ascii_lowercase()).collect(),
+        _ => Default::default(),
     };
     let mut comp_files: std::collections::HashMap<String, Vec<(String, u32)>> = std::collections::HashMap::new();
     let mut decompressed: Vec<String> = Vec::new();
@@ -118,12 +156,12 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
         let dir_name = dir.file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
         let files: Vec<String> = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         for (n, d) in bco.values(node) {
-            if let (Some(f), Some(v)) = (n.strip_prefix("f!"), d.as_dword())
+            if let (Some(f), Some(v)) = (n.get(..2).filter(|p| p.eq_ignore_ascii_case("f!")).map(|_| &n[2..]), d.as_dword())
                 && v & 0x20 != 0
             {
                 // (the f! key is the file name's key form; find the real file)
                 // (store keys are lower case, like the other decompressed entries)
-                for real in files.iter().filter(|r| crate::sxs_payload::f_key(r) == f) {
+                for real in files.iter().filter(|r| crate::sxs_payload::f_key(r).eq_ignore_ascii_case(f)) {
                     out.push(format!("{dir_name}/{real}").to_ascii_lowercase());
                 }
             }
@@ -131,6 +169,8 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
         Ok(())
     };
     let mut really: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // staged components an enable session installs without projecting them
+    let mut staged_installed: Vec<String> = Vec::new();
     // installed components that stay unprojected like their previous version (their GAC entry too)
     let mut unprojected: std::collections::HashSet<String> = std::collections::HashSet::new();
     // projected components for the FileMaps: (component, manifest, predecessor's manifest)
@@ -217,6 +257,9 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
             && crate::sxs_payload::component_family(c).is_some_and(|(f, _)| fam_dirs.contains_key(&f))
     };
     for c in &comps {
+        if std::env::var("LEAN11_TRACE_COMP").is_ok_and(|t| c.contains(&t)) {
+            log::info!("trace {c}: payload={} cp={} from_cp={} from_installed={} projected={} installed={}", h.has_payload(c), h.has_checkpoint_payload(c), from_cp(c), from_installed(c), projected.contains(c), h.installed(c));
+        }
         if !h.has_payload(c) && !ssu.contains_key(c) && !from_cp(c) && !from_installed(c) {
             // a component without payload of a backed-up family still gets its backup manifest
             if projected.contains(c)
@@ -276,7 +319,7 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
                     // (only below a folder the image has or the component itself creates:
                     // httpcompressionstatic's inetpub\temp\IIS Temporary Compressed Files is not)
                     let mut made: Vec<String> = Vec::new();
-                    let mut owned = owned_directories(&xml);
+                    let mut owned = if enable_session { session_created_directories(&xml) } else { owned_directories(&xml) };
                     // (parents before their children)
                     owned.sort_by_key(|d| d.trim_matches('/').matches('/').count());
                     for d in owned {
@@ -313,10 +356,72 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
                     fm_no_payload.insert(c.clone());
                 }
             }
+            // (an enable session installs a staged component without files: it creates the
+            // directories it owns and names their "." records; NetFx3 WCFCoreComp 26100.1:
+            // Inf\MSDTC Bridge 3.0.0.0\0000, Framework64\v3.0\Windows Communication Foundation)
+            // (the image has it, so it is neither a new family nor a new version above)
+            if enable_session
+                && projected.contains(c)
+                && !fm_dir_only.contains(c)
+                && !base_installed.contains(&c.to_ascii_lowercase())
+                && let Some(xml) = manifests.get(&format!("{}.manifest", c.to_ascii_lowercase())).and_then(|p| std::fs::read_to_string(p).ok())
+                && xml.contains("<directory")
+            {
+                let mut made: Vec<String> = Vec::new();
+                let mut owned = session_created_directories(&xml);
+                owned.sort_by_key(|d| d.trim_matches('/').matches('/').count());
+                for d in owned {
+                    let d = d.trim_matches('/').to_string();
+                    let parent = d.rsplit_once('/').map(|x| x.0.to_ascii_lowercase()).unwrap_or_default();
+                    let parent_ok = parent.is_empty() || made.contains(&parent) || image_path(&mut dir_cache, root, &parent, true).is_some() || out.join(&parent).is_dir();
+                    if parent_ok && let Some(p) = image_path(&mut dir_cache, root, &d, false) {
+                        std::fs::create_dir_all(out.join(&p))?;
+                        made.push(d.to_ascii_lowercase());
+                    }
+                }
+                fm_changes.push((c.clone(), xml, None));
+                fm_dir_only.insert(c.clone());
+                fm_no_payload.insert(c.clone());
+            }
             continue;
         }
-        if h.installed(c) {
+        // (an enable session projects a component the image has only staged: none of its files is
+        // in the image yet; NetFx3 aspnet_wp.exe 10.0.27000.397 of the .NET rollup KB5126052)
+        // (not when a newer version of its family and version line is installed with it: the staged
+        // WCF 26100.1 stays compressed under the .NET rollup's 27000.396, only the winner is projected)
+        let superseded_here = || {
+            let line = |v: &str| v.split('.').take(2).collect::<Vec<_>>().join(".");
+            crate::sxs_payload::component_family(c).is_some_and(|(fam, ver)| {
+                projected.iter().any(|p| {
+                    crate::sxs_payload::component_family(p).is_some_and(|(f, v)| {
+                        f == fam && line(&v) == line(&ver) && crate::sxs_payload::version_key(p) > crate::sxs_payload::version_key(c)
+                    })
+                })
+            })
+        };
+        let staged_new = enable_session
+            && h.installed(c)
+            && projected.contains(c)
+            && !superseded_here()
+            && man_dir
+                .as_ref()
+                .and_then(|d| std::fs::read(d.join(format!("{c}.manifest"))).ok())
+                .and_then(|raw| crate::cbs::decode_manifest(&man_base, &raw).ok())
+                .and_then(|x| crate::sxs_payload::manifest_projection(&x).ok())
+                .is_some_and(|(m, _)| !m.is_empty() && m.values().all(|d| image_path(&mut dir_cache, root, d, true).is_none()));
+        if std::env::var("LEAN11_TRACE_COMP").is_ok_and(|t| c.contains(&t)) {
+            let m = man_dir.as_ref().and_then(|d| std::fs::read(d.join(format!("{c}.manifest"))).ok()).and_then(|raw| crate::cbs::decode_manifest(&man_base, &raw).ok());
+            let pj = m.as_ref().and_then(|x| crate::sxs_payload::manifest_projection(x).ok()).map(|(m, _)| m.values().map(|d| format!("{d}={:?}", image_path(&mut dir_cache, root, d, true))).collect::<Vec<_>>());
+            log::info!("trace {c}: enable={enable_session} staged_new={staged_new} manifest={} proj={pj:?}", m.is_some());
+        }
+        if h.installed(c) && !staged_new {
             n_skipped += 1;
+            // (an enable session installs a component the image has only staged: DISM stores its
+            // compressed files plain, also when nothing is projected; NetFx3 msil *.resources de-DE
+            // 26100.1, presentationframework 27000.397)
+            if enable_session && !base_installed.contains(&c.to_ascii_lowercase()) && !superseded_here() {
+                staged_installed.push(c.to_string());
+            }
             // its projection stays: nothing it projects may be removed with other components
             if projected.contains(c)
                 && let Some(raw) = man_dir.as_ref().and_then(|d| std::fs::read(d.join(format!("{c}.manifest"))).ok())
@@ -352,6 +457,12 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
                     if base_dropped.contains(&dir) {
                         return false;
                     }
+                    // (an enable session leaves a base the image has only staged compressed: NetFx3's
+                    // WCF 26100.1 under the .NET rollup's 27000.396, wcfcorecomp.resources de-DE 26100.1
+                    // under 26100.8457)
+                    if enable_session && !base_installed.contains(&dir) {
+                        return false;
+                    }
                     let old_name = man_dir
                         .as_ref()
                         .and_then(|d| std::fs::read(d.join(format!("{dir}.manifest"))).ok())
@@ -367,6 +478,13 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
                 Some(path) => Some(std::fs::read_to_string(path)?),
                 None => ssu_manifests.get(&key).cloned(),
             };
+            // (an enable session's component the image has staged: its manifest is the image's)
+            let xml = xml.or_else(|| {
+                enable_session
+                    .then(|| std::fs::read(man_dir.as_ref()?.join(&key)).ok())
+                    .flatten()
+                    .and_then(|raw| crate::cbs::decode_manifest(&man_base, &raw).ok())
+            });
             let mut proj = std::collections::HashMap::new();
             // the previous version that projected this component's files (its folder and projection)
             let mut prev_proj: Option<(String, std::collections::HashMap<String, String>)> = None;
@@ -504,6 +622,12 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
                     let old_pick = (|| -> Option<(std::collections::HashMap<String, String>, String, String)> {
                         let (fam, ver) = crate::sxs_payload::component_family(c)?;
                         let mut olds = fam_dirs.get(&fam)?.clone();
+                        // (an enable session installs components the image has only staged: such a
+                        // component is not its own predecessor; NetFx3 + .NET rollup x86 System.Data
+                        // 10.0.27000.322, staged by KB5126052, installed with NetFx2-OC-Package)
+                        if enable_session {
+                            olds.retain(|d| !d.eq_ignore_ascii_case(c));
+                        }
                         // CBS keeps winners per major.minor (SideBySide\Winners\<family>\4.0 and \10.0):
                         // the previous version is one of the same version line when there is one
                         // (mscorlib 4.0.15928.130 follows 4.0.15920.121, not the CLR 2 line 10.0.27000.370)
@@ -513,8 +637,20 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
                             .filter(|d| crate::sxs_payload::component_family(d).is_some_and(|(_, v)| line(&v) == line(&ver)))
                             .cloned()
                             .collect();
+                        // (CSI keys a family by the identity without version but with versionScope: a
+                        // nonSxS component and a side-by-side assembly of the same name are two families;
+                        // a side-by-side assembly of another version line is none either, both lines stay
+                        // projected: NetFx3 System.Data.OracleClient 10.0.26100.1 (SxS, v2.0.50727) and
+                        // AddInProcess32 10.0.26100.1 (nonSxS, v3.5) next to their 4.0.15920.100 in v4.0.30319)
+                        let non_sxs_of = |x: &str| {
+                            let head = x.find("<assemblyIdentity").map(|i| &x[i..i + x[i..].find('>').unwrap_or(0)]).unwrap_or("");
+                            head.to_ascii_lowercase().contains("versionscope=\"nonsxs\"")
+                        };
+                        let non_sxs = non_sxs_of(&xml);
                         if !same_line.is_empty() {
                             olds = same_line;
+                        } else if !non_sxs {
+                            return None;
                         }
                         olds.sort_by_key(|d| std::cmp::Reverse(crate::sxs_payload::version_key(d)));
                         // abbreviated folder names collide (b..iagnostic.resources = Bluetooth- and
@@ -529,7 +665,7 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
                         olds.iter().find_map(|old| {
                             let raw = std::fs::read(man_dir.as_ref()?.join(format!("{old}.manifest"))).ok()?;
                             let oxml = crate::cbs::decode_manifest(&man_base, &raw).ok()?;
-                            if want.is_some() && id_name(&oxml) != want {
+                            if (want.is_some() && id_name(&oxml) != want) || non_sxs_of(&oxml) != non_sxs {
                                 return None;
                             }
                             crate::sxs_payload::manifest_projection(&oxml).ok().map(|m| (m.0, oxml, old.to_ascii_lowercase()))
@@ -569,7 +705,13 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
                             })
                         })
                         .collect();
-                    if !old_map.is_empty() && old_existing.is_empty() && old_installed {
+                    // (an enable session installs the predecessor itself: it is not projected yet but
+                    // will be, so the rule of an unprojected predecessor does not hold; NetFx3 x86
+                    // System.Data 10.0.27000.322 follows 10.0.26100.1 of the same session)
+                    // (nor for a predecessor the image has only staged: NetFx3 wcfcorecomp.resources
+                    // de-DE 26100.8457 follows the staged 26100.1, DISM projects ServiceModel.mfl)
+                    let old_new = enable_session && prev_proj.as_ref().is_some_and(|x| comp_set.contains(&x.0) || !base_installed.contains(&x.0));
+                    if !old_map.is_empty() && old_existing.is_empty() && old_installed && !old_new {
                         n_unprojected += 1;
                         unprojected.insert(c.clone());
                     } else {
@@ -633,6 +775,9 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
         });
         match res {
             Ok((files, proj, inf_names, boot_critical, copied, declared_dirs, own_name, prev_proj)) => {
+                if std::env::var("LEAN11_TRACE_COMP").is_ok_and(|t| c.contains(&t)) {
+                    log::info!("trace {c}: files={:?} proj={proj:?}", files.iter().map(|f| (&f.name, f.data.len())).collect::<Vec<_>>());
+                }
                 // (only when the component really is projected)
                 let really_projected = !proj.is_empty();
                 if really_projected {
@@ -757,10 +902,17 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
                             Some(format!("{d}/{rel}"))
                         })
                     };
+                    // (a version a newer one of its line supersedes in the same session is not
+                    // projected in the end: it keeps the compressed bytes, NetFx3 mscorlib 26100.1
+                    // *.nlp next to the installed 27000.370, f! 0x21, CF 0x200)
+                    let stays_projected = really_projected && !superseded_here();
                     match raw {
-                        Some(raw) if !(really_projected && raw.starts_with(b"DCS\x01")) => {
+                        Some(raw) if !(stays_projected && raw.starts_with(b"DCS\x01")) => {
                             stored_dcs = raw.starts_with(b"DCS\x01");
-                            if let Some(t) = link_to(&raw, &mut dir_cache) {
+                            // (the superseding version's compressed file is stored plain when it is
+                            // projected: a copy, no link)
+                            let keep_copy = stored_dcs && really_projected;
+                            if !keep_copy && let Some(t) = link_to(&raw, &mut dir_cache) {
                                 links_tsv.push_str(&format!("Windows/WinSxS/{c}/{rel}\tWindows/WinSxS/{t}\n"));
                                 if f.reverse.is_some() {
                                     let (d, file) = t.split_once('/').unwrap();
@@ -1191,6 +1343,11 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
                 if base_dropped.contains(&old.to_ascii_lowercase()) {
                     return false;
                 }
+                // (an enable session leaves a version the image has only staged compressed: NetFx3's
+                // WCF 26100.1 under the .NET rollup's 27000.396)
+                if enable_session && !base_installed.contains(&old.to_ascii_lowercase()) {
+                    return false;
+                }
                 let old_name = man_dir
                     .as_ref()
                     .and_then(|d| std::fs::read(d.join(format!("{old}.manifest"))).ok())
@@ -1208,6 +1365,9 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
         }
         // a superseded update's component that stays installed is touched by CBS as well: all its
         // compressed files are stored plain afterwards (80 netfx4 4.0.15920 components, KB5137006)
+        for c in &staged_installed {
+            decompress_component(bco, c, &mut decompressed)?;
+        }
         for c in &kept_superseded {
             decompress_component(bco, c, &mut decompressed)?;
             // (its CF loses 0x200 also without a compressed file here: "<component>/" marks it)
@@ -1377,15 +1537,32 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
                 continue;
             }
             let (identity, installed, ssu, prev) = planned[&k].clone();
-            let Some(mum) = mums.remove(&k).or_else(|| read_mum(&identity)) else { continue };
+            // (a package an enable session installs from the image: its manifest is the image's)
+            let image_mum = || -> Option<crate::cbs::Mum> {
+                if !enable_session {
+                    return None;
+                }
+                let p = lean11_wim::resolve_ci(root, &format!("Windows/servicing/Packages/{identity}.mum"))?;
+                crate::cbs::parse_mum(&String::from_utf8_lossy(&std::fs::read(p).ok()?)).ok()
+            };
+            let Some(mum) = mums.remove(&k).or_else(|| read_mum(&identity)).or_else(image_mum) else { continue };
+            let catalog = read_cat(&identity).or_else(|| {
+                lean11_wim::resolve_ci(root, &format!("Windows/servicing/Packages/{identity}.cat")).and_then(|p| std::fs::read(p).ok())
+            });
             let update_on = update_on.remove(&k).unwrap_or_default();
             let checkpoint = cp_pkgs.contains(&identity.to_ascii_lowercase());
             let superseded = superseded_new.contains(&k);
-            owner_pkgs.push(OwnerPkg { catalog: read_cat(&identity), identity, installed, ssu, prev, mum, update_on, checkpoint, superseded });
+            owner_pkgs.push(OwnerPkg { catalog, identity, installed, ssu, prev, mum, update_on, checkpoint, superseded });
         }
     }
     log::info!("{} owner packages", owner_pkgs.len());
-    let hive_report = write_components_hive(root, out, &comps, &deployments, &comp_files, &manifests, &ssu_manifests, &h, &backup_comps, &backup_losers, &owned, &decompressed, &really, &owner_pkgs, &gone)?;
+    // updates of image packages the session turns on (`package.update`, lower case)
+    let turned_on: std::collections::HashSet<String> = std::fs::read_to_string(plan.join(TURNED_ON))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.split_once('\t').map(|(p, u)| format!("{}.{}", p.trim(), u.trim()).to_ascii_lowercase()))
+        .collect();
+    let hive_report = write_components_hive(root, out, &comps, &deployments, &comp_files, &manifests, &ssu_manifests, &h, &backup_comps, &backup_losers, &owned, &decompressed, &really, &owner_pkgs, &gone, &turned_on, enable_session.then_some(&base_installed))?;
     log::info!("COMPONENTS: {hive_report}");
     // a component uninstalled without successor loses its settings manifest (DISM 24H2: x86
     // microsoft.grouppolicy.interop 26100.1 -> (null), its amd64 sibling moves to 26100.9818)
@@ -1435,7 +1612,7 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
         });
         from_xml.unwrap_or_else(|| update.payload_file().to_string())
     });
-    let sw_report = write_software_hive(root, out, &manifests, &ssu_manifests, &owner_pkgs, &gone, &lcu_name, cp_name.as_deref(), ssu_name.as_deref(), express_cab.as_deref(), update.is_raw())?;
+    let sw_report = write_software_hive(root, out, &manifests, &ssu_manifests, &owner_pkgs, &gone, &lcu_name, cp_name.as_deref(), ssu_name.as_deref(), express_cab.as_deref(), update.is_raw(), enable_session)?;
     log::info!("SOFTWARE: {sw_report}");
     let old_xml = |c: &str| -> Option<String> {
         let raw = std::fs::read(man_dir.as_ref()?.join(format!("{c}.manifest"))).ok()?;
@@ -1454,12 +1631,19 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
     if write_appx_early_start(out)? {
         log::info!("EarlyStartServices: AppxSvc added");
     }
+    let lodctr_report = write_legacy_counters(root, out, &manifests, &ssu_manifests, &csi_pos)?;
+    log::info!("legacy performance counters: {lodctr_report}");
     let perf_report = write_perf_counters(root, out, &manifests, &ssu_manifests, &old_xml, &csi_pos, &aiq)?;
     log::info!("performance counters: {perf_report}");
     let fw_report = write_firewall_rules(root, out, &manifests, &ssu_manifests, &old_xml)?;
     log::info!("firewall rules: {fw_report}");
     let http_report = write_http_urlacls(root, out, &manifests, &ssu_manifests, &old_xml)?;
     log::info!("HTTP URL ACLs: {http_report}");
+    // (the generic commands DISM leaves to the first boot, NetFx3: their effect, no pending.xml)
+    if enable_session {
+        let gc_report = crate::netfx_gc::write_generic_command_effects(root, out, &comps)?;
+        log::info!("generic commands: {gc_report}");
+    }
     // driver INF (lower case) -> (product, INF name as the component identity spells it):
     // `Product-onecore__dual_acpiaudiocompositor.inf` (long key names are abbreviated, the
     // manifest's identity is not)
@@ -1553,7 +1737,7 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
     log::info!("tasks: {task_report}");
     let ev_report = write_events(root, out, &manifests, &ssu_manifests, &old_xml)?;
     log::info!("events: {ev_report}");
-    let gac_report = write_gac(root, out, &manifests, &ssu_manifests, &old_xml, &csi_pos, &unprojected, &gac_gone)?;
+    let gac_report = write_gac(root, out, &manifests, &ssu_manifests, &old_xml, &csi_pos, &unprojected, &gac_gone, enable_session)?;
     log::info!("gac: {gac_report}");
     let appx_report = write_appx_updated(root, out)?;
     log::info!("appx: {appx_report}");
@@ -1573,7 +1757,13 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
     log::info!("secure boot: {sb_report}");
     let mirror_report = write_mirror_copies(root, out)?;
     log::info!("mirrors: {mirror_report}");
-    let smi_report = write_smi_schema(root, out, &comps, &really, &manifests, &ssu_manifests)?;
+    // (an enable session also installs components without payload: NetFx-mscorsvw's schema)
+    let smi_installed: std::collections::HashSet<String> = if enable_session {
+        component_changes(root, out)?.0.into_iter().map(|c| c.to_ascii_lowercase()).collect()
+    } else {
+        Default::default()
+    };
+    let smi_report = write_smi_schema(root, out, &comps, &really, &smi_installed, &manifests, &ssu_manifests)?;
     log::info!("smi: {smi_report}");
     // the servicing stack's own session (its CAB extracted next to the plan): the order its components
     // meet the advanced installers (Specialize.xml: x86 ServicingStack before amd64)
@@ -1600,7 +1790,7 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
     let emptied_report = write_emptied_dirs(root, out)?;
     log::info!("deletions: {emptied_report}");
     let fm_really: std::collections::HashSet<String> = really.union(&fm_dir_only).cloned().collect();
-    let fm_report = write_filemaps(root, out, &fm_changes, &fm_really, &fm_no_payload, &csi_pos, &csi_names)?;
+    let fm_report = write_filemaps(root, out, &fm_changes, &fm_really, &fm_no_payload, &csi_pos, &csi_names, enable_session)?;
     log::info!("filemaps: {fm_report}");
     let dtc_report = write_dtc_install_log(root, out)?;
     log::info!("dtc: {dtc_report}");
@@ -2150,6 +2340,7 @@ pub fn write_software_hive(
     ssu_name: Option<&str>,
     express_cab: Option<&str>,
     raw_cab: bool,
+    enable_session: bool,
 ) -> Result<String> {
     let src = lean11_wim::resolve_ci(root, "Windows/System32/config/SOFTWARE").ok_or_else(|| anyhow::anyhow!("image has no SOFTWARE hive"))?;
     let dst = out.join("Windows/System32/config/SOFTWARE");
@@ -2165,7 +2356,7 @@ pub fn write_software_hive(
         .filter_map(|k| k.strip_suffix(".manifest"))
         .find(|k| k.starts_with("amd64_microsoft-windows-servicingstack_") || k.starts_with("arm64_microsoft-windows-servicingstack_"))
         .map(str::to_string);
-    let packages = write_cbs_packages(root, &co, &mut sw, owner_pkgs, gone, lcu_name, cp_name, ssu_name, ssu_stack.as_deref(), express_cab, raw_cab)?;
+    let packages = write_cbs_packages(root, &co, &mut sw, owner_pkgs, gone, lcu_name, cp_name, ssu_name, ssu_stack.as_deref(), express_cab, raw_cab, enable_session)?;
     // installing packages drops CBS's applicability cache (27 entries in the WinRE image, none after DISM)
     if sw.key("Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\ApplicabilityEvaluationCache")?.is_some() {
         sw.delete_key("Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\ApplicabilityEvaluationCache")?;
@@ -2309,6 +2500,7 @@ pub fn write_cbs_packages(
     ssu_stack: Option<&str>,
     express_cab: Option<&str>,
     raw_cab: bool,
+    enable_session: bool,
 ) -> Result<String> {
     use lean11_hive::RegData;
     const CBS: &str = "Microsoft\\Windows\\CurrentVersion\\Component Based Servicing";
@@ -2351,9 +2543,20 @@ pub fn write_cbs_packages(
         format!("{:08X}-{:04X}-{:04X}-{:04X}-{:012X}", x >> 32, (x >> 16) & 0xffff, x & 0xffff, y >> 48, y & 0xffff_ffff_ffff)
     };
     let (mut n_new, mut n_owners, mut n_sup) = (0usize, 0usize, 0usize);
+    let mut n_staged_inst = 0usize;
     for (i, p) in owner_pkgs.iter().enumerate() {
         let key = pkg_key(&p.identity);
-        if existing.contains_key(&key) {
+        if let Some(name) = existing.get(&key) {
+            // a staged image package the session installs (enable session: the language satellites
+            // and .NET rollup children of NetFx3 the image had staged) becomes installed
+            let path = format!("{PK}\\{name}");
+            if enable_session && p.installed && sw.get(&path, "CurrentState")?.and_then(|d| d.as_dword()).is_some_and(|s| s < 0x70) {
+                sw.set(&path, "CurrentState", &RegData::dword(0x70))?;
+                sw.set(&path, "InstallTimeHigh", &RegData::dword((ft >> 32) as u32))?;
+                sw.set(&path, "InstallTimeLow", &RegData::dword(ft as u32))?;
+                sw.set(&path, "InstallUser", &RegData::sz("S-1-5-18"))?;
+                n_staged_inst += 1;
+            }
             continue;
         }
         let path = format!("{PK}\\{}", p.identity);
@@ -2769,6 +2972,28 @@ pub fn write_cbs_packages(
     if sw.get(CBS, "LCUReoffer")?.is_none() {
         sw.set(CBS, "LCUReoffer", &RegData::dword(0))?;
     }
+    // reoffer of the cumulative update: an enable session that installs packages from a source
+    // ("FOD install detected; evaluating reoffer", NetFx3) sets it, so Windows Update offers the
+    // LCU again for the feature's content; installing a cumulative update clears it ("Reoffer flag
+    // cleared", refnfx-b: NetFx3, then the LCU)
+    {
+        const TI: &str = "Microsoft\\Windows NT\\CurrentVersion\\Update\\TargetingInfo\\Installed\\Client.OS.rs2.amd64";
+        let fod = enable_session && owner_pkgs.iter().any(|p| !existing.contains_key(&pkg_key(&p.identity)));
+        let lcu = !enable_session && owner_pkgs.iter().any(|p| p.identity.to_ascii_lowercase().starts_with("package_for_rollupfix~"));
+        if fod {
+            sw.set(CBS, "LCUReoffer", &RegData::dword(1))?;
+            if sw.key(TI)?.is_some() {
+                sw.set(TI, "ReofferUpdate", &RegData::sz("1"))?;
+            }
+        } else if lcu {
+            if sw.get(CBS, "LCUReoffer")?.and_then(|d| d.as_dword()) == Some(1) {
+                sw.set(CBS, "LCUReoffer", &RegData::dword(0))?;
+            }
+            if let Some(node) = sw.key(TI)? {
+                sw.retain_values(node, |k, _| !k.eq_ignore_ascii_case("ReofferUpdate"))?;
+            }
+        }
+    }
     sw.set(&format!("{CBS}\\Notifications"), "LastModified_UTC", &RegData::sz(&now))?;
     // driver packages changed: the driver operation queue switches to the other one of its two
     // (`Current` 0 <-> 1, CbsCore rejects any other value: "Invalid driver operation current key
@@ -2804,7 +3029,7 @@ pub fn write_cbs_packages(
             sw.retain_values(node, |n, _| n.eq_ignore_ascii_case(ver))?;
         }
     }
-    Ok(format!("packages: {n_new} new, {n_owners} owner values, {n_sup} superseded"))
+    Ok(format!("packages: {n_new} new, {n_staged_inst} staged ones installed, {n_owners} owner values, {n_sup} superseded"))
 }
 
 /// The registry of the components the update installs and uninstalls (component manifests): the
@@ -2900,6 +3125,17 @@ pub fn write_manifest_registry(
     };
     let mut new_list: Vec<&String> = after.iter().filter(|(l, _)| !before.contains(*l)).map(|(_, c)| c).collect();
     new_list.sort_by_cached_key(|c| (!is_wow(c), family_of(c), version_of(c), c.to_ascii_lowercase()));
+    // highest version per family among the components that stay installed
+    let mut kept_max: std::collections::HashMap<String, Vec<u64>> = std::collections::HashMap::new();
+    for (l, c) in &after {
+        if before.contains(l) {
+            let v = version_of(c);
+            let e = kept_max.entry(family_of(c)).or_default();
+            if v > *e {
+                *e = v;
+            }
+        }
+    }
     // (the new driver packages' own registry, for DeclaredReg)
     let mut driver_writes: Vec<crate::sxs_payload::RegistryKeyWrite> = Vec::new();
     for c in new_list {
@@ -2907,7 +3143,14 @@ pub fn write_manifest_registry(
             if x.contains("dualModeDriver") {
                 driver_writes.extend(crate::sxs_payload::manifest_registry_with(&x, true)?);
             }
-            let ws = crate::sxs_payload::manifest_registry(&x)?;
+            let mut ws = crate::sxs_payload::manifest_registry(&x)?;
+            // a lower version line of a family whose higher version stays installed does not take
+            // over the service the higher one declares (NetFx3: netfx-wcf-tcpportsharing 3.0 next
+            // to 4.0, DISM keeps NetTcpPortSharing's v4.0.30319 ImagePath and gives the Winners
+            // line 3.0 no default)
+            if kept_max.get(&family_of(c)).is_some_and(|m| m.get(..2) > version_of(c).get(..2)) {
+                ws.retain(|w| !w.service_data);
+            }
             write_fam.extend(std::iter::repeat_n(family_of(c), ws.len()));
             writes.extend(ws);
             let p = svc_path(c);
@@ -3235,6 +3478,19 @@ pub fn write_manifest_registry(
         .chain(old_conflicts.iter().map(|(f, h, p, _)| (f.clone(), h.clone(), p.clone())))
         .chain(old_keys.iter().cloned())
         .collect();
+    // values several new components of different families declare differently (native and WOW64
+    // versions of one component writing a shared key)
+    let mut decl_all: std::collections::HashMap<(&str, String, String), Vec<(&str, &lean11_hive::RegData)>> = Default::default();
+    for (wi, w) in writes.iter().enumerate() {
+        for (n, d) in &w.values {
+            decl_all.entry((w.hive, w.path.to_ascii_lowercase(), n.to_ascii_lowercase())).or_default().push((write_fam[wi].as_str(), d));
+        }
+    }
+    let clashing: std::collections::HashSet<(&str, String, String)> = decl_all
+        .into_iter()
+        .filter(|(_, v)| v.iter().any(|(f, d)| v.iter().any(|(g, e)| f != g && d != e)))
+        .map(|(k, _)| k)
+        .collect();
     for (wi, w) in writes.iter().enumerate() {
         // an existing service whose key another component family starts to declare keeps the
         // values of its own changed <serviceData> (DISM 24H2/25H2 TermService ImagePath stays
@@ -3277,6 +3533,18 @@ pub fn write_manifest_registry(
             if co_owned && had_start && old_by_fam.contains_key(&vkey) {
                 n_same += 1;
                 continue;
+            }
+            // a colliding value follows a component's changed declaration only while the image still
+            // holds that component's replaced value (DISM 24H2 LCU 10248: Setup\WindowsFeatures\
+            // WindowsMediaVersion stays at wow64 mediaplayer-core 8972 -> 10068, the amd64 9278 ->
+            // 10248 is not written because the value was not 9278)
+            if clashing.contains(&(w.hive, w.path.to_ascii_lowercase(), n.to_ascii_lowercase())) {
+                if let Some(o) = old_by_fam.get(&vkey) {
+                    if h.get(&path, n)?.as_ref() != Some(o) {
+                        n_same += 1;
+                        continue;
+                    }
+                }
             }
             // an existing service: its start type and
             // dependencies follow a changed declaration only while the image still has the replaced
@@ -3841,6 +4109,75 @@ pub fn csi_key_prefix(id: &crate::csi::Identity) -> Option<String> {
 /// CBS exec order from the old and new package trees -> CSI ops grouped by top-level component ->
 /// per op the compositional closure (BFS over manifest dependencies) -> families table.
 /// Key = `csi::family_hash` of the component identity.
+/// The exec order of an enable-feature session (`DISM /Enable-Feature`): the image package updates
+/// the plan turned on (`turned_on`, lines `package\tupdate`, lower case) join the walk of the
+/// feature's tree. DISM (NetFx3 on 24H2, dism-nfx-a.log): the neutral image package's update first
+/// (NetFx3-OC Shared-WCF-Deployment), then the feature's tree (NetFx3-FOD, NetFx2-OC, Presentation),
+/// then the language packages of those, then the updates the WatchList turned on (.NET rollup).
+/// Only updates with components or drivers (`tlc`) are exec lines; `root_lines` are the feature
+/// package's own component updates (from the cab), they follow the neutral image lines.
+fn enable_exec_order(
+    exec: Vec<crate::csi::ExecLine>,
+    turned_on: &str,
+    tlc: &std::collections::HashMap<(String, String), Vec<crate::csi::Identity>>,
+    root_lines: &[(String, String)],
+) -> Vec<crate::csi::ExecLine> {
+    use crate::csi::{ExecLine, OpKind};
+    // (of keys that differ only in case the smallest spelling wins, not the hash order)
+    let mut keys: Vec<&(String, String)> = tlc.keys().collect();
+    keys.sort();
+    let mut by_lc: std::collections::HashMap<(String, String), &(String, String)> = Default::default();
+    for k in keys {
+        by_lc.entry((k.0.to_ascii_lowercase(), k.1.to_ascii_lowercase())).or_insert(k);
+    }
+    let field = |p: &str, i: usize| p.split('~').nth(i).unwrap_or_default().to_ascii_lowercase();
+    let have: std::collections::HashSet<(String, String)> =
+        exec.iter().map(|l| (l.package.to_ascii_lowercase(), l.update.to_ascii_lowercase())).collect();
+    let mut lines: Vec<&(String, String)> = Vec::new();
+    for l in turned_on.lines() {
+        let mut f = l.trim().split('\t');
+        let (Some(p), Some(u)) = (f.next(), f.next()) else { continue };
+        let k = (p.to_ascii_lowercase(), u.to_ascii_lowercase());
+        if have.contains(&k) {
+            continue;
+        }
+        if let Some(real) = by_lc.get(&k)
+            && tlc.get(*real).is_some_and(|v| !v.is_empty())
+            && !lines.contains(real)
+        {
+            lines.push(real);
+        }
+    }
+    let line = |k: &(String, String)| ExecLine { kind: OpKind::Install, package: k.0.clone(), update: k.1.clone() };
+    // (the feature's packages: those of the walk and the neutral turned-on ones, by name)
+    let mut out: Vec<ExecLine> = lines.iter().filter(|k| field(&k.0, 3).is_empty() && field(&k.0, 0).starts_with("microsoft-windows-")).map(|k| line(k)).collect();
+    // (a root line that is a turned-on line or in the walk already stays where it is: one exec line
+    // per update, else its families would get a second, later change-list position)
+    let mut have_out: std::collections::HashSet<(String, String)> =
+        out.iter().chain(exec.iter()).map(|l| (l.package.to_ascii_lowercase(), l.update.to_ascii_lowercase())).collect();
+    for k in root_lines {
+        if have_out.insert((k.0.to_ascii_lowercase(), k.1.to_ascii_lowercase())) {
+            out.push(line(k));
+        }
+    }
+    let feature_names: Vec<String> = out.iter().chain(exec.iter()).map(|l| field(&l.package, 0)).collect();
+    out.extend(exec);
+    let mut rest: Vec<&(String, String)> = lines.iter().copied().filter(|k| !(field(&k.0, 3).is_empty() && field(&k.0, 0).starts_with("microsoft-windows-"))).collect();
+    // language packages of the feature's packages, in the order of their neutral package
+    let mut seen = std::collections::HashSet::new();
+    for n in &feature_names {
+        if !seen.insert(n.clone()) {
+            continue;
+        }
+        let (lang, other): (Vec<_>, Vec<_>) = rest.into_iter().partition(|k| !field(&k.0, 3).is_empty() && field(&k.0, 0) == *n);
+        out.extend(lang.into_iter().map(line));
+        rest = other;
+    }
+    // (without these lines the ".resources" records of Reference Assemblies\...\v3.5\de keep the wrong owner)
+    out.extend(rest.into_iter().map(line));
+    out
+}
+
 pub fn csi_family_positions(
     root: &std::path::Path,
     plan: &std::path::Path,
@@ -3947,7 +4284,21 @@ pub fn csi_family_positions(
         .filter(|r| new.contains_key(r))
         .into_iter()
         .collect();
-    let exec = csi::exec_order_with(&old, &new, &states, &update_states, &pre_roots, &|p| installed.contains(p), &|p| planned.contains(p));
+    let mut exec = csi::exec_order_with(&old, &new, &states, &update_states, &pre_roots, &|p| installed.contains(p), &|p| planned.contains(p));
+    if plan.join(ENABLED_FEATURES).is_file() {
+        // (the feature package of the cab itself (NetFx3-OnDemand, update NetFx3-FOD): its component
+        // updates are not reached by the walk from its children; packages the image has installed
+        // already (NetFx-Shared-Misc ...) have none: "Plan: current Installed")
+        let walked: std::collections::HashSet<(String, String)> = exec.iter().map(|l| (l.package.clone(), l.update.clone())).collect();
+        let mut roots: Vec<String> = new.keys().filter(|k| *k != "update" && installed.contains(k.as_str()) && states.get(k.as_str()) != Some(&0x70) && k.split('~').nth(3).is_some_and(str::is_empty)).cloned().collect();
+        roots.sort();
+        let root_lines: Vec<(String, String)> = roots
+            .iter()
+            .flat_map(|k| new[k].updates.iter().map(move |(u, _, _)| (k.clone(), u.clone())))
+            .filter(|k| !walked.contains(k) && new_tlc.get(k).is_some_and(|v| !v.is_empty()))
+            .collect();
+        exec = enable_exec_order(exec, &read_opt(&plan.join(TURNED_ON))?.unwrap_or_default(), &old_tlc, &root_lines);
+    }
     let ops = csi::csi_ops(&exec, &|l| {
         let k = (l.package.clone(), l.update.clone());
         let (first, second) = if l.kind == OpKind::Uninstall { (&old_tlc, &new_tlc) } else { (&new_tlc, &old_tlc) };
@@ -4065,6 +4416,16 @@ pub fn csi_family_positions(
     let mut names: HashMap<String, String> = HashMap::new();
     for f in &fams {
         names.entry(f.name.to_ascii_lowercase()).or_insert_with(|| f.name.clone());
+    }
+    // (the same for the culture, key "culture:<lower case>"; verified for the enable session only:
+    // NetFx3 on 24H2, Reference Assemblies\Microsoft\Framework\v3.5\de gets de-DE as the
+    // NetFx3 deployment language pack spells it, the de-de resources manifests do not)
+    if plan.join(ENABLED_FEATURES).is_file() {
+        for f in &fams {
+            if let Some(c) = &f.culture {
+                names.entry(format!("culture:{}", c.to_ascii_lowercase())).or_insert_with(|| c.clone());
+            }
+        }
     }
     Ok((fams.iter().enumerate().map(|(i, f)| (csi::family_hash(f), i)).collect(), names))
 }
@@ -4265,6 +4626,25 @@ pub fn csi_position(pos: &std::collections::HashMap<u64, usize>, xml: &str) -> u
     csi_identity(xml).and_then(|i| pos.get(&crate::csi::family_hash(&i)).copied()).unwrap_or(usize::MAX)
 }
 
+/// The files of a component folder: the output's, plus the image's it did not write (an enable
+/// session installs components the image has staged, their files stay in the image).
+fn component_files(root: &std::path::Path, out: &std::path::Path, c: &str) -> Vec<(String, std::path::PathBuf)> {
+    let mut files: Vec<(String, std::path::PathBuf)> = Vec::new();
+    let mut dirs = vec![out.join("Windows/WinSxS").join(c)];
+    if let Some(d) = lean11_wim::resolve_ci(root, &format!("Windows/WinSxS/{c}")) {
+        dirs.push(d);
+    }
+    for d in dirs {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if e.path().is_file() && !files.iter().any(|(m, _)| m.eq_ignore_ascii_case(&n)) {
+                files.push((n, e.path()));
+            }
+        }
+    }
+    files
+}
+
 pub fn write_gac(
     root: &std::path::Path,
     out: &std::path::Path,
@@ -4274,6 +4654,7 @@ pub fn write_gac(
     csi_pos: &std::collections::HashMap<u64, usize>,
     unprojected: &std::collections::HashSet<String>,
     gac_gone: &std::collections::HashSet<String>,
+    enable_session: bool,
 ) -> Result<String> {
     use lean11_hive::RegData;
     const NQ: &str = "Microsoft\\.NETFramework\\NGenQueue";
@@ -4288,8 +4669,16 @@ pub fn write_gac(
             removed.push(c.clone());
         }
     }
-    // component folders of the image (lower case)
-    let sxs_dirs: Vec<String> = names_in(root, "Windows/WinSxS").into_iter().map(|n| n.to_ascii_lowercase()).collect();
+    // component folders of the image (lower case); an enable session counts installed ones only (a
+    // staged previous version is none: NetFx3's System.ServiceModel 10.0.27000.396 over the staged
+    // 10.0.26100.1 goes into the GAC)
+    let mut sxs_dirs: Vec<String> = names_in(root, "Windows/WinSxS").into_iter().map(|n| n.to_ascii_lowercase()).collect();
+    if enable_session
+        && let Some(p) = lean11_wim::resolve_ci(root, "Windows/System32/config/COMPONENTS")
+    {
+        let inst: std::collections::HashSet<String> = installed_components(&lean11_hive::Hive::open(&p, false)?)?.into_keys().map(|k| k.to_ascii_lowercase()).collect();
+        sxs_dirs.retain(|d| inst.contains(d));
+    }
     let new_xml = |c: &str| -> Option<String> {
         let key = format!("{c}.manifest");
         manifests.get(&key).and_then(|p| std::fs::read_to_string(p).ok()).or_else(|| ssu_manifests.get(&key).cloned())
@@ -4334,22 +4723,36 @@ pub fn write_gac(
             // of the .NET CU while .NET 3.5 is not installed)
             // like the projection: a family whose installed previous version has no GAC folder stays
             // out of the GAC (System.IdentityModel 3.0 while .NET 3.5 is off); a new family goes in
-            let prev_installed = crate::sxs_payload::component_family(c)
-                .is_some_and(|(fam, _)| sxs_dirs.iter().any(|d| d != c && crate::sxs_payload::component_family(d).is_some_and(|(f, _)| f == fam)));
+            // (a previous version of the same version line only: CBS keeps winners per major.minor,
+            // the CLR 4 mscorlib 4.0.15920.121 is no previous version of the CLR 2 10.0.27000.370
+            // NetFx3 installs from staged; nor is the component itself, staged in the image)
+            let line = |v: &str| v.split('.').take(2).collect::<Vec<_>>().join(".");
+            let prev_installed = crate::sxs_payload::component_family(c).is_some_and(|(fam, ver)| {
+                sxs_dirs.iter().any(|d| {
+                    !d.eq_ignore_ascii_case(c) && crate::sxs_payload::component_family(d).is_some_and(|(f, v)| f == fam && line(&v) == line(&ver))
+                })
+            });
             let gac_name_dir = a.gac_dir().rsplit_once('/').map(|x| x.0.to_string()).unwrap_or_default();
             let prev_in_gac = lean11_wim::resolve_ci(root, &gac_name_dir).is_some();
             if a.in_gac && !unprojected.contains(c) && (!prev_installed || prev_in_gac) {
                 gac_in.push(a.clone());
             }
             if a.in_gac && a.file_copy && !unprojected.contains(c) && (!prev_installed || prev_in_gac) {
-                let src = out.join("Windows/WinSxS").join(c);
                 let dst = out.join(a.gac_dir());
-                for e in std::fs::read_dir(&src).into_iter().flatten().flatten() {
-                    if e.path().is_file() {
+                for (n, path) in component_files(root, out, c) {
+                    {
+                        let raw = std::fs::read(&path)?;
+                        // (a delta in the store is no GAC copy)
+                        if crate::sxs_payload::sxs_delta(&raw).is_ok() {
+                            log::warn!("gac: {c}/{n} is a delta in the store, not copied");
+                            continue;
+                        }
+                        // (a file the image keeps DCS-compressed in the store goes in plain: the staged
+                        // mscorlib 10.0.27000.370 NetFx3 installs)
+                        let plain = lean11_cab::sxs::plain(&raw).with_context(|| format!("decompressing {c}/{n}"))?;
                         std::fs::create_dir_all(&dst)?;
-                        std::fs::copy(e.path(), dst.join(e.file_name()))?;
+                        std::fs::write(dst.join(&n), &plain)?;
                         // (a hard link of the WinSxS file in the image)
-                        let n = e.file_name().to_string_lossy().into_owned();
                         gac_links.push_str(&format!("{}/{n}\tWindows/WinSxS/{c}/{n}\n", a.gac_dir().trim_end_matches('/')));
                         n_files += 1;
                     }
@@ -4359,16 +4762,18 @@ pub fn write_gac(
             // native images like NetFx4-clr_dll, nor the CLR 2 Microsoft.VisualC while .NET 3.5 is off)
             // (nor one whose GAC files stay byte-identical: Microsoft.VisualC 10.0 of KB5137006)
             let unchanged = {
-                let src = out.join("Windows/WinSxS").join(c);
                 let gac = lean11_wim::resolve_ci(root, a.gac_dir().trim_end_matches('/'));
-                let files: Vec<std::path::PathBuf> = std::fs::read_dir(&src).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+                let files: Vec<std::path::PathBuf> = component_files(root, out, c).into_iter().map(|(_, p)| p).collect();
                 !files.is_empty()
                     && gac.is_some_and(|g| {
                         // (same file set: no file removed from the GAC folder either)
                         std::fs::read_dir(&g).map(|d| d.flatten().filter(|e| e.path().is_file()).count()).unwrap_or(0) == files.len()
                             && files.iter().all(|f| {
                             let n = f.file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
-                            lean11_wim::resolve_ci(&g, &n).and_then(|o| std::fs::read(o).ok()).is_some_and(|o| std::fs::read(f).ok().is_some_and(|x| x == o))
+                            // (the store file may be DCS-compressed, the GAC copy is plain)
+                            lean11_wim::resolve_ci(&g, &n)
+                                .and_then(|o| std::fs::read(o).ok())
+                                .is_some_and(|o| std::fs::read(f).ok().is_some_and(|x| lean11_cab::sxs::plain(&x).is_ok_and(|x| *x == *o)))
                         })
                     })
             };
@@ -5340,6 +5745,151 @@ pub fn write_http_urlacls(
     Ok(format!("{n_set} written, {n_del} removed"))
 }
 
+/// CSI's queued lodctr of legacy counter INIs (`<file ...><lodctr/></file>`, NetFx3's WCF/WWF 3.0
+/// drivers): per newly installed component in change-list order, per file in manifest order, the
+/// INI (a `_D.ini` names the real one with `[info] file=`, next to it or one folder up) registers
+/// its driver unless the driver's Performance key already has a First Counter (the 0407 INIs of
+/// a driver already loaded through its 0000 INI change nothing). A driver takes the indexes from
+/// Perflib's Last Counter + 2 (crate::perfctr::legacy_driver); its Performance key gets First /
+/// Last Counter and Help, Object List (stack 26100.9441 and later), PerfIniFile (the INI's file name) and InstallType 1; its
+/// strings are appended to the image's perfcLLL/perfhLLL.dat. DISM does this offline (refnfx-a:
+/// 14912..15149 for the six drivers, 4 files byte-equal).
+pub fn write_legacy_counters(
+    root: &std::path::Path,
+    out: &std::path::Path,
+    manifests: &std::collections::HashMap<String, std::path::PathBuf>,
+    ssu_manifests: &std::collections::HashMap<String, String>,
+    csi_pos: &std::collections::HashMap<u64, usize>,
+) -> Result<String> {
+    use lean11_hive::RegData;
+    const PL: &str = "Microsoft\\Windows NT\\CurrentVersion\\Perflib";
+    let (added, _) = component_changes(root, out)?;
+    // the image's servicing stack decides whether the Performance key gets an Object List: the
+    // 26H2 stack (10.0.26100.9441) writes it, the 25H2 one (10.0.26100.5074) does not (refnfx 25H2
+    // vs 26H2, same NetFx3 cab). The cut-off between the two is not known, 9441 is the lowest seen.
+    let stack_rev = lean11_wim::resolve_ci(root, "Windows/System32/config/COMPONENTS")
+        .map(|p| lean11_hive::Hive::open(&p, false))
+        .transpose()?
+        .and_then(|co| co.get("ServicingStackVersions", "LastWCPVersionToAccessStore").ok().flatten())
+        .and_then(|d| d.as_string())
+        .and_then(|v| {
+            let parts: Vec<u32> = v.trim_end_matches('\0').split(' ').next()?.split('.').map(|x| x.parse().ok()).collect::<Option<_>>()?;
+            (parts.len() == 4).then(|| (parts[2], parts[3]))
+        });
+    // only measured on 26100 stacks; other builds keep writing it
+    let object_list = stack_rev.is_none_or(|(build, rev)| build != 26100 || rev >= 9441);
+    // (component's change-list position, file order, image path of the INI)
+    let mut inis: Vec<((usize, usize), String)> = Vec::new();
+    for c in &added {
+        let key = format!("{c}.manifest");
+        let Some(x) = manifests.get(&key).and_then(|p| std::fs::read_to_string(p).ok()).or_else(|| ssu_manifests.get(&key).cloned()) else { continue };
+        if !x.contains("lodctr") {
+            continue;
+        }
+        let Ok(doc) = roxmltree::Document::parse(&x) else { continue };
+        let wow64 = c.to_ascii_lowercase().starts_with("wow64_");
+        let at = csi_position(csi_pos, &x);
+        for (i, f) in doc.descendants().filter(|n| n.has_tag_name("file") && n.children().any(|ch| ch.has_tag_name("lodctr"))).enumerate() {
+            let (Some(name), Some(dest)) = (f.attribute("name"), f.attribute("destinationPath")) else { continue };
+            let Some(dir) = crate::cbs::map_destination(dest, wow64) else { continue };
+            inis.push(((at, i), if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") }));
+        }
+    }
+    if inis.is_empty() {
+        return Ok("none queued".into());
+    }
+    inis.sort();
+    let find = |rel: &str| lean11_wim::resolve_ci(out, rel).or_else(|| lean11_wim::resolve_ci(root, rel));
+    let sys_path = out.join("Windows/System32/config/SYSTEM");
+    let sw_path = out.join("Windows/System32/config/SOFTWARE");
+    if !sys_path.is_file() || !sw_path.is_file() {
+        return Ok("no SYSTEM/SOFTWARE in the output".into());
+    }
+    let mut sys = lean11_hive::Hive::open(&sys_path, true)?;
+    let mut sw = lean11_hive::Hive::open(&sw_path, true)?;
+    let Some(mut last) = sw.get(PL, "Last Counter")?.and_then(|d| d.as_dword()) else { return Ok("no Perflib".into()) };
+    let ccs = format!("ControlSet{:03}", sys.get("Select", "Current")?.and_then(|d| d.as_dword()).unwrap_or(1));
+    // perf string files by image path: (current content, changed)
+    let mut files: std::collections::BTreeMap<String, Vec<u8>> = Default::default();
+    let (mut n_reg, mut n_skip) = (0usize, 0usize);
+    for (_, rel) in &inis {
+        let Some(p) = find(rel) else {
+            log::warn!("lodctr: {rel} not found");
+            continue;
+        };
+        let (dir, file_name) = rel.rsplit_once('/').unwrap_or(("", rel.as_str()));
+        let mut ini_dir = dir.to_string();
+        let mut ini = crate::perfctr::ini_text(&std::fs::read(&p)?);
+        let redirect = crate::perfctr::ini_sections(&ini).get("info").and_then(|v| v.iter().find(|(k, _)| k.eq_ignore_ascii_case("file")).map(|(_, v)| v.clone()));
+        if let Some(real) = redirect {
+            let parent = dir.rsplit_once('/').map_or("", |x| x.0).to_string();
+            let Some((d, q)) = [dir.to_string(), parent].into_iter().find_map(|d| find(&format!("{d}/{real}")).map(|q| (d, q))) else {
+                log::warn!("lodctr: {rel} names {real}, not found");
+                continue;
+            };
+            ini_dir = d;
+            ini = crate::perfctr::ini_text(&std::fs::read(&q)?);
+        }
+        let symfile = crate::perfctr::ini_sections(&ini).get("info").and_then(|v| v.iter().find(|(k, _)| k.eq_ignore_ascii_case("symbolfile")).map(|(_, v)| v.clone()));
+        let symbols = match symfile.and_then(|s| find(&format!("{ini_dir}/{s}"))) {
+            Some(q) => crate::perfctr::ini_text(&std::fs::read(&q)?),
+            None => {
+                log::warn!("lodctr: {rel} without symbol file");
+                continue;
+            }
+        };
+        let base = last.checked_add(2).ok_or_else(|| anyhow::anyhow!("Perflib counter ids overflow"))?;
+        let Some(d) = crate::perfctr::legacy_driver(&ini, &symbols, base) else { continue };
+        let svc = format!("{ccs}\\Services\\{}", d.name);
+        if sys.key(&svc)?.is_none() {
+            log::warn!("lodctr: {rel}: no service {}", d.name);
+            continue;
+        }
+        let pk = format!("{svc}\\Performance");
+        if sys.get(&pk, "First Counter")?.is_some() {
+            n_skip += 1;
+            continue;
+        }
+        sys.create_key(&pk)?;
+        sys.set(&pk, "First Counter", &RegData::dword(base))?;
+        sys.set(&pk, "First Help", &RegData::dword(base + 1))?;
+        sys.set(&pk, "Last Counter", &RegData::dword(d.last))?;
+        sys.set(&pk, "Last Help", &RegData::dword(d.last.saturating_add(1)))?;
+        if object_list {
+            sys.set(&pk, "Object List", &RegData::sz(&d.objects.iter().map(u32::to_string).collect::<Vec<_>>().join(" ")))?;
+        }
+        sys.set(&pk, "PerfIniFile", &RegData::sz(file_name))?;
+        sys.set(&pk, "InstallType", &RegData::dword(1))?;
+        for (lang, (names, helps)) in &d.strings {
+            for (kind, add) in [("c", names), ("h", helps)] {
+                let frel = format!("Windows/System32/perf{kind}{}.dat", lang.to_ascii_lowercase());
+                if !files.contains_key(&frel) {
+                    let Some(q) = find(&frel) else { continue };
+                    files.insert(frel.clone(), std::fs::read(&q)?);
+                }
+                let cur = files.get_mut(&frel).expect("loaded");
+                *cur = crate::perfctr::append_perf_strings(cur, add);
+            }
+        }
+        last = d.last;
+        n_reg += 1;
+    }
+    for (frel, data) in &files {
+        // (the image's spelling of the file name)
+        let name = find(frel).and_then(|q| q.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_else(|| frel.rsplit('/').next().unwrap_or(frel).to_string());
+        let dst = out.join("Windows/System32").join(name);
+        std::fs::create_dir_all(dst.parent().expect("parent"))?;
+        std::fs::write(&dst, data)?;
+    }
+    if n_reg > 0 {
+        sw.set(PL, "Last Counter", &RegData::dword(last))?;
+        sw.set(PL, "Last Help", &RegData::dword(last.saturating_add(1)))?;
+        sw.commit()?;
+        sys.commit()?;
+    }
+    Ok(format!("{n_reg} drivers registered, {n_skip} already loaded, {} string files, last counter {last}", files.len()))
+}
+
 /// The Counters advanced installer (lodctr /m): every installed component whose `<counters>`
 /// changed against the version it replaces (or that has none) registers its providers again, in
 /// the session's install order (CSI change list), each counter set taking the next index range
@@ -5450,6 +6000,7 @@ pub fn write_smi_schema(
     out: &std::path::Path,
     comps: &[String],
     really: &std::collections::HashSet<String>,
+    installed: &std::collections::HashSet<String>,
     manifests: &std::collections::HashMap<String, std::path::PathBuf>,
     ssu_manifests: &std::collections::HashMap<String, String>,
 ) -> Result<String> {
@@ -5484,7 +6035,7 @@ pub fn write_smi_schema(
         if old.as_deref().is_some_and(|o| o.eq_ignore_ascii_case(&name)) {
             continue;
         }
-        if old.is_none() && !really.contains(c) {
+        if old.is_none() && !really.contains(c) && !installed.contains(&c.to_ascii_lowercase()) {
             continue;
         }
         let (sd_names, multi_desc) = match &old {
@@ -6121,7 +6672,11 @@ pub fn apply_dot_records(
                     let known = map.files.iter().flat_map(|r| r.identity.iter()).find(|a| a.2.eq_ignore_ascii_case(v)).map(|a| a.2.clone());
                     // (else the session's spelling of the name: Microsoft.PackageManagement.Resources
                     // de-DE 8115, its manifest spells .resources)
-                    let session = || if k == "Name" { csi_names.get(&v.to_ascii_lowercase()).cloned() } else { None };
+                    let session = || match k.as_str() {
+                        "Name" => csi_names.get(&v.to_ascii_lowercase()).cloned(),
+                        "Culture" => csi_names.get(&format!("culture:{}", v.to_ascii_lowercase())).cloned(),
+                        _ => None,
+                    };
                     (ns.clone(), k.clone(), known.or_else(session).unwrap_or_else(|| v.clone()))
                 })
                 .collect()
@@ -6194,6 +6749,7 @@ pub fn write_filemaps(
     no_payload: &std::collections::HashSet<String>,
     csi_pos: &std::collections::HashMap<u64, usize>,
     csi_names: &std::collections::HashMap<String, String>,
+    keep_unchanged: bool,
 ) -> Result<String> {
     use crate::filemaps::{FileMap, FileRecord, Flavor};
     // (analysis) spelling of each map's directory per writing component: map, component, change-list position, dir
@@ -6289,6 +6845,9 @@ pub fn write_filemaps(
         maps.insert(f.clone(), (m, true));
     }
     let mut touched: std::collections::BTreeSet<String> = Default::default();
+    // maps a manifest of the session names (new or old version); the others are only reached
+    // through a family's records
+    let mut named: std::collections::HashSet<String> = Default::default();
     // owners leaving the store without successor (their records go later): their records do not
     // block a new record of the same name (Client.CBS VisualAssistExe links of UserExperience-AOT)
     let removed_keys: std::collections::HashSet<String> = component_changes(root, out)?.1.iter().map(|c| c.to_ascii_lowercase()).collect();
@@ -6339,6 +6898,7 @@ pub fn write_filemaps(
                 continue;
             }
             let f = load(&mut maps, &existing, dir)?;
+            named.insert(f.clone());
             path_log.push_str(&format!("{f}\t{c}\t{}\t{dir}\n", csi_rank));
             let slot = per_map.entry(f.clone()).or_default();
             if name == "." {
@@ -6356,6 +6916,7 @@ pub fn write_filemaps(
                     continue;
                 }
                 let f = load(&mut maps, &existing, dir)?;
+                named.insert(f.clone());
                 per_map.entry(f).or_default();
             }
         }
@@ -6375,7 +6936,11 @@ pub fn write_filemaps(
                     let own = map.files.iter().filter(|r| family(&r.identity) == new_family).flat_map(|r| r.identity.iter()).find(|a| a.2.eq_ignore_ascii_case(v));
                     let known = own.or_else(|| map.files.iter().flat_map(|r| r.identity.iter()).find(|a| a.2.eq_ignore_ascii_case(v))).map(|a| a.2.clone());
                     // (a value the map does not have: the session's spelling of the name)
-                    let session = || if k == "Name" { csi_names.get(&v.to_ascii_lowercase()).cloned() } else { None };
+                    let session = || match k.as_str() {
+                        "Name" => csi_names.get(&v.to_ascii_lowercase()).cloned(),
+                        "Culture" => csi_names.get(&format!("culture:{}", v.to_ascii_lowercase())).cloned(),
+                        _ => None,
+                    };
                     (ns.clone(), k.clone(), known.or_else(session).unwrap_or_else(|| v.clone()))
                 })
                 .collect();
@@ -6511,6 +7076,7 @@ pub fn write_filemaps(
     for (f, (map, existed)) in maps.iter() {
         if *existed && (map.scope == 1 || !map.path.is_empty()) && path_case.contains_key(&map.path.to_lowercase()) {
             touched.insert(f.clone());
+            named.insert(f.clone());
         }
     }
     // components that leave the store without a successor take their records along
@@ -6697,6 +7263,19 @@ pub fn write_filemaps(
             map_owned.files.retain(|r| r.name != "." || !extra_dots.contains(&&r.identity));
         }
         let map = &map_owned;
+        // (enable session: an existing map no manifest names whose records did not change stays as it
+        // is; DISM leaves Microsoft.NET\Framework*\v4.0.30319 alone when NetFx3 is enabled, rewriting
+        // would only reorder the records)
+        if keep_unchanged && *existed && !named.contains(&f) && !map.files.is_empty() && !dir_gone(&map_dir(map)) {
+            let key = |r: &FileRecord| (r.name.to_ascii_lowercase(), r.identity.clone(), r.flags);
+            let mut a: Vec<_> = map.files.iter().map(key).collect();
+            let mut b: Vec<_> = base.iter().map(key).collect();
+            a.sort();
+            b.sort();
+            if a == b {
+                continue;
+            }
+        }
         let real = existing.get(&f).and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
         if map.files.is_empty() || dir_gone(&map_dir(map)) {
             if let Some(r) = real {
@@ -6909,16 +7488,33 @@ pub fn write_migration_xml(
     let (added, removed) = component_changes(root, out)?;
     let removed: std::collections::HashSet<String> = removed.iter().map(|c| format!("{c}.manifest").to_ascii_lowercase()).collect();
     // (the previous servicing stack is not in the removed list but leaves too: an entry whose
-    // family gets a new version is replaced)
-    let family = |c: &str| -> String {
+    // family gets a higher version is replaced; a lower line added next to it, e.g. NetFx3's
+    // netfx-wcf-tcpportsharing 3.0 next to 4.0, leaves it alone)
+    let family_ver = |c: &str| -> (String, Vec<u64>) {
         let l = c.trim_end_matches(".manifest").to_ascii_lowercase();
         let parts: Vec<&str> = l.rsplitn(4, '_').collect();
-        if parts.len() == 4 { format!("{}_{}", parts[3], parts[1]) } else { l }
+        if parts.len() == 4 {
+            let v = parts[2].split('.').map(|x| x.parse().unwrap_or(0)).collect();
+            (format!("{}_{}", parts[3], parts[1]), v)
+        } else {
+            (l, Vec::new())
+        }
     };
-    let new_families: std::collections::HashSet<String> = added.iter().map(|c| family(c)).collect();
+    let mut new_families: std::collections::HashMap<String, Vec<u64>> = std::collections::HashMap::new();
+    for c in &added {
+        let (f, v) = family_ver(c);
+        let e = new_families.entry(f).or_default();
+        if v > *e {
+            *e = v;
+        }
+    }
+    let replaced = |f: &str| {
+        let (fam, v) = family_ver(f);
+        new_families.get(&fam).is_some_and(|nv| *nv > v)
+    };
     let mut files: Vec<String> = old
         .iter()
-        .filter(|f| !removed.contains(&f.to_ascii_lowercase()) && !new_families.contains(&family(f)))
+        .filter(|f| !removed.contains(&f.to_ascii_lowercase()) && !replaced(f))
         .cloned()
         .collect();
     let kept = files.len();
@@ -7156,6 +7752,7 @@ pub fn write_autorecover_mofs(
     }
     // (the MOF installer's order: mofd's DetermineInstallOrder, wmi::order)
     let add: Vec<String> = crate::wmi::order::install_order(&queued).into_iter().map(|i| crate::sxs_payload::autorecover_mof_path(&queued[i].raw)).collect();
+    log::info!("MOF queue: {}", add.join(" | "));
     if add.is_empty() {
         return Ok("no MOFs to compile".into());
     }
@@ -10110,8 +10707,8 @@ fn manifest_names_files(xml: &str) -> bool {
 /// CF of a new component key (COMPONENTS\\DerivedData\\Components): 0x0c deployment, 0x40 the
 /// manifest names files but the store holds no payload (staged checkpoint versions of a combined
 /// session; without it DISM /ScanHealth reports "CSI Payload Corrupt"), 0x100 backed up
-/// (WinSxS\\Backup), 0x200 payload stored compressed, 0x80 stored plain where the previous version
-/// was compressed.
+/// (WinSxS\\Backup), 0x200 payload stored compressed, 0x80 installed with writeable files
+/// (`writeableType`, projected as copies).
 fn component_cf(deployment: bool, payload_absent: bool, backup: bool, compressed: bool, decompressed: bool) -> u32 {
     (if deployment { 0x0c } else { 0 })
         | (if payload_absent { 0x40 } else { 0 })
@@ -10346,7 +10943,9 @@ pub fn write_isolated_sxs(
 /// `SideBySide\Winners\<family>\<major.minor>`: one value `<version>` (binary 01) per installed
 /// version (a component some deployment with an installed owner `i!` reaches), the default value the
 /// winner: the highest version, except a stale default (naming no installed version) stays; a family
-/// key gets its major.minor as default when it is created; a subkey without versions keeps no default
+/// key gets as default, when it is created, the highest major.minor with an installed
+/// versionScope=nonSxS member (none for SxS-only families, 456 of 969 NetFx3 families);
+/// a line created below an existing family's higher default line gets no default; a subkey without versions keeps no default
 /// (and the family loses its default when no subkey has versions). Matches every Winners key of the
 /// DISM reference.
 pub fn write_winners(co: &lean11_hive::Hive, sw: &mut lean11_hive::Hive) -> Result<String> {
@@ -10369,6 +10968,8 @@ pub fn write_winners(co: &lean11_hive::Hive, sw: &mut lean11_hive::Hive) -> Resu
     // installed versions per family (lower-case family key -> (family key, mm -> versions))
     let mut target: std::collections::HashMap<String, (String, std::collections::BTreeMap<String, std::collections::BTreeSet<String>>)> =
         std::collections::HashMap::new();
+    // per family the major.minor lines with an installed versionScope=nonSxS member
+    let mut nonsxs: std::collections::HashMap<String, std::collections::BTreeSet<String>> = std::collections::HashMap::new();
     let cn = co.key("DerivedData\\Components")?.ok_or_else(|| anyhow::anyhow!("COMPONENTS without DerivedData\\Components"))?;
     for (n, node) in co.children(cn) {
         let mut ident = None;
@@ -10389,7 +10990,10 @@ pub fn write_winners(co: &lean11_hive::Hive, sw: &mut lean11_hive::Hive) -> Resu
         };
         let set = e.1.entry(mm_of(&ver)).or_default();
         if reached {
-            set.insert(ver);
+            set.insert(ver.clone());
+            if ident.to_ascii_lowercase().contains("versionscope=nonsxs") {
+                nonsxs.entry(fam.to_ascii_lowercase()).or_default().insert(mm_of(&ver));
+            }
         }
     }
     let (mut n_changed, mut n_new) = (0usize, 0usize);
@@ -10406,6 +11010,8 @@ pub fn write_winners(co: &lean11_hive::Hive, sw: &mut lean11_hive::Hive) -> Resu
         }
         let mut changed = false;
         let mut any_versions = false;
+        // the line an existing family names as its default
+        let fam_def: Option<String> = if is_new { None } else { sw.get(&fpath, "")?.and_then(|d| d.as_string()).map(|s| s.trim_end_matches('\0').to_string()) };
         for (mm, want) in mms {
             let mpath = format!("{fpath}\\{mm}");
             let (old_def, have): (Option<String>, std::collections::BTreeSet<String>) = match sw.key(&mpath)? {
@@ -10428,6 +11034,7 @@ pub fn write_winners(co: &lean11_hive::Hive, sw: &mut lean11_hive::Hive) -> Resu
                 continue;
             }
             changed = true;
+            let created = sw.key(&mpath)?.is_none();
             if let Some(node) = sw.key(&mpath)? {
                 sw.retain_values(node, |k, _| !k.is_empty() && want_l.contains(&k.to_ascii_lowercase()))?;
             } else {
@@ -10439,8 +11046,12 @@ pub fn write_winners(co: &lean11_hive::Hive, sw: &mut lean11_hive::Hive) -> Resu
                 }
             }
             let best = want.iter().max_by_key(|v| vk(v)).cloned();
+            // (a line created below the family's higher default line gets none: NetFx3's
+            // netfx-wcf-tcpportsharing 3.0 next to the installed 4.0)
+            let below_default = created && fam_def.as_deref().is_some_and(|f| vk(f) > vk(mm));
             let def = match (&old_def, &best) {
                 (_, None) => None,
+                _ if below_default => None,
                 (Some(od), Some(_)) if !have_l.contains(&od.to_ascii_lowercase()) => Some(od.clone()),
                 (_, Some(b)) => Some(b.clone()),
             };
@@ -10454,7 +11065,9 @@ pub fn write_winners(co: &lean11_hive::Hive, sw: &mut lean11_hive::Hive) -> Resu
             }
         }
         if is_new {
-            if let Some(mm) = mms.iter().filter(|(_, s)| !s.is_empty()).map(|(m, _)| m.clone()).max_by_key(|m| vk(m)) {
+            // (only a line with a nonSxS member: NetFx3's SxS families such as netfx-_vc_assembly_linker
+            // get none, MSBuild gets 3.5 of its nonSxS 3.5 and SxS 10.0)
+            if let Some(mm) = nonsxs.get(lf).into_iter().flatten().filter(|m| mms.get(*m).is_some_and(|s| !s.is_empty())).cloned().max_by_key(|m| vk(m)) {
                 sw.set(&fpath, "", &lean11_hive::RegData::sz(&mm))?;
             }
             n_new += 1;
@@ -10556,6 +11169,8 @@ pub fn write_components_hive(
     really: &std::collections::HashSet<String>,
     owner_pkgs: &[OwnerPkg],
     gone: &std::collections::HashSet<String>,
+    turned_on: &std::collections::HashSet<String>,
+    base_installed: Option<&std::collections::HashSet<String>>,
 ) -> Result<String> {
     use sha2::Digest;
     let src = lean11_wim::resolve_ci(root, "Windows/System32/config/COMPONENTS").ok_or_else(|| anyhow::anyhow!("image has no COMPONENTS hive"))?;
@@ -10587,8 +11202,12 @@ pub fn write_components_hive(
         Some(n) => co.children(n).into_iter().map(|(k, _)| k.to_ascii_lowercase()).collect(),
         None => Default::default(),
     };
+    // CF 0x80 marks a component with writeable files (`writeableType`, projected as copies) that
+    // has been installed: set when it gets installed, kept afterwards (DISM 24H2 NetFx3 + LCU: 619
+    // of 619 components with 0x80 have such files, none without; staged ones get none)
+    let writeable = |c: &str| xml_any(c).is_some_and(|x| x.contains("writeableType"));
     // installed files that served as a compressed delta base are stored plain now: their f! loses
-    // 0x20, their component's CF 0x200 becomes 0x80, the new version of the family gets 0x80
+    // 0x20, their component's CF loses 0x200
     let mut plain_dirs: std::collections::BTreeSet<String> = Default::default();
     for p in decompressed {
         let Some((dir, file)) = p.split_once('/') else { continue };
@@ -10609,7 +11228,51 @@ pub fn write_components_hive(
             && let Some(v) = co.get(&path, "CF")?.and_then(|d| d.as_dword())
             && v & 0x200 != 0
         {
-            co.set(&path, "CF", &lean11_hive::RegData::dword((v & !0x200) | 0x80))?;
+            if v & !0x200 == 0 {
+                co.delete_value(&path, "CF")?;
+            } else {
+                co.set(&path, "CF", &lean11_hive::RegData::dword(v & !0x200))?;
+            }
+        }
+    }
+    // components of the image an enable session installs (staged before): CF loses 0x200 (also
+    // without a compressed file: NetFx3 x86 wcf-m_tx_bridge_perf_c_reg 26100.1), 0x80 with writeable
+    // files; not a version a newer installed one of its family and version line supersedes (the
+    // staged WCF 26100.1 under the .NET rollup's 27000.396 stays compressed)
+    if let Some(base_installed) = base_installed {
+        let line = |v: &str| v.split('.').take(2).collect::<Vec<_>>().join(".");
+        let mut by_fam: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+        for c in image_comps.iter().filter(|c| h.installed(c)) {
+            if let Some((fam, _)) = crate::sxs_payload::component_family(c) {
+                by_fam.entry(fam).or_default().push(c.clone());
+            }
+        }
+        // (only the session's components: the hydrator counts every version with payload as
+        // installed, also staged features like IIS)
+        let session: std::collections::HashSet<String> = comps.iter().map(|c| c.to_ascii_lowercase()).collect();
+        for c in image_comps.iter().filter(|c| session.contains(*c) && h.installed(c) && !base_installed.contains(*c)) {
+            let Some((fam, ver)) = crate::sxs_payload::component_family(c) else { continue };
+            let superseded = by_fam.get(&fam).is_some_and(|v| {
+                v.iter().any(|o| {
+                    crate::sxs_payload::component_family(o).is_some_and(|(_, ov)| line(&ov) == line(&ver))
+                        && crate::sxs_payload::version_key(o) > crate::sxs_payload::version_key(c)
+                })
+            });
+            if superseded {
+                continue;
+            }
+            let path = format!("DerivedData\\Components\\{c}");
+            let v = co.get(&path, "CF")?.and_then(|d| d.as_dword()).unwrap_or(0);
+            let still = co.key(&path)?.is_some_and(|n| co.values(n).iter().any(|(k, d)| k.starts_with("f!") && d.as_dword().is_some_and(|x| x & 0x20 != 0)));
+            let nv = (if still { v } else { v & !0x200 }) | if writeable(c) { 0x80 } else { 0 };
+            if nv == v {
+                continue;
+            }
+            if nv == 0 {
+                co.delete_value(&path, "CF")?;
+            } else {
+                co.set(&path, "CF", &lean11_hive::RegData::dword(nv))?;
+            }
         }
     }
     // installed versions per family
@@ -10634,10 +11297,21 @@ pub fn write_components_hive(
             co.set(&path, &format!("f!{k}"), &lean11_hive::RegData::dword(*flags))?;
             any_dcs |= flags & 0x20 != 0;
         }
-        // CF: 0x0c deployment, 0x100 backed up (WinSxS\Backup), 0x200 payload stored compressed
-        // 0x80: the previous version's compressed files are stored plain now (its 0x200 became 0x80
-        // above), or the previous version has 0x80 itself (inherited, below)
-        let mut decomp = false;
+        // CF: 0x0c deployment, 0x100 backed up (WinSxS\Backup), 0x200 payload stored compressed,
+        // 0x80 installed (projected) with writeable files
+        // (not a version a newer installed one of its line supersedes: NetFx3 vb_compiler 26100.1
+        // under 27000.360)
+        let line = |v: &str| v.split('.').take(2).collect::<Vec<_>>().join(".");
+        let superseded = crate::sxs_payload::component_family(c).is_some_and(|(fam, ver)| {
+            fam_dirs.get(&fam).is_some_and(|v| {
+                v.iter().any(|o| {
+                    h.installed(o)
+                        && crate::sxs_payload::component_family(o).is_some_and(|(_, ov)| line(&ov) == line(&ver))
+                        && crate::sxs_payload::version_key(o) > crate::sxs_payload::version_key(c)
+                })
+            })
+        });
+        let decomp = really.contains(c) && !superseded && writeable(c);
         // (the previous version of the same major.minor line when there is one: System.Data 4.0
         // follows 4.0.15920, not the CLR 2 line 10.0.27000)
         let line = |v: &str| v.split('.').take(2).collect::<Vec<_>>().join(".");
@@ -10650,38 +11324,19 @@ pub fn write_components_hive(
         // a projected new version of a family whose installed version has CF 0x280 (0x200 next to
         // 0x80): the old one's 0x200 goes (21 + 26 components in 25H2/26H2, shell32 0xa80 -> 0x880);
         // with 0x200 alone it stays, DISM 25H2 keeps x86 ctl3d32 26100.1 at 0x200 next to the full
-        // file of 26100.7705 (448 + 260 such components, none converted)
+        // file of 26100.7705 (448 + 260 such components, none converted); only within the version
+        // line (NetFx3 regsvcs 10.0.26100.1 leaves 4.0.15920.100 at 0x280)
         if really.contains(c)
             && let Some((fam, ver)) = crate::sxs_payload::component_family(c)
             && let Some(old) = prev_of(&fam, &ver)
+            && crate::sxs_payload::component_family(old).is_some_and(|(_, ov)| line(&ov) == line(&ver))
         {
             let op = format!("DerivedData\\Components\\{old}");
             if let Some(v) = co.get(&op, "CF")?.and_then(|d| d.as_dword())
                 && v & 0x280 == 0x280
             {
                 co.set(&op, "CF", &lean11_hive::RegData::dword(v & !0x200))?;
-                decomp = true;
             }
-        }
-        // (also when the previous version's compressed files were stored plain, as a delta base or
-        // link source, or for another reason: the ServiceModel MOF files 4.0.15928.129)
-        if !decomp
-            && let Some((fam, ver)) = crate::sxs_payload::component_family(c)
-            && let Some(old) = prev_of(&fam, &ver)
-            && plain_dirs.contains(&old.to_ascii_lowercase())
-        {
-            decomp = true;
-        }
-        // a new version with payload inherits 0x80 from a previous version that already has it
-        // (DISM 24H2: 184 components, zipfldr 26100.1 -> 9974, caspol 4.0.15912 -> 4.0.15920.100;
-        // staged versions without payload keep 0x40 only)
-        if !decomp
-            && comp_files.get(c).is_some_and(|v| !v.is_empty())
-            && let Some((fam, ver)) = crate::sxs_payload::component_family(c)
-            && let Some(old) = prev_of(&fam, &ver)
-            && co.get(&format!("DerivedData\\Components\\{old}"), "CF")?.and_then(|d| d.as_dword()).is_some_and(|v| v & 0x80 != 0)
-        {
-            decomp = true;
         }
         // the backup flag moves to the new version: previous versions of the family lose CF 0x100
         // (their backup manifests stay; wow64 netio-infrastructure 7019 -> 10075)
@@ -10775,7 +11430,7 @@ pub fn write_components_hive(
             }
         }
     }
-    let (dep_report, sessions) = write_deployment_owners(&mut co, root, out, comps, &xml_of, owner_pkgs, gone)?;
+    let (dep_report, sessions) = write_deployment_owners(&mut co, root, out, comps, &xml_of, owner_pkgs, gone, turned_on)?;
     let ssu_comps: std::collections::HashSet<String> =
         ssu_manifests.keys().filter_map(|k| k.strip_suffix(".manifest")).map(str::to_string).collect();
     let new_comps: std::collections::HashSet<String> = comps.iter().filter(|c| !image_comps.contains(&c.to_ascii_lowercase())).cloned().collect();
@@ -10854,6 +11509,7 @@ pub fn write_deployment_owners(
     xml_of: &dyn Fn(&str) -> Option<String>,
     owner_pkgs: &[OwnerPkg],
     gone: &std::collections::HashSet<String>,
+    turned_on: &std::collections::HashSet<String>,
 ) -> Result<(String, StackSessions)> {
     use sha2::Digest;
     type Id4 = (String, String, String, String);
@@ -10878,7 +11534,18 @@ pub fn write_deployment_owners(
     let mut base_present_pkg: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     let mut base_installed_pkg: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     let mut drop_i: Vec<(String, String)> = Vec::new();
+    // staged owner values of image package updates the session turns on: they get their `i!`
+    let mut add_i: Vec<(String, String, lean11_hive::RegData)> = Vec::new();
     for (k, node) in co.children(dep_node) {
+        let vals = co.values(node);
+        for (n, d) in &vals {
+            if let Some(rest) = n.get(..2).filter(|p| p.eq_ignore_ascii_case("s!")).map(|_| &n[2..])
+                && owner_of(d).is_some_and(|o| turned_on.contains(&o.to_ascii_lowercase()))
+                && !vals.iter().any(|(m, _)| m.eq_ignore_ascii_case(&format!("i!{rest}")))
+            {
+                add_i.push((k.clone(), format!("i!{rest}"), d.clone()));
+            }
+        }
         for (n, d) in co.values(node) {
             if n.eq_ignore_ascii_case("appid") {
                 let s = String::from_utf8_lossy(&d.data).into_owned();
@@ -11135,6 +11802,11 @@ pub fn write_deployment_owners(
             }
         }
     }
+    for (k, n, d) in &add_i {
+        co.set(&format!("{DEP}\\{k}"), n, d)?;
+        touched.insert(k.clone());
+        sessions.touched_new.insert(k.clone());
+    }
     for (k, n) in &drop_i {
         co.delete_value(&format!("{DEP}\\{k}"), n)?;
         touched.insert(k.clone());
@@ -11149,11 +11821,68 @@ pub fn write_deployment_owners(
         co.set(&format!("{DEP}\\{k}"), "CatalogThumbprint", &lean11_hive::RegData::sz(cat))?;
         if writer.get(k).or(writer_staged.get(k)) == Some(&true) { &mut sessions.ct_old } else { &mut sessions.ct_new }.insert(k.clone(), cat.clone());
     }
+    // a staged deployment the session installs takes the catalog of the package that installs it
+    // and marks it in the versioned index as well (NetFx3: 65 deployments of the turned-on .NET
+    // rollup KB5126052 and the de-DE language packs). On 26H2 that is the catalog it has already; on
+    // 25H2 the de-DE NetFx3 LanguagePack deployments were staged by other packages and DISM moves
+    // their CatalogThumbprint to the 26100.6584 NetFx3-OC / NetFx3-OnDemand de-DE catalogs, lists
+    // them under CanonicalData\Catalogs and puts the catalog into the component store (a hard link of
+    // the package's catalog); the old catalog keeps its c! value.
+    let pkg_of_owner = |o: &str| -> Option<String> {
+        let (head, tail) = o.rsplit_once('~')?;
+        let ver: Vec<&str> = tail.split('.').take(4).collect();
+        (ver.len() == 4).then(|| format!("{head}~{}", ver.join(".")))
+    };
+    let mut cat_of_pkg: std::collections::HashMap<String, Option<(String, String)>> = Default::default();
+    let mut done_staged: std::collections::HashSet<String> = Default::default();
+    for (k, n, d) in &add_i {
+        // a deployment with several turned-on owners follows the first in value order (NetFx3: each
+        // de-DE LanguagePack deployment has one installing package)
+        if thumb.contains_key(k) || !n.starts_with("i!") || !done_staged.insert(k.clone()) {
+            continue;
+        }
+        let Some(old) = co.get(&format!("{DEP}\\{k}"), "CatalogThumbprint")?.and_then(|d| d.as_string()) else { continue };
+        let pkg_cat = owner_of(d).and_then(|o| pkg_of_owner(&o)).and_then(|pkg| {
+            cat_of_pkg
+                .entry(pkg.to_ascii_lowercase())
+                .or_insert_with(|| {
+                    let rel = format!("Windows/servicing/Packages/{pkg}.cat");
+                    let file = lean11_wim::resolve_ci(out, &rel).or_else(|| lean11_wim::resolve_ci(root, &rel))?;
+                    let data = std::fs::read(&file).ok()?;
+                    let name = file.file_name()?.to_string_lossy().into_owned();
+                    Some((hex::encode(sha2::Sha256::digest(&data)), name))
+                })
+                .clone()
+        });
+        let cat = match pkg_cat {
+            Some((cat, name)) if !cat.eq_ignore_ascii_case(&old) => {
+                co.set(&format!("{DEP}\\{k}"), "CatalogThumbprint", &lean11_hive::RegData::sz(&cat))?;
+                listed.insert((cat.clone(), k.clone()));
+                let sxs_cat = format!("Windows/WinSxS/Catalogs/{cat}.cat");
+                if lean11_wim::resolve_ci(root, &sxs_cat).is_none() && lean11_wim::resolve_ci(out, &sxs_cat).is_none() {
+                    let pkg_rel = format!("Windows/servicing/Packages/{name}");
+                    let src = lean11_wim::resolve_ci(out, &pkg_rel)
+                        .or_else(|| lean11_wim::resolve_ci(root, &pkg_rel))
+                        .ok_or_else(|| anyhow::anyhow!("package catalog {pkg_rel} vanished"))?;
+                    let dest = out.join(&sxs_cat);
+                    if let Some(p) = dest.parent() {
+                        std::fs::create_dir_all(p)?;
+                    }
+                    std::fs::write(&dest, std::fs::read(&src)?)?;
+                    add_link(out, &dest, std::path::Path::new(&pkg_rel))?;
+                }
+                cat
+            }
+            _ => old,
+        };
+        sessions.ct_new.entry(k.clone()).or_insert(cat);
+    }
     for (cat, k) in &listed {
         co.set(&format!("CanonicalData\\Catalogs\\{cat}"), &format!("c!{k}"), &bin(Vec::new()))?;
     }
     Ok((format!(
-        "{n_vals} deployment owner values ({n_newkeys} new deployments, {n_unresolved} unresolved), {} installed owners of replaced packages dropped, {} catalog thumbprints, {n_drivers} driver keys",
+        "{n_vals} deployment owner values ({n_newkeys} new deployments, {n_unresolved} unresolved), {} installed owners of image package updates turned on, {} installed owners of replaced packages dropped, {} catalog thumbprints, {n_drivers} driver keys",
+        add_i.len(),
         drop_i.len(),
         thumb.len()
     ), sessions))
@@ -11538,6 +12267,18 @@ pub fn names_in(root: &std::path::Path, rel: &str) -> std::collections::HashSet<
         .collect()
 }
 
+/// The directories an enable session creates for a component without files it installs: the
+/// owned ones and the owner candidates (a `<securityDescriptor>`, attributes=, compression=; NetFx3
+/// on 24H2: NETFX35WPFComp wow64 creates Framework\v3.5\Windows Presentation Foundation).
+fn session_created_directories(xml: &str) -> Vec<String> {
+    let mut v: Vec<String> = filemap_entries(xml)
+        .map(|(_, e)| e.into_iter().filter(|(_, n, fl)| n == "." && fl & 0x300 != 0).map(|(d, _, _)| d).collect())
+        .unwrap_or_default();
+    let mut seen = std::collections::HashSet::new();
+    v.retain(|d| seen.insert(d.to_ascii_lowercase()));
+    v
+}
+
 /// The directories a manifest declares with `owner="true"`, as image paths.
 fn owned_directories(xml: &str) -> Vec<String> {
     let Ok(doc) = roxmltree::Document::parse(xml.trim_start_matches('\u{feff}')) else { return Vec::new() };
@@ -11830,6 +12571,9 @@ pub fn decode_manifests(root: &std::path::Path, meta: &std::path::Path, out: &st
     Ok((ok, bad))
 }
 
+/// Plan file: updates of image packages an enable session turns on (`identity\tupdate`, lower case).
+const TURNED_ON: &str = "turned-on.txt";
+
 /// The applicability plan of an update (extracted metadata directory `meta`) against the image
 /// `root`, written as packages.txt, deployments.txt, components.txt, kept.txt, skipped.txt,
 /// missing-manifests.txt, updates.txt into `dir`. Returns a one-line summary.
@@ -11839,9 +12583,15 @@ pub fn write_plan(root: &std::path::Path, meta: &std::path::Path, dir: &std::pat
 
 /// `write_plan` with further session roots (see servicing::plan_with).
 pub fn write_plan_with(root: &std::path::Path, meta: &std::path::Path, dir: &std::path::Path, extra_roots: &[(String, crate::servicing::State)]) -> Result<String> {
+    write_plan_enable(root, meta, dir, extra_roots, &[])
+}
+
+/// `write_plan_with` that turns the optional features `enable` on (`DISM /Enable-Feature`).
+pub fn write_plan_enable(root: &std::path::Path, meta: &std::path::Path, dir: &std::path::Path, extra_roots: &[(String, crate::servicing::State)], enable: &[String]) -> Result<String> {
     use crate::servicing::{self, State};
     use std::fmt::Write as _;
-    let store = crate::cbs::Store::open(root)?;
+    let mut store = crate::cbs::Store::open(root)?;
+    store.enable_features.extend(enable.iter().map(|f| f.to_ascii_lowercase()));
     let base = crate::cbs::manifest_base(root)?;
     let meta = servicing::MetaDir::open(meta)?;
     let plan = servicing::plan_with(&store, &meta, &base, extra_roots)?;
@@ -11867,6 +12617,13 @@ pub fn write_plan_with(root: &std::path::Path, meta: &std::path::Path, dir: &std
     std::fs::write(dir.join("image-manifests.txt"), t)?;
     let t: String = plan.updates.iter().map(|(k, s)| format!("{k}\t{s:?}\n")).collect();
     std::fs::write(dir.join("updates.txt"), t)?;
+    let t: String = plan.turned_on.iter().map(|k| format!("{k}\n")).collect();
+    std::fs::write(dir.join(TURNED_ON), t)?;
+    if !enable.is_empty() {
+        std::fs::write(dir.join(ENABLED_FEATURES), enable.iter().map(|f| format!("{f}\n")).collect::<String>())?;
+    } else {
+        let _ = std::fs::remove_file(dir.join(ENABLED_FEATURES));
+    }
     let n_inst = plan.packages.values().filter(|p| p.state == State::Installed).count();
     Ok(format!("{} packages ({n_inst} installed), {} components", plan.packages.len(), plan.components.len()))
 }
@@ -11949,6 +12706,8 @@ pub fn checkpoint_needed(root: &std::path::Path, checkpoint: &std::path::Path, t
 /// Name of the marker file in the plan directory of a combined session (checkpoint staged together
 /// with the cumulative update): the checkpoint root's package identity.
 pub const CHECKPOINT_STAGED: &str = "checkpoint-staged.txt";
+/// Marker in the plan directory of a session that turns optional features on (the feature names).
+pub const ENABLED_FEATURES: &str = "enabled-features.txt";
 /// Placeholder for the servicing stack stage session in InstallLocation until the sessions exist.
 const SSU_SESSION: &str = "<ssu-stage-session>";
 /// Packages of a combined session that come from the checkpoint (lower-case identities, one per
@@ -11964,6 +12723,16 @@ pub fn install_update(root: &std::path::Path, lcu: &std::path::Path, checkpoint:
 /// procedure: the cumulative update's RollupFix has no parent in WinPE, DISM installs only its
 /// servicing stack, 26H2 oracle refw; the Safe OS Dynamic Update brings the rest).
 pub fn install_update_ext(root: &std::path::Path, lcu: &std::path::Path, checkpoint: Option<&std::path::Path>, work: &std::path::Path, ssu_only: bool) -> Result<String> {
+    install_inner(root, lcu, checkpoint, work, ssu_only, &[])
+}
+
+/// Installs a package (CAB with update.mum, e.g. the NetFx3 OnDemand package of `sources\sxs`) and
+/// turns the optional features `enable` on, like `DISM /Enable-Feature /FeatureName:… /Source`.
+pub fn install_package_enable(root: &std::path::Path, pkg: &std::path::Path, work: &std::path::Path, enable: &[String]) -> Result<String> {
+    install_inner(root, pkg, None, work, false, enable)
+}
+
+fn install_inner(root: &std::path::Path, lcu: &std::path::Path, checkpoint: Option<&std::path::Path>, work: &std::path::Path, ssu_only: bool, enable: &[String]) -> Result<String> {
     std::fs::create_dir_all(work)?;
     let tmp = work.join("tmp");
     let update = crate::sxs_payload::UpdatePackage::open(lcu, &tmp)?;
@@ -12042,7 +12811,7 @@ pub fn install_update_ext(root: &std::path::Path, lcu: &std::path::Path, checkpo
     let planned = if ssu_only && work.join("plan-ssu").is_dir() {
         Err(anyhow::anyhow!("servicing stack only (no matching parent in WinPE)"))
     } else {
-        write_plan_with(root, &meta, &work.join("plan"), &extra)
+        write_plan_enable(root, &meta, &work.join("plan"), &extra, enable)
     };
     let plan_summary = match planned {
         Ok(s) => s,

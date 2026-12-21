@@ -392,6 +392,9 @@ pub struct Store {
     installed_pairs: HashSet<String>,
     /// Deployment owner pairs with any owner value.
     present_pairs: HashSet<String>,
+    /// Optional features (lower case) a servicing operation turns on, like `DISM /Enable-Feature`:
+    /// the planner treats them as enabled (see [`Store::enabled_feature_names`]).
+    pub enable_features: HashSet<String>,
 }
 
 fn hive_path(root: &Path, name: &str) -> Result<PathBuf> {
@@ -514,7 +517,7 @@ impl Store {
                 }
             }
         }
-        Ok(Store { root: root.to_path_buf(), packages, mums, capability_index, installed_pairs, present_pairs })
+        Ok(Store { root: root.to_path_buf(), packages, mums, capability_index, installed_pairs, present_pairs, enable_features: HashSet::new() })
     }
 
     fn by_family(&self, fam: &(String, String)) -> impl Iterator<Item = &PackageInfo> {
@@ -642,6 +645,14 @@ impl Store {
     /// Whether any deployment owner value names the pair (installed or staged).
     pub fn pair_present(&self, pair: &str) -> bool {
         self.present_pairs.contains(&pair.to_ascii_lowercase())
+    }
+
+    /// Names (lower case) of the enabled optional features plus those the operation turns on.
+    pub fn enabled_feature_names(&self) -> HashSet<String> {
+        let mut on: HashSet<String> =
+            self.features().into_iter().filter(|f| f.state == FeatureState::Enabled).map(|f| f.name.to_ascii_lowercase()).collect();
+        on.extend(self.enable_features.iter().map(|f| f.to_ascii_lowercase()));
+        on
     }
 
     pub fn features(&self) -> Vec<Feature> {

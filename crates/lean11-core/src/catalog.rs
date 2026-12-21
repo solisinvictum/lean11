@@ -137,8 +137,12 @@ pub static OPTIONS: &[CleanupOption] = &[
         targets: &["Microsoft.Windows.WordPad", "App.StepsRecorder", "MathRecognizer", "Media.WindowsMediaPlayer", "Microsoft.Windows.Wallpaper.Extended"] },
     feature("xps", "XPS printing", "Disable optional XPS printing and remove its payload.", false, true, &["Printing-XPSServices-Features"]),
     feature("workfolders", "Work Folders", "Disable enterprise Work Folders sync and remove its payload.", false, true, &["WorkFolders-Client"]),
-    feature("legacy", "Legacy Internet Explorer", "Disable the retired Internet Explorer optional feature where present.", true, true,
-        &["Internet-Explorer-Optional-amd64", "Internet-Explorer-Optional-arm64"]),
+    // The feature Internet-Explorer-Optional-<arch> lives in the capability's Feature on Demand package
+    // and DISM does not address it (0x800f080c). Removing only its payload left the capability installed
+    // without the components later cumulative updates service (0x800f081f): remove the capability.
+    CleanupOption { id: "legacy", title: "Legacy Internet Explorer",
+        description: "Remove the retired Internet Explorer mode capability where installed.",
+        kind: Kind::Capability, balanced: true, minimal: true, targets: &["Browser.InternetExplorer"] },
     feature("recall-feature", "Recall optional feature", "Disable and remove Recall's payload only if this image exposes it to DISM.", true, true, &["Recall"]),
     policy("ads", "Ads, recommendations and sponsored apps", "Suppress consumer content, Settings suggestions, Explorer promotions and welcome tips.", true, true),
     policy("privacy", "Optional diagnostics and personalization", "Keep required diagnostic data. Disable advertising ID, personalized suggestions and input collection.", true, true),

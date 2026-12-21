@@ -1545,6 +1545,15 @@ pub fn manifest_settings(xml: &str) -> Result<Vec<(&'static str, String, String,
                 Some(n) => RegData { kind: 11, data: n.to_le_bytes().to_vec() },
                 None => continue,
             },
+            // (hexBinary: FailureActions of clr_optimization_v2.0.50727_32/_64, NetFx-mscorsvw)
+            "REG_BINARY" | "" if xt.ends_with("hexbinary") || legacy == "REG_BINARY" => {
+                let h: String = default.chars().filter(|c| !c.is_whitespace()).collect();
+                if h.len() % 2 != 0 || !h.bytes().all(|c| c.is_ascii_hexdigit()) {
+                    continue;
+                }
+                let Ok(b) = (0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16)).collect::<Result<Vec<u8>, _>>() else { continue };
+                RegData { kind: 3, data: b }
+            }
             "" if xt.ends_with("string") => RegData { kind: 1, data: utf16z(default) },
             "" if xt.ends_with("boolean") => RegData::dword((default.eq_ignore_ascii_case("true") || default == "1") as u32),
             // (xsd:integer too: InitialMachineConfig ProcessImc of initmachineconfig 26100.9818)

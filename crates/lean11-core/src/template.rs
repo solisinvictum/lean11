@@ -43,6 +43,8 @@ pub struct Template {
     #[serde(default)]
     pub omit_sxs: bool,
     #[serde(default)]
+    pub netfx3: bool,
+    #[serde(default)]
     pub remove_redundant_data: bool,
     #[serde(default)]
     pub turbo: bool,
@@ -102,6 +104,7 @@ impl Template {
             compact: r.compact,
             no_prompt: r.no_prompt,
             omit_sxs: r.omit_sxs,
+            netfx3: r.netfx3,
             remove_redundant_data: r.remove_redundant_data,
             turbo: r.turbo,
             updates: r.updates,
@@ -180,6 +183,7 @@ impl Template {
         r.compact = self.compact;
         r.no_prompt = self.no_prompt;
         r.omit_sxs = self.omit_sxs;
+        r.netfx3 = self.netfx3;
         r.remove_redundant_data = self.remove_redundant_data;
         r.turbo = self.turbo;
         r.updates = self.updates;
@@ -245,6 +249,7 @@ mod tests {
         r.privacy = vec!["diagnostic-data-off".into()];
         r.actions = vec![Action { kind: Kind::Service, identity: "DiagTrack".into(), mode: ActMode::Disable }];
         r.expert_acknowledged = true;
+        r.netfx3 = true;
         let t = Template::from_recipe(&r);
         assert_eq!(t.mode, Mode::Custom);
         let json = serde_json::to_string(&t).unwrap();
@@ -257,10 +262,15 @@ mod tests {
         assert_eq!(n.mode, Mode::Custom);
         assert_eq!(n.privacy, r.privacy);
         assert_eq!(n.actions, r.actions);
+        assert!(n.netfx3);
         assert!(n.adapt_actions && !n.expert_acknowledged);
         assert!(n.validate().is_err(), "custom actions of a template need a fresh acknowledgement");
         n.expert_acknowledged = true;
         n.validate().unwrap();
+        // .NET 3.5 needs the WinSxS payload Core trims
+        n.options.push("trim-winsxs".into());
+        n.core_acknowledged = true;
+        assert!(n.validate().unwrap_err().to_string().contains(".NET Framework 3.5"));
     }
 
     #[test]

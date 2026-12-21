@@ -227,9 +227,9 @@ verified = "VM Lean; CBS state DisabledWithPayloadRemoved (VM b8)"
 kind = "option"
 match = ["legacy"]
 rating = "limited"
-what = "The Internet Explorer optional feature (the IE 11 engine Windows keeps for compatibility)."
+what = "The Internet Explorer mode capability Browser.InternetExplorer (the IE 11 engine Windows keeps for compatibility)."
 effect = "Internet Explorer mode in Edge no longer works, so sites that require IE mode do not open. Nothing else in Windows uses it."
-verified = "VM Lean; the 26H2 image names the feature Internet-Explorer-Optional-amd64 \"Internet Explorer mode\"; Edge IE mode needs it enabled (Microsoft Q&A, IE mode diagnostics)"
+verified = "DISM oracle 25H2: Remove-Capability Browser.InternetExplorer removes the same 13 packages; Disable-Feature Internet-Explorer-Optional-amd64 is unknown to DISM (0x800f080c), and removing only the feature payload made the 26H2 feature update fail with 0x800f081f (VM nfx25)"
 
 [[entry]]
 kind = "option"

@@ -195,6 +195,8 @@ pub struct PkgUpdate {
     pub detect_groups: Vec<(Vec<String>, Vec<String>)>,
     /// `<applicable disposition=…>` (detect, staged, ...).
     pub applicable_disposition: String,
+    /// `<applicable><updateComponent>`: the update elevates these components where they are installed.
+    pub update_components: Vec<Identity>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -250,6 +252,9 @@ pub fn parse_pkg_mum(xml: &str) -> Result<PkgMum> {
                         "applicable" => {
                             u.applicable_disposition = e.attribute("disposition").unwrap_or("").to_string();
                             let in_detect = |d: &roxmltree::Node| d.parent().is_some_and(|p| p.has_tag_name("detectUpdate"));
+                            for uc in e.children().filter(|d| d.has_tag_name("updateComponent")) {
+                                u.update_components.extend(Identity::child_of(uc));
+                            }
                             let mut group = (Vec::new(), Vec::new());
                             for d in e.descendants().filter(in_detect) {
                                 if let Some(n) = d.attribute("name") {
@@ -376,6 +381,9 @@ pub struct Plan {
     /// superseded (24H2 KB5127690: Package_6 under Client-Desktop-Required-Package03110 26100.1,
     /// which the cumulative update superseded; "parent found: …, state: Superseded").
     pub superseded: BTreeSet<String>,
+    /// Updates of image packages (installed, or followed into installed) an enable session turns on,
+    /// `identity\tupdate name`: their deployments get the installed owner value (`i!`).
+    pub turned_on: BTreeSet<String>,
 }
 
 struct ImagePackages {
@@ -493,8 +501,7 @@ fn update_intents(store: &Store, meta: &MetaDir, img: &ImagePackages) -> (HashMa
     // a selectable update keeps the state the image's version of it has (optional features as
     // DISM lists them: MediaPlayback is on without own content)
     let img_on = enabled_updates_by_lang(store, img);
-    let feat_on: HashSet<String> =
-        store.features().into_iter().filter(|f| f.state == cbs::FeatureState::Enabled).map(|f| f.name.to_ascii_lowercase()).collect();
+    let feat_on: HashSet<String> = store.enabled_feature_names();
     for id in meta.package_identities() {
         let lang = cbs::PackageId::parse(id).map(|p| p.lang.to_ascii_lowercase()).unwrap_or_default();
         if !lang.is_empty() && !img.languages.contains(&lang) {
@@ -624,8 +631,7 @@ fn local_intent(mum: &PkgMum, name: &str, pkg_state: State, intents: &HashMap<St
 fn enabled_updates_by_lang(store: &Store, img: &ImagePackages) -> HashSet<(String, String)> {
     let mut out = store.installed_update_names_by_lang();
     // an enabled optional feature without own content (SmbDirect: a capability only, no owner pair)
-    let feat_on: HashSet<String> =
-        store.features().into_iter().filter(|f| f.state == cbs::FeatureState::Enabled).map(|f| f.name.to_ascii_lowercase()).collect();
+    let feat_on: HashSet<String> = store.enabled_feature_names();
     for (ident, mum) in &store.mums {
         if img.states.get(&ident.to_ascii_lowercase()).is_none_or(|s| *s < STATE_INSTALLED) {
             continue;
@@ -959,6 +965,12 @@ fn plan_inner(store: &Store, meta: &MetaDir, manifest_base: &[u8], extra_roots: 
         }
     }
     }
+    // Enable-feature sessions (DISM /Enable-Feature /Source): image packages that stayed staged
+    // because their parent was not installed follow a parent family the session installs for the
+    // first time (CBS WatchList re-evaluation)
+    if !store.enable_features.is_empty() {
+        follow_image_packages(store, &img, pkg_dir.as_deref(), &mut plan);
+    }
     for (cm, _, _) in pending {
         plan.skipped.insert(cm.identity.package_identity(), "no matching parent".into());
     }
@@ -969,6 +981,7 @@ fn plan_inner(store: &Store, meta: &MetaDir, manifest_base: &[u8], extra_roots: 
     // version, e.g. a checkpoint update's language feature deployments at 26100.1) come from the
     // image's component store, like CBS reads them; without them their components lose their owners
     let mut image_manifests: Option<HashMap<String, std::path::PathBuf>> = None;
+    loop {
     while let Some((key, state)) = work.pop_front() {
         if done.get(&key).is_some_and(|s| *s <= state) {
             continue;
@@ -1012,6 +1025,17 @@ fn plan_inner(store: &Store, meta: &MetaDir, manifest_base: &[u8], extra_roots: 
             }
         }
     }
+    // (an enable session turns on the updates of image packages that detect what it installs;
+    // their deployments go through the loop again)
+    if store.enable_features.is_empty() {
+        break;
+    }
+    let more = turn_on_image_updates(store, &img, pkg_dir.as_deref(), &mut plan);
+    if more.is_empty() {
+        break;
+    }
+    work.extend(more.into_iter().map(|k| (k, State::Installed)));
+    }
     // installed packages of the image (same version) planned Installed although every update that
     // names them targets Staged
     let more: HashSet<String> = requests
@@ -1021,6 +1045,196 @@ fn plan_inner(store: &Store, meta: &MetaDir, manifest_base: &[u8], extra_roots: 
         .map(|(k, _)| k.clone())
         .collect();
     Ok((plan, more))
+}
+
+/// Reason suffix of the image packages follow_image_packages installs.
+const FOLLOWED: &str = "(re-evaluated)";
+
+/// CBS re-evaluating its WatchList after an enable session: updates of installed image packages
+/// (and of packages the session installs from the image) that were off become installed when what
+/// they detect is on now (NetFx3 oracle refnfx-a, DISM 26H2): `<detectUpdate><update name=NetFx3/>`
+/// of the same package (NetFx3-OC-Package 26100.1 Microsoft-Windows-Shared-WCF-Deployment),
+/// `<detectUpdate><parent name=…/>` of any package (its de-DE 26100.8457 satellite), a selectable
+/// update the session enables, and `<updateComponent>` elevations of components the session
+/// installs (.NET rollup Package_9/10_for_KB5126052, WCF 10.0.27000.396). Returns the deployments
+/// that became installed.
+fn turn_on_image_updates(store: &Store, img: &ImagePackages, pkg_dir: Option<&Path>, plan: &mut Plan) -> Vec<String> {
+    let Some(dir) = pkg_dir else { return Vec::new() };
+    // packages: installed in the image, or planned installed from the image (followed)
+    let mut pkgs: Vec<PkgMum> = Vec::new();
+    for p in store.packages.values() {
+        let planned = plan.packages.get(&p.identity.to_ascii_lowercase());
+        let followed = planned.is_some_and(|pp| pp.state == State::Installed && pp.reason.ends_with(FOLLOWED));
+        if !(p.state >= STATE_INSTALLED && planned.is_none() || followed) {
+            continue;
+        }
+        if !p.id.lang.is_empty() && !img.languages.contains(&p.id.lang.to_ascii_lowercase()) {
+            continue;
+        }
+        let Some(raw) = lean11_wim::resolve_ci(dir, &format!("{}.mum", p.identity)).and_then(|f| fs::read(f).ok()) else { continue };
+        match parse_pkg_mum(&String::from_utf8_lossy(&raw)) {
+            // (only packages with an update that is off and has content; <driver> counts as component)
+            Ok(m) => {
+                if m.updates.iter().any(|u| !store.pair_installed(&format!("{}.{}", p.identity, u.name)) && !u.components.is_empty()) {
+                    pkgs.push(m);
+                }
+            }
+            Err(e) => log::warn!("{}.mum: {e}", p.identity),
+        }
+    }
+    let fam_of = |key: &str| crate::sxs_payload::component_family(key).map(|(f, _)| f);
+    let mut new_deps = Vec::new();
+    loop {
+        // update names on after the session: the image's, the plan's, the features turned on
+        // (of any package language: the update's content follows a detected update of any package,
+        // as in plan_inner)
+        let mut on_names: HashSet<String> = store.installed_update_names().into_iter().map(|n| n.to_ascii_lowercase()).collect();
+        on_names.extend(store.enable_features.iter().map(|f| f.to_ascii_lowercase()));
+        on_names.extend(plan.updates.iter().filter(|(_, s)| **s == State::Installed).filter_map(|(k, _)| k.split_once('\t').map(|x| x.1.to_ascii_lowercase())));
+        on_names.extend(plan.turned_on.iter().filter_map(|k| k.split_once('\t').map(|x| x.1.to_ascii_lowercase())));
+        let installed_fams: HashSet<String> =
+            plan.components.iter().chain(&plan.deployments).filter(|(_, s)| **s == State::Installed).filter_map(|(k, _)| fam_of(k)).collect();
+        let mut changed = false;
+        for m in &pkgs {
+            let ident = m.identity.package_identity();
+            let followed = plan.packages.get(&ident.to_ascii_lowercase()).is_some_and(|pp| pp.reason.ends_with(FOLLOWED));
+            let local_on = |plan: &Plan, n: &str| {
+                store.pair_installed(&format!("{ident}.{n}"))
+                    || plan.turned_on.contains(&format!("{ident}\t{n}").to_ascii_lowercase())
+                    || plan.updates.iter().any(|(k, s)| *s == State::Installed && k.eq_ignore_ascii_case(&format!("{ident}\t{n}")))
+                    || m.updates.iter().any(|u| u.selectable && u.name.eq_ignore_ascii_case(n) && store.enable_features.contains(&n.to_ascii_lowercase()))
+            };
+            for u in &m.updates {
+                let pair = format!("{ident}\t{}", u.name).to_ascii_lowercase();
+                if u.components.is_empty() || store.pair_installed(&format!("{ident}.{}", u.name)) || plan.turned_on.contains(&pair) {
+                    continue;
+                }
+                let on = if u.selectable {
+                    store.enable_features.contains(&u.name.to_ascii_lowercase()) || followed && u.default_on
+                } else if u.update_components.is_empty() && u.detect_groups.is_empty() {
+                    // (an unconditional update of a package the session installs from the image)
+                    followed
+                } else {
+                    // (both conditions must hold when an update has both)
+                    let comp_ok = u.update_components.is_empty()
+                        || u.update_components.iter().any(|c| c.component_key().and_then(|k| fam_of(&k)).is_some_and(|f| installed_fams.contains(&f)));
+                    let detect_ok = u.detect_groups.is_empty()
+                        || u.detect_groups.iter().any(|(ps, ds)| ps.iter().all(|n| on_names.contains(&n.to_ascii_lowercase())) && ds.iter().all(|n| local_on(plan, n)));
+                    comp_ok && detect_ok
+                };
+                if !on {
+                    continue;
+                }
+                log::info!("image package update turned on: {ident} / {}", u.name);
+                plan.turned_on.insert(pair);
+                plan.updates.insert(format!("{ident}\t{}", u.name), State::Installed);
+                changed = true;
+                for c in &u.components {
+                    let Some(key) = c.component_key() else { continue };
+                    plan.via.entry(key.clone()).or_insert_with(|| format!("{ident} / {}", u.name));
+                    if plan.deployments.get(&key) != Some(&State::Installed) {
+                        plan.deployments.insert(key.clone(), State::Installed);
+                        new_deps.push(key);
+                    }
+                }
+            }
+        }
+        if !changed {
+            return new_deps;
+        }
+    }
+}
+
+/// Image packages (staged, not planned) whose parent family the session installs for the first
+/// time become installed with it, like CBS re-evaluating its WatchList (NetFx3 oracle refnfx-a,
+/// DISM 26H2 /Enable-Feature NetFx3): language satellites (NetFx2-OC-Package de-DE 26100.1, of
+/// several staged versions the newest: NetFx3-OnDemand-Package de-DE 26100.8457, not .1) and
+/// children of packages the image already has (.NET rollup Package_17_for_KB5126052 10.0.9347.1
+/// under NetFx2-OC-Package 26100.1, buildCompare EQ). A family with an installed version keeps it.
+fn follow_image_packages(store: &Store, img: &ImagePackages, pkg_dir: Option<&Path>, plan: &mut Plan) {
+    let Some(dir) = pkg_dir else { return };
+    let mut cands: Vec<PkgMum> = Vec::new();
+    for p in store.packages.values() {
+        if p.state < cbs::STATE_STAGED || p.state >= STATE_INSTALLED || plan.packages.contains_key(&p.identity.to_ascii_lowercase()) {
+            continue;
+        }
+        if !p.id.lang.is_empty() && !img.languages.contains(&p.id.lang.to_ascii_lowercase()) {
+            continue;
+        }
+        let fam = (p.id.name.to_ascii_lowercase(), p.id.arch.to_ascii_lowercase(), p.id.lang.to_ascii_lowercase());
+        if img.by_family.get(&fam).is_some_and(|v| v.iter().any(|(_, s, _)| *s >= STATE_INSTALLED)) {
+            continue;
+        }
+        let Some(raw) = lean11_wim::resolve_ci(dir, &format!("{}.mum", p.identity)).and_then(|f| fs::read(f).ok()) else { continue };
+        match parse_pkg_mum(&String::from_utf8_lossy(&raw)) {
+            Ok(m) => cands.push(m),
+            Err(e) => log::warn!("{}.mum: {e}", p.identity),
+        }
+    }
+    loop {
+        // families the session installs that had no installed version (with the planned version)
+        let fresh: HashMap<Family, [u32; 4]> = plan
+            .packages
+            .values()
+            .filter(|pp| pp.state == State::Installed)
+            .filter_map(|pp| {
+                let f = family_of_identity(&pp.identity)?;
+                let new = img.by_family.get(&f).is_none_or(|v| v.iter().all(|(_, s, _)| *s < STATE_INSTALLED));
+                new.then(|| (f, version_parts(pp.identity.rsplit('~').next().unwrap_or(""))))
+            })
+            .collect();
+        // (family -> newest candidate with the parent it follows)
+        let mut picked: BTreeMap<Family, (PkgMum, String)> = BTreeMap::new();
+        for m in &cands {
+            // (one version per family: a family planned already keeps that version)
+            let fam = m.identity.family();
+            if plan.packages.values().any(|pp| family_of_identity(&pp.identity).as_ref() == Some(&fam)) {
+                continue;
+            }
+            let hit = m.parents.iter().find_map(|p| {
+                if !p.nested.iter().all(|n| parent_matches_in(img, &plan.packages, n, false).is_some()) {
+                    return None;
+                }
+                p.ids.iter().find_map(|id| {
+                    let have = fresh.get(&id.family())?;
+                    let want = version_parts(&id.version);
+                    p.compare
+                        .iter()
+                        .all(|(k, op)| k != "buildcompare" || compare_ok(op, have[2], want[2]))
+                        .then(|| id.name.clone())
+                })
+            });
+            let Some(h) = hit else { continue };
+            let newer = picked.get(&fam).is_none_or(|(o, _)| version_parts(&o.identity.version) < version_parts(&m.identity.version));
+            if newer {
+                picked.insert(fam, (m.clone(), h));
+            }
+        }
+        if picked.is_empty() {
+            return;
+        }
+        for (m, parent) in picked.into_values() {
+            let ident = m.identity.package_identity();
+            log::info!("image package follows its parent {parent}: {ident}");
+            plan.packages.insert(
+                ident.to_ascii_lowercase(),
+                PlannedPackage { identity: ident.clone(), state: State::Installed, replaces: None, reason: format!("image package, parent {parent} {FOLLOWED}") },
+            );
+            for u in &m.updates {
+                // (an update with a condition is decided by turn_on_image_updates)
+                let conditional = !u.update_components.is_empty() || !u.detect_groups.is_empty();
+                let on = if u.selectable { u.default_on || store.enable_features.contains(&u.name.to_ascii_lowercase()) } else { !conditional };
+                let ustate = if on { State::Installed } else { State::Staged };
+                plan.updates.insert(format!("{ident}\t{}", u.name), ustate);
+                for c in &u.components {
+                    let Some(key) = c.component_key() else { continue };
+                    plan.via.entry(key.clone()).or_insert_with(|| format!("{ident} / {}", u.name));
+                    let e = plan.deployments.entry(key).or_insert(ustate);
+                    *e = (*e).min(ustate);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

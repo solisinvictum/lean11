@@ -18,6 +18,7 @@ pub mod events;
 pub mod filemaps;
 pub mod filesec;
 pub mod gac;
+pub mod netfx_gc;
 pub mod inf;
 pub mod inventory;
 mod iso_output;

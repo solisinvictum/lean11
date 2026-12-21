@@ -157,10 +157,17 @@ pub fn install_mofs(
 ) -> Result<InstallReport> {
     let mut report = InstallReport { last_ts1: opts.start_time, ..InstallReport::default() };
     let mut ts = opts.start_time;
+    // (a MOF sees the classes the MOFs before it wrote: the de-DE ServiceModel35.mfl derives from the
+    // BindingElement amendment ServiceModel.mfl puts into root\ServiceModel\ms_407 just before)
+    let mut fresh: Option<Repo> = None;
     for (i, (name, text)) in mofs.iter().enumerate() {
-        let (unit, rep) = plan_unit(repo, ctx, name, text, opts, i, &mut ts)
+        let cur = fresh.as_ref().unwrap_or(ctx);
+        let (unit, rep) = plan_unit(repo, cur, name, text, opts, i, &mut ts)
             .with_context(|| format!("planning {name}"))?;
         repo.apply_unit(&unit, next_rid).with_context(|| format!("writing {name}"))?;
+        if i + 1 < mofs.len() {
+            fresh = Some(Repo::new(repo.objects()?));
+        }
         report.units.push(unit);
         report.reports.push(rep);
     }

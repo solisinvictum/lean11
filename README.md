@@ -179,6 +179,20 @@ result file for file and value for value (registry hives, component store, WMI r
 itself varies between runs (times, session ids, random GUIDs). Installed test VMs pass `sfc /scannow`,
 `DISM /ScanHealth` and Windows Update.
 
+### .NET Framework 3.5
+
+`--netfx3` (in the TUI: Settings, ".NET Framework 3.5") turns on .NET Framework 3.5 (including 2.0) in the image, so
+older programs that need it run right after setup without Windows downloading the feature. The payload comes from the
+source media's own `sources\sxs` folder, nothing is downloaded. x64 images of 24H2, 25H2 and 26H2; not with Core mode or
+WinSxS trimming.
+
+```sh
+lean11 build Win11.iso --mode lean --netfx3 --updates --out lean11-netfx3.iso
+```
+
+With `--updates` the feature is turned on first, so the cumulative update and the .NET Framework update service it,
+the same order DISM uses. Like the update servicing, the enable session is native and checked against DISM.
+
 ### Setup questions
 
 After the first reboot Windows setup asks for the region, keyboard (and a second layout), network, account and
