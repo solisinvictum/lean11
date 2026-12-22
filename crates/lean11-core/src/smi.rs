@@ -111,7 +111,8 @@ fn typed(code: u32, text: &str) -> Vec<u8> {
             };
             v.to_le_bytes().to_vec()
         }
-        0x01 => (0..text.len() / 2).filter_map(|i| u8::from_str_radix(&text[2 * i..2 * i + 2], 16).ok()).collect(),
+        // hexBinary: byte pairs (no slicing inside a multi-byte character)
+        0x01 => text.as_bytes().as_chunks::<2>().0.iter().filter_map(|c| std::str::from_utf8(c).ok().and_then(|h| u8::from_str_radix(h, 16).ok())).collect(),
         _ if code & 0x8000 != 0 => multi(&text.split('\u{0}').filter(|s| !s.is_empty()).map(str::to_string).collect::<Vec<_>>()),
         _ => sz(text),
     }
@@ -136,8 +137,9 @@ fn element_values(ctx: &Ctx, e: roxmltree::Node) -> Vec<(String, u32, Vec<u8>)> 
         match (ns, n) {
             (None, "name") | (None, "type") => {}
             (None, "default") | (Some(WCM), "default") => {
-                // a multi-string default lists its strings separated by blanks
-                let data = if code & 0x8000 != 0 && code & 0xff == 0x0c { multi(&val.split_whitespace().map(|x| x.replace("&#x20;", " ")).collect::<Vec<_>>()) } else { typed(code, val) };
+                // a multi-string default lists its strings separated by blanks (roxmltree has already
+                // decoded character references, so an escaped blank splits as well)
+                let data = if code & 0x8000 != 0 && code & 0xff == 0x0c { multi(&val.split_whitespace().map(str::to_string).collect::<Vec<_>>()) } else { typed(code, val) };
                 v.push(("@default".into(), 0x1000_0000 | code, data))
             }
             (None, "minOccurs") | (None, "maxOccurs") => {

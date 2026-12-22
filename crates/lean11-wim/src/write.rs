@@ -64,6 +64,7 @@ impl Codec {
 
 thread_local! {
     /// One compressor per thread, reused while kind, block size and level stay the same.
+    #[allow(clippy::type_complexity)] // compressor cached per (kind, chunk size, level)
     static COMPRESSOR: std::cell::RefCell<Option<((C, u32, u32), lean11_codecs::Compressor)>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -283,7 +284,7 @@ impl<'a> WimWriter<'a> {
                     inflight.fetch_sub(b.size, Ordering::AcqRel);
                     next_write += 1;
                     written.store(next_write, Ordering::Release);
-                    let pct = if total == 0 { 100 } else { (done * 100 / total) as i64 };
+                    let pct = (done * 100).checked_div(total).unwrap_or(100) as i64;
                     if pct / 10 != last_tenth {
                         last_tenth = pct / 10;
                         log(&format!("Archiving file data: {:.2} GiB of {:.2} GiB ({pct}%) done", gib(done), gib(total)));
@@ -327,7 +328,7 @@ impl<'a> WimWriter<'a> {
                         if k >= count || failed.load(Ordering::Relaxed) {
                             return;
                         }
-                        while k >= written.load(Ordering::Acquire) + workers + 1 && !failed.load(Ordering::Relaxed) {
+                        while k > written.load(Ordering::Acquire) + workers && !failed.load(Ordering::Relaxed) {
                             std::thread::sleep(std::time::Duration::from_millis(5));
                         }
                         let r = (|| -> Result<Vec<u8>> {
@@ -470,11 +471,13 @@ fn gib(b: u64) -> f64 {
 }
 
 fn view<'v>(views: &'v mut HashMap<usize, View>, sources: &[&Wim], s: usize) -> Result<&'v mut View> {
-    if !views.contains_key(&s) {
-        let w = sources[s];
-        views.insert(s, (w.view()?, File::open(w.path())?, crate::native::SolidCache::default()));
-    }
-    Ok(views.get_mut(&s).unwrap())
+    Ok(match views.entry(s) {
+        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+        std::collections::hash_map::Entry::Vacant(e) => {
+            let w = sources[s];
+            e.insert((w.view()?, File::open(w.path())?, crate::native::SolidCache::default()))
+        }
+    })
 }
 
 fn read_file_checked(path: &Path, size: u64, hash: &[u8; 20]) -> Result<Vec<u8>> {

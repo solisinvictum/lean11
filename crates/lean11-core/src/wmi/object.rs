@@ -91,8 +91,8 @@ fn fixed<const N: usize>(raw: &[u8]) -> Result<[u8; N]> {
 }
 
 fn utf16le(b: &[u8]) -> Result<String> {
-    ensure!(b.len() % 2 == 0, "odd UTF-16 byte length");
-    let units: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    ensure!(b.len().is_multiple_of(2), "odd UTF-16 byte length");
+    let units: Vec<u16> = b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
     Ok(String::from_utf16(&units)?)
 }
 
@@ -166,7 +166,7 @@ pub fn dec_str(h: &[u8], o: usize) -> Result<(String, usize)> {
         let mut e = 0usize;
         loop {
             ensure!(e + 2 <= rest.len(), "unterminated UTF-16 string");
-            if rest[e] == 0 && rest[e + 1] == 0 && e % 2 == 0 {
+            if rest[e] == 0 && rest[e + 1] == 0 && e.is_multiple_of(2) {
                 break;
             }
             e += 1;
@@ -704,7 +704,7 @@ fn parse_cp(v: &[u8], p: usize, parent_slots: &[SlotInfo]) -> Result<(ClassPart,
     }
     let n = slots.len();
     ensure!(slots.keys().copied().eq(0..n), "nonconsecutive slots");
-    let nb = (2 * n + 7) / 8;
+    let nb = (2 * n).div_ceil(8);
     ensure!(nb <= nd.len(), "nd table truncated");
     let vt = &nd[nb..];
     let mut vsum = 0;
@@ -732,7 +732,7 @@ fn parse_cp(v: &[u8], p: usize, parent_slots: &[SlotInfo]) -> Result<(ClassPart,
     }
     ensure!(q <= p + el, "class part longer than its length");
     cp.pad = sl(v, q, p + el - q)?.to_vec();
-    if n % 4 != 0 {
+    if !n.is_multiple_of(4) {
         cp.nd_pad = Some(nd[nb - 1] >> (2 * (n % 4)));
     }
     Ok((cp, p + el))
@@ -798,7 +798,7 @@ fn enc_cp(cp: &ClassPart, replay: bool, rep: &mut Report) -> Result<Vec<u8>> {
     }
     let n = slots.len();
     ensure!(slots.keys().next_back().is_none_or(|&m| m < n), "nonconsecutive slots");
-    let nb = (2 * n + 7) / 8;
+    let nb = (2 * n).div_ceil(8);
     // unused trailing bit pairs: 11 derived, 01 base (only visible when n % 4 == 0 never, kept for parity)
     let mut nd = vec![if cp.deriv.is_empty() { 0x55u8 } else { 0xffu8 }; nb];
     let mut vsz = 0;
@@ -816,25 +816,23 @@ fn enc_cp(cp: &ClassPart, replay: bool, rep: &mut Report) -> Result<Vec<u8>> {
         );
         vt[*off..off + raw.len()].copy_from_slice(raw);
     }
-    if n % 4 != 0 {
+    if !n.is_multiple_of(4) {
         let mut padv: u32 = match cp.nd_pad {
             Some(p) if replay => p as u32,
             _ => 0xff >> (2 * (n % 4)),
         };
         if !replay {
-            if let Some((pn, pnd)) = cp.parent_nd {
-                if (pn + 3) / 4 == nb && pn < n {
+            if let Some((pn, pnd)) = cp.parent_nd
+                && pn.div_ceil(4) == nb && pn < n {
                     let sh = (n % 4) as i64 - (pn % 4) as i64;
                     ensure!(sh >= 0, "negative nd pad shift");
                     padv = (pnd.unwrap_or(0) as u32) >> sh;
                 }
-            }
-            if let Some(np) = cp.nd_pad {
-                if np as u32 != padv {
+            if let Some(np) = cp.nd_pad
+                && np as u32 != padv {
                     padv = np as u32; // undefined: unused bit pairs of the last nd byte
                     rep.add("nd_pad_bits", 1);
                 }
-            }
         }
         let sh = 2 * (n % 4);
         let last = nd[nb - 1] & (((1u32 << sh) - 1) as u8);
@@ -1341,8 +1339,8 @@ fn sim_rewrite(ps: &mut Ps, st: &St) {
 /// `CPropertyLookupTable::InsertProperty` incl. the table/data-table extension.
 fn sim_add_prop(ps: &mut Ps, p: &Prop) -> Result<St> {
     let tsz = tsize(p.ty)?;
-    let nd_old = (2 * ps.n + 7) / 8;
-    let nd_new = (2 * (ps.n + 1) + 7) / 8;
+    let nd_old = (2 * ps.n).div_ceil(8);
+    let nd_new = (2 * (ps.n + 1)).div_ceil(8);
     let total = ps.t(nd_new - nd_old + tsz);
     ps.realloc_and_compact(total);
     ps.dlen += nd_new - nd_old + tsz;
@@ -1490,7 +1488,7 @@ fn infer_hidden(params: &[Prop], heap: &[u8]) -> Option<Vec<Hidden>> {
 }
 
 fn param_nd_pad(n: usize, b0: u8) -> Option<u8> {
-    if n % 4 == 0 {
+    if n.is_multiple_of(4) {
         None
     } else if n < 4 {
         Some(0x18u8 >> (2 * n))
@@ -1500,7 +1498,7 @@ fn param_nd_pad(n: usize, b0: u8) -> Option<u8> {
 }
 
 fn cp_len(props: &[Prop], heap_len: usize) -> Result<usize> {
-    let nb = (2 * props.len() + 7) / 8;
+    let nb = (2 * props.len()).div_ceil(8);
     let mut vt = 0;
     for p in props {
         vt += tsize(p.ty)?;
@@ -1549,13 +1547,12 @@ fn build_param_cp(e: &EmbObj, rep: &mut Report) -> Result<ClassPart> {
         np.default = p.default.clone();
         np.name_ref = st.name_ref;
         np.info_ref = Some(iref as u32);
-        if p.state == 0 {
-            if let Some(ds) = &st.def_slot {
+        if p.state == 0
+            && let Some(ds) = &st.def_slot {
                 let (_, r, er) = dec_val_heap(&heap, p.ty, ds)?;
                 np.default_ref = r;
                 np.default_elem_refs = er;
             }
-        }
         if p.index == 0 {
             b0 = if p.state & 1 != 0 {
                 0xff
@@ -1723,11 +1720,10 @@ impl Repo {
         for (k, d) in objs {
             if let Some(i) = k.find("/CD_") {
                 let mut it = k.split('/');
-                if let (Some(ns), Some(cd)) = (it.next(), it.next()) {
-                    if let Some(h) = cd.get(3..67) {
+                if let (Some(ns), Some(cd)) = (it.next(), it.next())
+                    && let Some(h) = cd.get(3..67) {
                         cds.insert((ns.to_string(), h.to_string()), k.clone());
                     }
-                }
                 let _ = i;
             }
             map.insert(k, d);
@@ -1986,7 +1982,7 @@ fn parse_inst_with(
     let n = props.len();
     ensure!(props.keys().copied().eq(0..n), "nonconsecutive properties");
     let mut q = q0 + 9;
-    let nb = (2 * n + 7) / 8;
+    let nb = (2 * n).div_ceil(8);
     let nd = sl(data, q, nb)?;
     q += nb;
     let mut vsz = 0;
@@ -2077,7 +2073,7 @@ fn enc_inst(inst: &Instance, replay: bool) -> Result<Vec<u8>> {
     let mut hp = Heap::new(if replay { Some(inst.heap_raw.as_slice()) } else { None });
     let nref = hp.put(&enc_str(&inst.classname), if replay { Some(inst.name_ref) } else { None })?;
     let n = inst.values.len();
-    let nb = (2 * n + 7) / 8;
+    let nb = (2 * n).div_ceil(8);
     let mut nd = vec![0xffu8; nb];
     let mut vsz = 0;
     for v in &inst.values {
@@ -2106,7 +2102,7 @@ fn enc_inst(inst: &Instance, replay: bool) -> Result<Vec<u8>> {
         ensure!(v.offset + raw.len() <= vt.len(), "slot outside value table");
         vt[v.offset..v.offset + raw.len()].copy_from_slice(&raw);
     }
-    if n % 4 != 0 {
+    if !n.is_multiple_of(4) {
         let pv: u32 = if replay { inst.nd_pad.unwrap_or(0) as u32 } else { 0 };
         let sh = 2 * (n % 4);
         let v = ((nd[nb - 1] as u32) & ((1 << sh) - 1)) | (pv << sh);

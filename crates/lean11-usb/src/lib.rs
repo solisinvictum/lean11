@@ -65,7 +65,7 @@ fn recheck(path: &str, size: u64, serial: &str) -> Result<Device> {
 fn pct_logger<'a>(what: &'a str, log: &'a mut dyn FnMut(&str)) -> impl FnMut(u64, u64) + 'a {
     let mut last = u64::MAX;
     move |done, total| {
-        let p = if total == 0 { 100 } else { done * 100 / total };
+        let p = (done * 100).checked_div(total).unwrap_or(100);
         if p / 5 != last {
             last = p / 5;
             log(&format!("{what}: {} of {} ({p}%)", devices::human(done), devices::human(total)));

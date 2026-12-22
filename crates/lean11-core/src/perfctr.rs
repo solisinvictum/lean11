@@ -284,7 +284,7 @@ mod tests {
 /// Text of a legacy counter INI or symbol file: UTF-16LE with BOM, else UTF-8 (lossy).
 pub fn ini_text(b: &[u8]) -> String {
     match b.strip_prefix(&[0xff, 0xfe]) {
-        Some(r) => String::from_utf16_lossy(&r.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()),
+        Some(r) => String::from_utf16_lossy(&r.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()),
         None => String::from_utf8_lossy(b.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(b)).into_owned(),
     }
 }
@@ -312,6 +312,9 @@ pub fn ini_sections(t: &str) -> std::collections::HashMap<String, Vec<(String, S
     s
 }
 
+/// (names, helps) of one language: (index, text).
+pub type LangStrings = (Vec<(u32, String)>, Vec<(u32, String)>);
+
 /// A legacy (lodctr INI) counter driver ready to register at `base` (Perflib Last Counter + 2):
 /// its object indexes, the last index and per language code (`009`) the name and help strings
 /// sorted by index.
@@ -319,7 +322,7 @@ pub struct LegacyDriver {
     pub name: String,
     pub objects: Vec<u32>,
     pub last: u32,
-    pub strings: std::collections::BTreeMap<String, (Vec<(u32, String)>, Vec<(u32, String)>)>,
+    pub strings: std::collections::BTreeMap<String, LangStrings>,
 }
 
 /// Lays out a legacy counter INI (`[info] drivername/symbolfile`, `[objects]`, `[text]`
@@ -360,7 +363,7 @@ pub fn legacy_driver(ini: &str, symbols: &str, base: u32) -> Option<LegacyDriver
     }
     let langs: Vec<String> = s.get("languages").into_iter().flatten().map(|(k, _)| k.to_ascii_uppercase()).collect();
     let mut last = base;
-    let mut strings: std::collections::BTreeMap<String, (Vec<(u32, String)>, Vec<(u32, String)>)> = Default::default();
+    let mut strings: std::collections::BTreeMap<String, LangStrings> = Default::default();
     for lang in &langs {
         let (mut names, mut helps) = (Vec::new(), Vec::new());
         for (k, o) in &sym {
@@ -383,7 +386,8 @@ pub fn legacy_driver(ini: &str, symbols: &str, base: u32) -> Option<LegacyDriver
 /// Appends strings to a perfcLLL/perfhLLL.dat (UTF-16LE `index\0text\0`..., closed by one more
 /// `\0`).
 pub fn append_perf_strings(data: &[u8], add: &[(u32, String)]) -> Vec<u8> {
-    let mut v = data.strip_suffix(&[0, 0]).unwrap_or(data).to_vec();
+    // only the closing empty string goes: the last text's own terminator stays
+    let mut v = if data == [0, 0] { Vec::new() } else { data.strip_suffix(&[0, 0, 0, 0]).map(|d| [d, &[0, 0]].concat()).unwrap_or_else(|| data.to_vec()) };
     for (i, t) in add {
         for s in [i.to_string(), t.clone()] {
             v.extend(s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
@@ -396,6 +400,16 @@ pub fn append_perf_strings(data: &[u8], add: &[(u32, String)]) -> Vec<u8> {
 #[cfg(test)]
 mod legacy_tests {
     use super::*;
+
+    #[test]
+    fn append_keeps_the_last_terminator() {
+        let u = |t: &str| t.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+        let want = u("1\0A\x002\0B\0\0");
+        // closed file, file without the closing empty string, empty file
+        assert_eq!(append_perf_strings(&u("1\0A\0\0"), &[(2, "B".into())]), want);
+        assert_eq!(append_perf_strings(&u("1\0A\0"), &[(2, "B".into())]), want);
+        assert_eq!(append_perf_strings(&[0, 0], &[(2, "B".into())]), u("2\0B\0\0"));
+    }
 
     #[test]
     fn legacy_driver_layout_and_append() {
@@ -411,7 +425,7 @@ mod legacy_tests {
         assert_eq!(d.strings["007"].0, vec![(100, "Demo".to_string())]);
         let base: Vec<u8> = "1\0x\0\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
         let out = append_perf_strings(&base, &[(100, "Demo".into())]);
-        let want: Vec<u8> = "1\0x\0100\0Demo\0\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let want: Vec<u8> = "1\0x\x00100\0Demo\0\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
         assert_eq!(out, want);
     }
 }

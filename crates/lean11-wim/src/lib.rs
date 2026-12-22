@@ -184,7 +184,7 @@ fn progress_percent(line: &str) -> Option<i32> {
 }
 
 macro_rules! os {
-    ($($a:expr),* $(,)?) => { vec![$(std::ffi::OsStr::new($a)),*] };
+    ($($a:expr),* $(,)?) => { [$(std::ffi::OsStr::new($a)),*] };
 }
 
 /// True unless `LEAN11_WIMLIB=1` selects the wimlib fallback.
@@ -259,7 +259,7 @@ pub fn info_from_header(read: &mut dyn FnMut(u64, usize) -> Result<Vec<u8>>) -> 
         bail!("WIM has no usable XML data");
     }
     let xml = read(offset, size as usize)?;
-    let units: Vec<u16> = xml.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let units: Vec<u16> = xml.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
     Ok(parse_xml(String::from_utf16_lossy(&units).trim_start_matches('\u{feff}')))
 }
 
@@ -315,7 +315,7 @@ pub fn export(src: &Path, index: u32, dest: &Path, compression: Compression, log
         return write::export(src, index, dest, compression, log);
     }
     let idx = index.to_string();
-    let mut args = os!["export", src.as_os_str(), &idx, dest.as_os_str()];
+    let mut args = os!["export", src.as_os_str(), &idx, dest.as_os_str()].to_vec();
     let comp = compression.args();
     args.extend(comp.iter().map(std::ffi::OsStr::new));
     args.push(std::ffi::OsStr::new("--check"));
@@ -327,7 +327,7 @@ pub fn export_all(src: &Path, dest: &Path, compression: Compression, log: Log) -
     if native() {
         return write::export_images(src, &[], dest, compression, log);
     }
-    let mut args = os!["export", src.as_os_str(), "all", dest.as_os_str()];
+    let mut args = os!["export", src.as_os_str(), "all", dest.as_os_str()].to_vec();
     let comp = compression.args();
     args.extend(comp.iter().map(std::ffi::OsStr::new));
     run(&args, log).map(|_| ())
@@ -411,6 +411,7 @@ pub struct Mount {
     inner: MountKind,
 }
 
+#[allow(clippy::large_enum_variant)] // one per mount
 enum MountKind {
     Native(workspace::Workspace),
     Fuse(FuseMount),

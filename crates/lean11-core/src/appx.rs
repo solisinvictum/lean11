@@ -79,7 +79,7 @@ pub fn list_from_hive(software: &Hive) -> Result<Vec<ProvisionedApp>> {
             dependencies,
         });
     }
-    out.sort_by(|a, b| a.package_name.to_lowercase().cmp(&b.package_name.to_lowercase()));
+    out.sort_by_key(|a| a.package_name.to_lowercase());
     Ok(out)
 }
 

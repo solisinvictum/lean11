@@ -266,6 +266,10 @@ impl Recipe {
         if self.netfx3 && self.trims_winsxs() {
             bail!(".NET Framework 3.5 cannot be combined with Core or WinSxS trimming.");
         }
+        // NetFx3 leaves pending operations, which the component payload removal refuses (service_mounted)
+        if self.netfx3 && self.actions.iter().any(|a| a.kind == inventory::Kind::ComponentPayload && a.mode == inventory::Mode::Remove) {
+            bail!(".NET Framework 3.5 cannot be combined with removing component payloads (it leaves pending operations).");
+        }
         if (self.removes_winre() || self.trims_winsxs()) && !self.core_acknowledged {
             bail!("Irreversible on the installed system, acknowledgement required (--accept-core): {}.", self.irreversible_choices().join(", "));
         }
@@ -273,11 +277,10 @@ impl Recipe {
             bail!("Custom removals require acknowledgement of the risk of an unbootable image.");
         }
         self.setup_answers.validate()?;
-        if let Some(k) = &self.ssh_authorized_key {
-            if ssh::authorized_keys(k).is_none() {
+        if let Some(k) = &self.ssh_authorized_key
+            && ssh::authorized_keys(k).is_none() {
                 bail!("The SSH key is not a valid OpenSSH public key (expected one key per line, e.g. 'ssh-ed25519 AAAA... comment').");
             }
-        }
         let mut seen = std::collections::HashSet::new();
         for a in &self.actions {
             if !seen.insert((a.kind, a.identity.clone())) {
@@ -488,9 +491,11 @@ pub struct Checkpoint {
     pub working: Option<(u64, String)>,
     /// Staged media files (relative path → length, SHA-256); nothing else may be present.
     pub media: std::collections::BTreeMap<String, (u64, String)>,
+    /// The .NET Framework 3.5 OnDemand CAB copied into the job directory (length, SHA-256).
+    #[serde(default)]
+    pub netfx3_cab: Option<(u64, String)>,
 }
 
-/// Windows 11 client, build 22621 or newer.
 /// The .NET Framework 3.5 OnDemand CAB of the setup media (x64), and its copy in the job directory.
 const NETFX3_CAB: &str = "sources/sxs/Microsoft-Windows-NetFx3-OnDemand-Package~31bf3856ad364e35~amd64~~.cab";
 const NETFX3_CAB_LOCAL: &str = "netfx3-ondemand.cab";
@@ -505,6 +510,7 @@ fn netfx3_supported(img: &ImageInfo) -> Result<()> {
     Ok(())
 }
 
+/// Windows 11 client, build 22621 or newer.
 fn validate_image(img: &ImageInfo) -> Result<()> {
     let build: u32 = img.build.parse().unwrap_or(0);
     if build < 22621 {
@@ -684,6 +690,9 @@ impl<'a> Builder<'a> {
         let images = source_images(&recipe.source)?;
         let img = lean11_wim::select(&images, recipe.edition.as_deref())?;
         validate_image(img)?;
+        if recipe.netfx3 {
+            netfx3_supported(img)?;
+        }
         check_host(work, &recipe.output, (40 * GIB).max(img.total_bytes.saturating_mul(3) + 10 * GIB))?;
         let digest = recipe_digest(&recipe)?;
         let dir = work.join(format!("lean11-{}", uuid::Uuid::new_v4().simple()));
@@ -1005,6 +1014,7 @@ impl<'a> Builder<'a> {
                 self.dir.join("setup"),
                 self.dir.join("compress"),
                 self.dir.join("update"),
+                self.dir.join(NETFX3_CAB_LOCAL),
             ] {
                 if p.is_dir() {
                     let _ = fs::remove_dir_all(&p);
@@ -1127,6 +1137,8 @@ impl<'a> Builder<'a> {
                 let mut f = std::io::BufWriter::new(fs::File::create(self.dir.join(NETFX3_CAB_LOCAL))?);
                 r.copy_file(cab, &mut f)?;
                 f.flush()?;
+                drop(f);
+                self.job.checkpoint.netfx3_cab = Some(file_digest(&self.dir.join(NETFX3_CAB_LOCAL))?);
             }
             let inst = entries
                 .iter()
@@ -1148,6 +1160,7 @@ impl<'a> Builder<'a> {
                 let cab = lean11_wim::resolve_ci_user(&src, NETFX3_CAB)
                     .ok_or_else(|| anyhow!("the source has no {NETFX3_CAB} (needed for .NET Framework 3.5)"))?;
                 fs::copy(&cab, self.dir.join(NETFX3_CAB_LOCAL))?;
+                self.job.checkpoint.netfx3_cab = Some(file_digest(&self.dir.join(NETFX3_CAB_LOCAL))?);
             }
         } else {
             bail!("source {} not found", src.display());
@@ -1201,6 +1214,10 @@ impl<'a> Builder<'a> {
         let cab = self.dir.join(NETFX3_CAB_LOCAL);
         if !cab.is_file() {
             bail!("{} is missing (prepared from the source's {NETFX3_CAB})", cab.display());
+        }
+        // a resumed job only installs the CAB it copied itself
+        if self.job.checkpoint.netfx3_cab.as_ref() != Some(&file_digest(&cab)?) {
+            bail!("{} changed after it was prepared, so it cannot be trusted. Start a new build.", cab.display());
         }
         let work = self.dir.join("update-nfx");
         let _ = fs::remove_dir_all(&work);
@@ -1270,12 +1287,11 @@ impl<'a> Builder<'a> {
         let _ = fs::remove_dir_all(&work);
         let mut mount = Mount::rw(&self.working_wim(), 1, &mount_dir, &mut |l| self.log(l))?;
         // .NET Framework 3.5 first, so the cumulative updates service its packages too (DISM order)
-        if self.job.recipe.netfx3 {
-            if let Err(e) = self.enable_netfx3(&mut mount) {
+        if self.job.recipe.netfx3
+            && let Err(e) = self.enable_netfx3(&mut mount) {
                 let _ = mount.discard(&mut |_| {});
                 return Err(e);
             }
-        }
         if lcu_current {
             self.log(&format!("   The image is already at build {}.{image_rev} ({} brings {}): its cumulative update is skipped", img.build, lcu.kb, set.target_build));
         } else {
@@ -2551,7 +2567,7 @@ impl<'a> Builder<'a> {
                     let b = fs::read(&ini)?;
                     match b.strip_prefix(&[0xff, 0xfe]) {
                         Some(body) if body.len() % 2 == 0 => {
-                            let u: Vec<u16> = body.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                            let u: Vec<u16> = body.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
                             (Some(String::from_utf16(&u).map_err(|_| anyhow!("the image's gpt.ini is not valid UTF-16"))?), true)
                         }
                         _ => (Some(String::from_utf8(b).map_err(|_| anyhow!("the image's gpt.ini is neither UTF-8 nor UTF-16"))?), false),
@@ -2605,9 +2621,10 @@ impl<'a> Builder<'a> {
         let _ = fs::remove_dir_all(&partial_dir);
         self.log(&format!("{}: {:.2} GiB", comp.file_name(), fs::metadata(&dest)?.len() as f64 / 1073741824.0));
         self.log("Hashing the compressed image…");
-        for old in ["sources/install.wim", "sources/install.esd"] {
-            self.job.checkpoint.media.remove(old);
-        }
+        self.job
+            .checkpoint
+            .media
+            .retain(|k, _| !k.eq_ignore_ascii_case("sources/install.wim") && !k.eq_ignore_ascii_case("sources/install.esd"));
         self.record_media(&format!("sources/{}", comp.file_name()))?;
         // the working image is only needed until a verified compressed checkpoint exists
         if !self.job.recipe.keep_work {
@@ -2662,12 +2679,9 @@ impl<'a> Builder<'a> {
             if legacy {
                 let exe = ["sources/setup_old.exe", "sources/setup.exe"]
                     .into_iter()
-                    .find(|p| lean11_wim::resolve_ci(&m.dir, p).is_some())
-                    .ok_or_else(|| anyhow!("This Windows Setup image has no legacy installer. Core/component-store removals require media containing sources\\setup.exe."))?;
-                if lean11_wim::resolve_ci(&m.dir, exe).and_then(|f| f.metadata().ok()).is_none_or(|x| x.len() == 0) {
-                    bail!("The legacy installer in the Windows Setup image is empty.");
-                }
-                let sys32 = lean11_wim::resolve_ci(&m.dir, "Windows/System32").unwrap();
+                    .find(|p| lean11_wim::resolve_ci(&m.dir, p).and_then(|f| f.metadata().ok()).is_some_and(|x| x.len() > 0))
+                    .ok_or_else(|| anyhow!("This Windows Setup image has no usable legacy installer. Core/component-store removals require media containing sources\\setup.exe."))?;
+                let sys32 = lean11_wim::resolve_ci(&m.dir, "Windows/System32").ok_or_else(|| anyhow!("the Windows Setup image has no Windows\\System32"))?;
                 let content = format!("[LaunchApps]\r\n%SYSTEMROOT%\\System32\\wpeinit.exe\r\n%SYSTEMDRIVE%\\{}\r\n", exe.replace('/', "\\"));
                 let ini = lean11_wim::resolve_or_new(&sys32, "winpeshl.ini")?;
                 fs::write(&ini, &content)?;
@@ -2688,6 +2702,7 @@ impl<'a> Builder<'a> {
         let edited = lean11_wim::info(&boot)?;
         let idx = |v: &[ImageInfo]| v.iter().map(|i| i.index).collect::<Vec<_>>();
         if idx(&edited) != idx(&images) {
+            let _ = fs::remove_dir_all(&private_dir);
             bail!("The edited Windows Setup image no longer lists its original indexes. The staged boot.wim was left unchanged.");
         }
         fs::rename(&boot, &staged)?;
@@ -2877,7 +2892,7 @@ pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
         o.mode(0o600);
         let f = o.open(path)?;
         f.set_permissions(fs::Permissions::from_mode(0o600))?;
-        return (&f).write_all(data);
+        (&f).write_all(data)
     }
     #[cfg(not(unix))]
     {
@@ -2925,6 +2940,34 @@ pub fn recipe_for(mode: Mode, source: PathBuf, output: PathBuf) -> Recipe {
     }
 }
 
+/// Replaces `dst` with a copy of `src` without leaving a truncated `dst` behind on failure: the copy is
+/// written next to it and renamed over it.
+/// An entry of an extracted image, found case-insensitively, that is a real file (or directory with
+/// `dir`) inside `root`: a link of a foreign image (a boot.wim off the media) is refused, so copying or
+/// writing through it cannot reach files outside the image.
+fn image_entry(root: &Path, rel: &str, dir: bool) -> Result<Option<PathBuf>> {
+    // a link anywhere below root is an error (resolve_or_new), a missing entry is None
+    let p = lean11_wim::resolve_or_new(root, rel).with_context(|| format!("the image's {rel}"))?;
+    let Ok(meta) = fs::symlink_metadata(&p) else { return Ok(None) };
+    let inside = fs::canonicalize(&p)?.starts_with(fs::canonicalize(root)?);
+    if meta.file_type().is_symlink() || !inside || (if dir { !meta.is_dir() } else { !meta.is_file() }) {
+        bail!("the image's {rel} is a link or not a regular {}; refusing to use it", if dir { "folder" } else { "file" });
+    }
+    Ok(Some(p))
+}
+
+fn replace_file(src: &Path, dst: &Path) -> Result<()> {
+    let tmp = dst.with_file_name(format!("{}.lean11-new", dst.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
+    if let Err(e) = fs::copy(src, &tmp) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    fs::rename(&tmp, dst).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2964,32 +3007,4 @@ mod tests {
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
         fs::remove_dir(&dir).unwrap();
     }
-}
-
-/// Replaces `dst` with a copy of `src` without leaving a truncated `dst` behind on failure: the copy is
-/// written next to it and renamed over it.
-/// An entry of an extracted image, found case-insensitively, that is a real file (or directory with
-/// `dir`) inside `root`: a link of a foreign image (a boot.wim off the media) is refused, so copying or
-/// writing through it cannot reach files outside the image.
-fn image_entry(root: &Path, rel: &str, dir: bool) -> Result<Option<PathBuf>> {
-    // a link anywhere below root is an error (resolve_or_new), a missing entry is None
-    let p = lean11_wim::resolve_or_new(root, rel).with_context(|| format!("the image's {rel}"))?;
-    let Ok(meta) = fs::symlink_metadata(&p) else { return Ok(None) };
-    let inside = fs::canonicalize(&p)?.starts_with(fs::canonicalize(root)?);
-    if meta.file_type().is_symlink() || !inside || (if dir { !meta.is_dir() } else { !meta.is_file() }) {
-        bail!("the image's {rel} is a link or not a regular {}; refusing to use it", if dir { "folder" } else { "file" });
-    }
-    Ok(Some(p))
-}
-
-fn replace_file(src: &Path, dst: &Path) -> Result<()> {
-    let tmp = dst.with_file_name(format!("{}.lean11-new", dst.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
-    if let Err(e) = fs::copy(src, &tmp) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e.into());
-    }
-    fs::rename(&tmp, dst).inspect_err(|_| {
-        let _ = fs::remove_file(&tmp);
-    })?;
-    Ok(())
 }

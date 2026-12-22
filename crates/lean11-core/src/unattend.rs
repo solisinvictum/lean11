@@ -100,16 +100,14 @@ pub fn check_account(name: &str) -> Result<()> {
 impl SetupAnswers {
     /// Checks the given values (also when the answers are off, so a saved recipe stays valid).
     pub fn validate(&self) -> Result<()> {
-        if let Some(l) = &self.locale {
-            if !valid_locale(l) {
+        if let Some(l) = &self.locale
+            && !valid_locale(l) {
                 bail!("{l} is not a language tag like de-DE or en-GB.");
             }
-        }
-        if let Some(k) = &self.keyboard {
-            if !valid_keyboard(k) {
+        if let Some(k) = &self.keyboard
+            && !valid_keyboard(k) {
                 bail!("{k} is not a keyboard like de-DE, de-CH or 0407:00000407 (several separated by ;).");
             }
-        }
         if let Some(a) = &self.account {
             check_account(a)?;
         }

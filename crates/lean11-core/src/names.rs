@@ -166,11 +166,10 @@ pub fn humanize(id: &str) -> String {
         if i > 0 && c.is_uppercase() {
             let prev = chars[i - 1];
             let next_lower = chars.get(i + 1).is_some_and(|n| n.is_lowercase());
-            if prev.is_lowercase() || (prev.is_uppercase() && next_lower) || prev.is_ascii_digit() {
-                if !out.ends_with(' ') {
+            if (prev.is_lowercase() || (prev.is_uppercase() && next_lower) || prev.is_ascii_digit())
+                && !out.ends_with(' ') {
                     out.push(' ');
                 }
-            }
         }
         out.push(c);
     }

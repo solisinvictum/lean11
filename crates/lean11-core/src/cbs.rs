@@ -671,7 +671,7 @@ impl Store {
                 state,
             });
         }
-        out.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+        out.sort_by_key(|a| a.name.to_ascii_lowercase());
         out
     }
 
@@ -1072,9 +1072,9 @@ pub fn map_destination(dest: &str, wow64: bool) -> Option<String> {
 /// update's files. The removal path keeps the narrow set.
 pub fn map_destination_ext(dest: &str, wow64: bool, all: bool) -> Option<String> {
     let dest = dest.trim_end_matches('\\');
-    let (var, rest) = match dest.strip_prefix("$(") {
-        Some(r) => r.split_once(')')?,
-        None => return None,
+    let (var, rest) = {
+        let r = dest.strip_prefix("$(")?;
+        r.split_once(')')?
     };
     let base = match var.to_ascii_lowercase().as_str() {
         "runtime.windows" => "Windows",

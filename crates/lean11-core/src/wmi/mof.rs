@@ -40,7 +40,7 @@ pub fn read_mof(raw: &[u8]) -> Result<String> {
     if raw.starts_with(&[0xff, 0xfe]) || raw.starts_with(&[0xfe, 0xff]) {
         let le = raw[0] == 0xff;
         let units: Vec<u16> = raw[2..]
-            .chunks_exact(2)
+            .as_chunks::<2>().0.iter()
             .map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) })
             .collect();
         return Ok(String::from_utf16_lossy(&units));
@@ -252,9 +252,7 @@ pub fn lex(text: &str) -> Result<Vec<Tok>> {
         if c == '\n' {
             line += 1;
             i += 1;
-        } else if matches!(c, ' ' | '\t' | '\r' | '\u{feff}' | '\0') {
-            i += 1;
-        } else if c == '\\' && is_continuation(&t, i) {
+        } else if matches!(c, ' ' | '\t' | '\r' | '\u{feff}' | '\0') || (c == '\\' && is_continuation(&t, i)) {
             i += 1;
         } else if starts_with_at(&t, i, "//") {
             while i < n && t[i] != '\n' {
@@ -757,17 +755,15 @@ impl Parser {
     fn qual_decl(&mut self) -> Result<QualDecl> {
         self.next()?;
         let mut d = QualDecl { name: self.next_text()?, ..QualDecl::default() };
-        if self.isp(':') {
-            if let Some(Tok { k: Tk::Id(s), .. }) = self.t.get(self.i + 1) {
-                if flavor_word(&s.to_lowercase()).is_some() {
+        if self.isp(':')
+            && let Some(Tok { k: Tk::Id(s), .. }) = self.t.get(self.i + 1)
+                && flavor_word(&s.to_lowercase()).is_some() {
                     self.next()?;
                     d.ops = self.flavors()?;
                     d.only_flavor = true;
                     self.expect(';')?;
                     return Ok(d);
                 }
-            }
-        }
         self.expect(':')?;
         d.ty = self.next_text()?.to_lowercase();
         if self.isp('[') {
@@ -1634,11 +1630,10 @@ impl<'a> Compiler<'a> {
         if let Some(c) = self.classes.get(&k) {
             return Ok(Some(c.clone()));
         }
-        if let Some(repo) = self.repo {
-            if let Ok((_, key)) = repo.find_class(&format!("NS_{}", sha(ns)), name) {
+        if let Some(repo) = self.repo
+            && let Ok((_, key)) = repo.find_class(&format!("NS_{}", sha(ns)), name) {
                 return Ok(Some(repo.class_for(&key)?));
             }
-        }
         Ok(None)
     }
 
@@ -1789,7 +1784,7 @@ impl<'a> Compiler<'a> {
         if cd.cp.nd_pad.is_some() {
             return cd.cp.nd_pad;
         }
-        if n % 4 == 0 { None } else { Some((0xffu32 >> (2 * (n % 4))) as u8) }
+        if n.is_multiple_of(4) { None } else { Some((0xffu32 >> (2 * (n % 4))) as u8) }
     }
 
     fn do_class(&mut self, d: &ClassDecl) -> Result<()> {
@@ -1799,13 +1794,11 @@ impl<'a> Compiler<'a> {
         }
         let ns = self.ns.clone();
         let mut sup = d.sup.clone().unwrap_or_default();
-        if !sup.is_empty() {
-            if let Some(p0) = self.get_cd(&ns, &sup)? {
-                if let Some(n) = &p0.cp.name {
+        if !sup.is_empty()
+            && let Some(p0) = self.get_cd(&ns, &sup)?
+                && let Some(n) = &p0.cp.name {
                     sup = n.clone(); // the real name (case) of the superclass is stored
                 }
-            }
-        }
         let depth: u32 = if sup.is_empty() { 0 } else { self.depth(&ns, &sup)? + 1 };
         let ent = if sup.is_empty() { BTreeMap::new() } else { self.table(&ns, &sup)? };
         let n0 = ent.len();
@@ -1868,11 +1861,10 @@ impl<'a> Compiler<'a> {
                 None => vec![0xffu8; tsize(e.ty)?],
             };
             let st = if has { 2 } else { 3 };
-            if has && !matches!(e.ty & 0xff, 0x08 | 0x65 | 0x66 | 0x0d) && e.ty & 0x2000 == 0 {
-                if let Some(v) = &e.default {
+            if has && !matches!(e.ty & 0xff, 0x08 | 0x65 | 0x66 | 0x0d) && e.ty & 0x2000 == 0
+                && let Some(v) = &e.default {
                     raw = enc_inline(e.ty, v)?;
                 }
-            }
             inh.push(InhSlot { index: *i, ty: e.ty, offset: e.offset, state: st, raw });
         }
         let mut cq = make_quals(&d.quals);
@@ -1905,8 +1897,7 @@ impl<'a> Compiler<'a> {
             let quals = make_quals(&m.quals);
             let mut ins: Vec<Prop> = Vec::new();
             let mut outs: Vec<Prop> = Vec::new();
-            let mut idcount = 0i64;
-            for a in params {
+            for (idcount, a) in (0i64..).zip(params) {
                 let names: Vec<String> = a.quals.iter().map(|q| q.name.to_lowercase()).collect();
                 let isin = names.iter().any(|n| n == "in");
                 let isout = names.iter().any(|n| n == "out");
@@ -1918,7 +1909,6 @@ impl<'a> Compiler<'a> {
                 if !explicit_id {
                     qs.push(Qual::new(Name::text("ID"), 0x11, 3, Value::Int(idcount)));
                 }
-                idcount += 1;
                 let mut pr = Prop::new(known_name(&a.name), ty, 0, 0);
                 pr.quals = qs;
                 pr.state = state;
@@ -2069,11 +2059,10 @@ impl<'a> Compiler<'a> {
     /// Security descriptor of the `__thisNAMESPACE` instance of namespace `ns`: compiled earlier or stored.
     fn parent_sd(&self, ns: &str) -> Result<Option<Vec<u8>>> {
         for (n, item) in self.out.iter().rev() {
-            if let Item::Instance(m) = item {
-                if m.classname == "__thisNAMESPACE" && n.to_uppercase() == ns.to_uppercase() {
+            if let Item::Instance(m) = item
+                && m.classname == "__thisNAMESPACE" && n.to_uppercase() == ns.to_uppercase() {
                     return Ok(m.values.first().and_then(|v| v.value.as_ref()).and_then(value_bytes));
                 }
-            }
         }
         if let Some(repo) = self.repo {
             let prefix = format!("NS_{}/", sha(ns));

@@ -285,11 +285,10 @@ fn parse_instance(ctx: &Repo, key: &str, data: &[u8]) -> Option<Instance> {
 impl Planner<'_, '_> {
     fn lookup(&self, ns: &str, name: &str) -> Option<Rc<ClassDef>> {
         for (n, it) in self.comp.out.iter().rev() {
-            if let Item::Class(c) = it {
-                if n.eq_ignore_ascii_case(ns) && c.cp.name.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(name)) {
+            if let Item::Class(c) = it
+                && n.eq_ignore_ascii_case(ns) && c.cp.name.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(name)) {
                     return Some(Rc::new(c.clone()));
                 }
-            }
         }
         let (_, key) = self.ctx.find_class(&ns_key(ns), name).ok()?;
         self.ctx.class_for(&key).ok()
@@ -385,14 +384,13 @@ impl Planner<'_, '_> {
     }
 
     fn stored_instance(&self, path: &str) -> Option<Instance> {
-        if self.repo.location(path).is_none() {
-            return None;
-        }
+        self.repo.location(path)?;
         let bytes = self.repo.read_object(path).ok()?;
         parse_instance(self.ctx, path, &bytes)
     }
 
     /// `PutInstance` for an instance with the given bytes; `old` is the stored instance it replaces.
+    #[allow(clippy::too_many_arguments)]
     fn put_instance(
         &self,
         ns: &str,
@@ -485,11 +483,10 @@ impl Planner<'_, '_> {
             let Some(data) = self.ctx.get(k) else { continue };
             let Some(i) = parse_instance(self.ctx, k, data) else { continue };
             for v in &i.values {
-                if v.name.as_text().eq_ignore_ascii_case("name") {
-                    if let Some(Value::Str(n)) = &v.value {
+                if v.name.as_text().eq_ignore_ascii_case("name")
+                    && let Some(Value::Str(n)) = &v.value {
                         kids.push(format!("{ns}\\{n}"));
                     }
-                }
             }
         }
         for kid in kids {
@@ -527,8 +524,8 @@ fn plan_unit(
     let mut instance_writes = 0usize;
 
     // 1. WMI core start: __CIMOMIdentification (first file only)
-    if index == 0 {
-        if let Some(ver) = &opts.cimom_version {
+    if index == 0
+        && let Some(ver) = &opts.cimom_version {
             for ns in &opts.cimom_namespaces {
                 let ts1 = *ts + 1;
                 let edit = |i: &mut Instance| {
@@ -550,7 +547,6 @@ fn plan_unit(
                 }
             }
         }
-    }
 
     // 2. instances in compile order
     for (ns, it) in &comp.out {

@@ -8,6 +8,7 @@ use lean11_core::update_apply::*;
 use lean11_msdl::{Arch, Catalog};
 
 mod picker;
+mod term;
 mod tui;
 mod usb;
 use usb::UsbArgs;
@@ -20,6 +21,7 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)] // parsed once from the command line
 enum Cmd {
     /// Download the latest Windows 11 ISO from Microsoft
     Download {

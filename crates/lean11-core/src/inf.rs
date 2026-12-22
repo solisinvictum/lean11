@@ -26,14 +26,14 @@ pub struct Inf {
 /// (bytes as Latin-1, which is what inbox INFs use).
 pub fn decode(raw: &[u8]) -> String {
     if raw.starts_with(&[0xff, 0xfe]) {
-        return String::from_utf16_lossy(&raw[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>());
+        return String::from_utf16_lossy(&raw[2..].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>());
     }
     if raw.starts_with(&[0xef, 0xbb, 0xbf]) {
         return String::from_utf8_lossy(&raw[3..]).into_owned();
     }
     // UTF-16LE without BOM: every second byte zero in the first characters
     if raw.len() >= 4 && raw[1] == 0 && raw[3] == 0 {
-        return String::from_utf16_lossy(&raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>());
+        return String::from_utf16_lossy(&raw.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>());
     }
     raw.iter().map(|&b| b as char).collect()
 }

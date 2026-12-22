@@ -1812,8 +1812,7 @@ pub(crate) mod tests {
 
     #[test]
     fn page_file_allocation_rules() {
-        let mut sec = Section::default();
-        sec.entries = vec![[NOPHYS, 0, 0, 0, 0, 0]; 11];
+        let sec = Section { entries: vec![[NOPHYS, 0, 0, 0, 0, 0]; 11], ..Default::default() };
         let mut pf = PageFile::new(&sec, Vec::new(), 1);
         pf.free = vec![(7, 0), (5, 0), (3, AGE_INIT)];
         pf.next_new = 9;
@@ -1830,9 +1829,7 @@ pub(crate) mod tests {
 
     #[test]
     fn page_file_copy_on_write_and_checkpoint() {
-        let mut sec = Section::default();
-        sec.entries = vec![[0, 0, 0, 0, 1, 1]];
-        sec.phys_count = 1;
+        let sec = Section { entries: vec![[0, 0, 0, 0, 1, 1]], phys_count: 1, ..Default::default() };
         let mut pf = PageFile::new(&sec, vec![vec![0; PAGE]], 2);
         let mut a = vec![0u8; PAGE];
         a[0] = 9;
@@ -1930,9 +1927,7 @@ pub(crate) mod tests {
 
     #[test]
     fn btree_delete_everything_with_merges_and_steals() {
-        let mut sec = Section::default();
-        sec.entries = vec![[0, 0, 0, 1, 0, 0], [1, 0, 0, 0, 0, 0]];
-        sec.phys_count = 2;
+        let sec = Section { entries: vec![[0, 0, 0, 1, 0, 0], [1, 0, 0, 0, 0, 0]], phys_count: 2, ..Default::default() };
         let mut pf = PageFile::new(&sec, vec![vec![0; PAGE], IndexPage::new(1).encode().unwrap()], 1);
         let mut bt = BTree::new(&mut pf);
         // long and short keys, so that merges overflow and pages steal instead
@@ -1975,9 +1970,7 @@ pub(crate) mod tests {
 
     #[test]
     fn btree_insert_split_and_delete() {
-        let mut sec = Section::default();
-        sec.entries = vec![[0, 0, 0, 1, 0, 0], [1, 0, 0, 0, 0, 0]];
-        sec.phys_count = 2;
+        let sec = Section { entries: vec![[0, 0, 0, 1, 0, 0], [1, 0, 0, 0, 0, 0]], phys_count: 2, ..Default::default() };
         let mut pf = PageFile::new(&sec, vec![vec![0; PAGE], IndexPage::new(1).encode().unwrap()], 1);
         let mut bt = BTree::new(&mut pf);
         let mut keys = Vec::new();
@@ -2130,7 +2123,7 @@ pub(crate) mod tests {
         for _ in 0..4 {
             let n = rd32(data, q) as usize;
             let u: Vec<u16> =
-                data[q + 4..q + 4 + 2 * n].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                data[q + 4..q + 4 + 2 * n].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
             ss.push(String::from_utf16_lossy(&u));
             q += 4 + 2 * n;
         }

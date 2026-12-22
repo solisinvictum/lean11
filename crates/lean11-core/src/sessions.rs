@@ -114,23 +114,23 @@ pub fn parse_reg_states(text: &str) -> Vec<(String, Option<u32>)> {
                 put(&mut st, n, None);
                 cur = Some(n.to_string());
             }
-        } else if let Some(c) = &cur {
-            if l.starts_with("\"CurrentState\"") {
-                if let Some(v) = l.split(':').nth(1) {
-                    if let Ok(x) = u32::from_str_radix(v.trim(), 16) {
+        } else if let Some(c) = &cur
+            && l.starts_with("\"CurrentState\"")
+                && let Some(v) = l.split(':').nth(1)
+                    && let Ok(x) = u32::from_str_radix(v.trim(), 16) {
                         put(&mut st, c, Some(x));
                     }
-                }
-            }
-        }
     }
     st
 }
 
+/// Package id -> (name -> dword value).
+pub type PkgDwords = BTreeMap<String, BTreeMap<String, u32>>;
+
 /// (owners, updates) of the CBS Packages hive: `Packages\<id>\Owners` / `Packages\<id>\Updates` dword values.
 pub fn parse_reg_extra(
     text: &str,
-) -> (BTreeMap<String, BTreeMap<String, u32>>, BTreeMap<String, BTreeMap<String, u32>>) {
+) -> (PkgDwords, PkgDwords) {
     let pre = "Component Based Servicing\\Packages\\";
     let mut ow: BTreeMap<String, BTreeMap<String, u32>> = BTreeMap::new();
     let mut upd: BTreeMap<String, BTreeMap<String, u32>> = BTreeMap::new();
@@ -153,10 +153,10 @@ pub fn parse_reg_extra(
                     upd.insert(c.to_string(), BTreeMap::new());
                 }
             }
-        } else if let Some(c) = &cur {
-            if l.starts_with('"') {
-                if let Some((k, v)) = l.trim().split_once("=dword:") {
-                    if let Ok(x) = u32::from_str_radix(v, 16) {
+        } else if let Some(c) = &cur
+            && l.starts_with('"')
+                && let Some((k, v)) = l.trim().split_once("=dword:")
+                    && let Ok(x) = u32::from_str_radix(v, 16) {
                         let k = k.trim_matches('"').to_string();
                         if owners {
                             ow.entry(c.clone()).or_default().insert(k, x);
@@ -164,9 +164,6 @@ pub fn parse_reg_extra(
                             upd.entry(c.clone()).or_default().insert(k, x);
                         }
                     }
-                }
-            }
-        }
     }
     (ow, upd)
 }

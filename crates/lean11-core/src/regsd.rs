@@ -131,7 +131,7 @@ fn sid_s(b: &[u8], o: usize) -> Result<(String, usize)> {
     let subs = b.get(o + 8..o + 8 + 4 * n).ok_or_else(|| anyhow!("SID truncated at {o}"))?;
     let auth = h[2..8].iter().fold(0u64, |a, &x| (a << 8) | u64::from(x));
     let mut s = format!("S-{}-{}", h[0], auth);
-    for c in subs.chunks_exact(4) {
+    for c in subs.as_chunks::<4>().0 {
         s.push('-');
         s.push_str(&u32::from_le_bytes([c[0], c[1], c[2], c[3]]).to_string());
     }
@@ -656,11 +656,10 @@ fn build(sddl: &str, parent: Option<&Sd>, default_owner: &str) -> Result<Sd> {
     let d = parse_sddl(sddl.trim())?;
     let owner = d.owner.clone().unwrap_or_else(|| default_owner.to_string());
     let mut dacl = d.dacl.as_ref().map(|a| split_generic(a, &owner));
-    if let (Some(v), Some(pd)) = (dacl.as_mut(), parent.and_then(|p| p.dacl.as_ref())) {
-        if d.dfl & 4 == 0 {
+    if let (Some(v), Some(pd)) = (dacl.as_mut(), parent.and_then(|p| p.dacl.as_ref()))
+        && d.dfl & 4 == 0 {
             v.extend(expand(&pd.aces, true));
         }
-    }
     let protected: u16 = if d.dfl & 4 != 0 { 0x1000 } else { 0 };
     let ctl: u16 = 0x8000 | protected | 0x0004 | 0x0400 | 0x0800 | 0x0010;
     let sacl: Option<Vec<Ace>> = d
@@ -975,19 +974,18 @@ impl Model {
                 return ("N:CBS-const-ab7b", Some(self.const_ab7b.clone()));
             }
         }
-        if software && man.is_none() {
-            if let Some(child) = iface_match(l) {
+        if software && man.is_none()
+            && let Some(child) = iface_match(l) {
                 match child {
                     None => {
                         return ("N:noman-Interface-WRP", build(WRP_SDDL, None, SY).ok());
                     }
-                    Some(c) if c == "proxystubclsid32" => {
+                    Some("proxystubclsid32") => {
                         return ("N:noman-Interface-PSC-shareParent", p.and_then(|p| self.psd(p)));
                     }
                     Some(_) => {}
                 }
             }
-        }
         if software && l.contains("\\setup\\pnpresources\\") && man.is_none() {
             // PnP-written copies of event-channel keys: owner SY; new keys below a new key share it
             if let Some(s) = p.and_then(|p| self.pred.get(p)) {
@@ -998,11 +996,10 @@ impl Model {
                 return ("N:PnpResources-analog-toSY", Some(to_sy(a)));
             }
         }
-        if man.is_none() {
-            if let Some(a) = self.analog(l) {
+        if man.is_none()
+            && let Some(a) = self.analog(l) {
                 return ("N:analog(shape/sibling)", Some(a));
             }
-        }
         let ps = p.and_then(|p| self.psd(p));
         if man.is_some() {
             return match inherit(ps.as_ref(), true) {

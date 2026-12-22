@@ -48,6 +48,14 @@ pub struct UpdatePackage {
     content: PackageContent,
 }
 
+/// Forward file, its reverse delta (`r\\`), and the store directory it was hard-linked from.
+type Forwarded = (Vec<u8>, Option<Vec<u8>>, Option<String>);
+/// Forward file and reverse delta of one applied delta.
+type Applied = (Vec<u8>, Option<Vec<u8>>);
+/// (hive, key path, value name, data) of one manifest registry setting.
+pub type ManifestSetting = (&'static str, String, String, Option<lean11_hive::RegData>);
+
+#[allow(clippy::large_enum_variant)] // one per update package
 enum PackageContent {
     /// PSF and the metadata WIM next to it (manifests, package .mum/.cat, PSF index).
     Psfx { psf_name: String, meta: lean11_cab::Package },
@@ -535,8 +543,8 @@ impl<'a> Hydrator<'a> {
 
     /// Applies a forward delta against the bases the image has for this file; with the reverse delta
     /// CBS stores as `r\<file>` (ApplyDeltaGetReverseB against the base that matched, CRC32 prefix).
-    fn forward(&self, fam: &str, file: &str, delta: &[u8]) -> Result<(Vec<u8>, Option<Vec<u8>>, Option<String>)> {
-        let apply = |base: &[u8]| -> std::result::Result<(Vec<u8>, Option<Vec<u8>>), String> {
+    fn forward(&self, fam: &str, file: &str, delta: &[u8]) -> Result<Forwarded> {
+        let apply = |base: &[u8]| -> std::result::Result<Applied, String> {
             let out = msdelta::pa30::apply(base, delta).map_err(|e| format!("{e:?}"))?;
             if !self.reverse {
                 return Ok((out, None));
@@ -552,7 +560,7 @@ impl<'a> Hydrator<'a> {
 
     /// The new file may equal the file of another installed version (e.g. the RTM one): CBS then
     /// hard-links that file and its `r\` delta (none for an RTM file) instead of the created delta.
-    fn link_if_installed(&self, fam: &str, file_l: &str, out: Vec<u8>, r: Option<Vec<u8>>) -> Result<(Vec<u8>, Option<Vec<u8>>, Option<String>)> {
+    fn link_if_installed(&self, fam: &str, file_l: &str, out: Vec<u8>, r: Option<Vec<u8>>) -> Result<Forwarded> {
         for dir in self.link_candidates(fam) {
             let Some(stored) = self.store.read(&format!("{dir}/{file_l}"))? else { continue };
             if lean11_cab::sxs::plain(&stored)?.as_ref() == out.as_slice() {
@@ -580,8 +588,8 @@ impl<'a> Hydrator<'a> {
         fam: &str,
         file: &str,
         delta: &[u8],
-        apply: &dyn Fn(&[u8]) -> std::result::Result<(Vec<u8>, Option<Vec<u8>>), String>,
-    ) -> Result<(Vec<u8>, Option<Vec<u8>>, Option<String>)> {
+        apply: &dyn Fn(&[u8]) -> std::result::Result<Applied, String>,
+    ) -> Result<Forwarded> {
         let file_l = file.to_ascii_lowercase().replace('\\', "/");
         let mut last: Option<String> = None;
         // every base tried (for the checkpoint as the middle step)
@@ -1421,15 +1429,14 @@ pub fn map_registry_key(name: &str, wow64: bool) -> Option<(&'static str, String
             let first = r.split('\\').next().unwrap_or("").to_ascii_lowercase();
             let red = wow64 && ["clsid", "directshow", "interface", "media type", "mediafoundation"].contains(&first.as_str());
             ("SOFTWARE", if red { format!(r"Classes\WOW6432Node\{r}") } else { format!(r"Classes\{r}") })
-        } else if let Some(r) = strip_ci(name, r"HKEY_LOCAL_MACHINE\SOFTWARE\") {
+        } else {
+            let r = strip_ci(name, r"HKEY_LOCAL_MACHINE\SOFTWARE\")?;
             let l = r.to_ascii_lowercase();
             let shared = WOW64_SHARED.iter().any(|s| {
                 let s = s.to_ascii_lowercase();
                 l == s || l.starts_with(&format!("{s}\\"))
             });
             ("SOFTWARE", if wow64 && !shared { format!(r"WOW6432Node\{r}") } else { r })
-        } else {
-            return None;
         };
     Some((hive, path))
 }
@@ -1464,7 +1471,7 @@ pub fn svchost_groups(xml: &str) -> Result<Vec<(String, String, bool)>> {
 /// `<xsd:element name=… default=… wcm:handler="regkey('<key>')" wcm:legacyType=…>` (allUsers
 /// scope) -> (hive, path, name, default data: string, expandable string, DWORD, QWORD and boolean
 /// values; None without a default). An element of a complex type is a subkey: name "/".
-pub fn manifest_settings(xml: &str) -> Result<Vec<(&'static str, String, String, Option<lean11_hive::RegData>)>> {
+pub fn manifest_settings(xml: &str) -> Result<Vec<ManifestSetting>> {
     use lean11_hive::RegData;
     if !xml.contains("regkey(") {
         return Ok(Vec::new());
@@ -1548,7 +1555,7 @@ pub fn manifest_settings(xml: &str) -> Result<Vec<(&'static str, String, String,
             // (hexBinary: FailureActions of clr_optimization_v2.0.50727_32/_64, NetFx-mscorsvw)
             "REG_BINARY" | "" if xt.ends_with("hexbinary") || legacy == "REG_BINARY" => {
                 let h: String = default.chars().filter(|c| !c.is_whitespace()).collect();
-                if h.len() % 2 != 0 || !h.bytes().all(|c| c.is_ascii_hexdigit()) {
+                if !h.len().is_multiple_of(2) || !h.bytes().all(|c| c.is_ascii_hexdigit()) {
                     continue;
                 }
                 let Ok(b) = (0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16)).collect::<Result<Vec<u8>, _>>() else { continue };

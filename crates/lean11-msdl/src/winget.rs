@@ -320,6 +320,7 @@ pub fn resolve(index: &Index, ids: &[&str], arch: &str, lang: &str) -> Result<In
             _ => None,
         }
     };
+    #[allow(clippy::type_complexity)] // (rank, installer, url) of the best match so far
     let mut best: Option<((u8, u8, u8, u8), ManifestInstaller, String)> = None;
     for i in &m.installers {
         let kind = i.installer_type.clone().or(m.installer_type.clone()).unwrap_or_default().to_ascii_lowercase();

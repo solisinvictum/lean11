@@ -158,7 +158,7 @@ impl Catalog {
         let body = read(&self.agent, &self.api("getskuinformationbyproductedition", &self.product, "undefined"))?;
         let v: serde_json::Value = serde_json::from_str(&body).context("language list is not JSON")?;
         check_errors(&v)?;
-        Ok(serde_json::from_value(v["Skus"].clone()).context("unexpected language list")?)
+        serde_json::from_value(v["Skus"].clone()).context("unexpected language list")
     }
 
     /// Resolves the ISO link for a language. `wanted` is a Microsoft language name ("German")
@@ -390,6 +390,9 @@ pub fn download_cancellable(
     fetch_cancellable(&media.url, media.sha256.as_deref(), &validate_iso_url, Some(&check_file), dest, progress, cancel)
 }
 
+/// Validates a finished download before its hash is compared.
+pub type CheckFile<'a> = &'a dyn Fn(&Path) -> Result<()>;
+
 /// Resumable download of a file from Microsoft: `check_url` vets the link and every redirect hop,
 /// `check_file` the finished file before the SHA-256 (when given) is compared. A `.part` file next to
 /// `dest` resumes while its strong ETag still matches. Returns the final path and its SHA-256.
@@ -397,7 +400,7 @@ pub fn fetch_cancellable(
     url: &str,
     sha256: Option<&str>,
     check_url: &dyn Fn(&str) -> Result<()>,
-    check_file: Option<&dyn Fn(&Path) -> Result<()>>,
+    check_file: Option<CheckFile<'_>>,
     dest: &Path,
     progress: Progress,
     cancel: Option<&std::sync::atomic::AtomicBool>,
@@ -413,7 +416,7 @@ pub fn fetch_as(
     url: &str,
     sha256: Option<&str>,
     check_url: &dyn Fn(&str) -> Result<()>,
-    check_file: Option<&dyn Fn(&Path) -> Result<()>>,
+    check_file: Option<CheckFile<'_>>,
     dest: &Path,
     progress: Progress,
     cancel: Option<&std::sync::atomic::AtomicBool>,

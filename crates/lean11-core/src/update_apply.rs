@@ -1949,6 +1949,7 @@ pub fn write_sessions_pending(out: &std::path::Path, sessions: &[PendingSession]
 /// - Unproject: the previous root's updates whose package was installed (0x70), then per such package
 ///   its updates whose deployment owner was installed (`i!`);
 /// - Install: every update of the new root, then per planned package its updates installed now.
+///
 /// `<id>.back.xml` has lastSuccessfulState="Installed" and no times; Sessions.xml (and .back) gets
 /// the session appended.
 pub fn write_sessions_express(
@@ -2449,6 +2450,7 @@ pub fn write_component_detect(out: &std::path::Path, sw: &mut lean11_hive::Hive,
 ///   is off).
 /// - a package the image has that a new parent references gets that owner.
 /// - replaced and dropped packages: state and owner values 0x50 (superseded).
+///
 /// `ReserveManager\HardReserveAdjustment` after the update, as CBS and ReserveManager.dll of the
 /// servicing stack compute it: for every replaced capability package (the old `.mum` declares a
 /// capability, 87 of the 1059 replaced packages of KB5132057, all in DISM's log) the hard reserve
@@ -3538,14 +3540,12 @@ pub fn write_manifest_registry(
             // holds that component's replaced value (DISM 24H2 LCU 10248: Setup\WindowsFeatures\
             // WindowsMediaVersion stays at wow64 mediaplayer-core 8972 -> 10068, the amd64 9278 ->
             // 10248 is not written because the value was not 9278)
-            if clashing.contains(&(w.hive, w.path.to_ascii_lowercase(), n.to_ascii_lowercase())) {
-                if let Some(o) = old_by_fam.get(&vkey) {
-                    if h.get(&path, n)?.as_ref() != Some(o) {
+            if clashing.contains(&(w.hive, w.path.to_ascii_lowercase(), n.to_ascii_lowercase()))
+                && let Some(o) = old_by_fam.get(&vkey)
+                    && h.get(&path, n)?.as_ref() != Some(o) {
                         n_same += 1;
                         continue;
                     }
-                }
-            }
             // an existing service: its start type and
             // dependencies follow a changed declaration only while the image still has the replaced
             // version's value (AppXSvc, camsvc demand -> auto, InventorySvc -> delayed auto,
@@ -3718,7 +3718,7 @@ pub struct RemovedReg {
 }
 
 pub fn multi_sz(d: &[u8]) -> Vec<String> {
-    let u: Vec<u16> = d.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let u: Vec<u16> = d.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
     u.split(|&c| c == 0).filter(|s| !s.is_empty()).map(String::from_utf16_lossy).collect()
 }
 
@@ -3938,7 +3938,7 @@ pub fn write_print_packages(root: &std::path::Path, out: &std::path::Path) -> Re
         let Some(inf) = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("inf"))) else { continue };
         let Ok(raw) = std::fs::read(&inf) else { continue };
         let text: String = if raw.starts_with(&[0xff, 0xfe]) {
-            String::from_utf16_lossy(&raw[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>())
+            String::from_utf16_lossy(&raw[2..].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>())
         } else {
             raw.iter().map(|&b| b as char).collect()
         };
@@ -4154,7 +4154,9 @@ fn enable_exec_order(
     // (a root line that is a turned-on line or in the walk already stays where it is: one exec line
     // per update, else its families would get a second, later change-list position)
     let mut have_out: std::collections::HashSet<(String, String)> =
-        out.iter().chain(exec.iter()).map(|l| (l.package.to_ascii_lowercase(), l.update.to_ascii_lowercase())).collect();
+        out.iter().chain(exec.iter()).map(|l| (l.package.to_ascii_lowercase(), l.update.to_ascii_lowercase()))
+            .chain(lines.iter().map(|k| (k.0.to_ascii_lowercase(), k.1.to_ascii_lowercase())))
+            .collect();
     for k in root_lines {
         if have_out.insert((k.0.to_ascii_lowercase(), k.1.to_ascii_lowercase())) {
             out.push(line(k));
@@ -4951,7 +4953,7 @@ pub fn write_gac(
     let mut n_q = 0usize;
     for (q, cmds) in &queues {
         let dk = format!("{NQ}\\{q}\\Default");
-        let mut next = match sw.key(&dk)? {
+        let first = match sw.key(&dk)? {
             Some(n) => sw.children(n).into_iter().filter_map(|(k, _)| k.parse::<u32>().ok()).max().unwrap_or(0) + 1,
             None => 1,
         };
@@ -4965,9 +4967,9 @@ pub fn write_gac(
             None => Vec::new(),
         };
         persisted.sort();
-        for c in cmds.iter().cloned().chain(std::iter::once("update /queue".to_string())).chain(persisted.into_iter().map(|x| x.1)) {
+        let all = cmds.iter().cloned().chain(std::iter::once("update /queue".to_string())).chain(persisted.into_iter().map(|x| x.1));
+        for (next, c) in (first..).zip(all) {
             sw.set(&format!("{dk}\\{next}"), "", &sz(&c))?;
-            next += 1;
             n_q += 1;
         }
     }
@@ -5149,7 +5151,7 @@ pub fn write_events(
     // Hotpatch-Monitor, PCRPF, ZTHELPER, winsrvext, Configuration-Change-Monitor)
     let mut n_src = 0usize;
     for p in &new_p {
-        let text = |d: &[u8]| String::from_utf16_lossy(&d.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()).trim_end_matches('\0').to_string();
+        let text = |d: &[u8]| String::from_utf16_lossy(&d.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()).trim_end_matches('\0').to_string();
         let Some(name) = p.values.iter().find(|(n, _, _)| n.is_empty()).map(|(_, _, d)| text(d)).filter(|n| !n.is_empty()) else { continue };
         let msg = p.values.iter().find(|(n, _, _)| n.eq_ignore_ascii_case("MessageFileName")).map(|(_, k, d)| RegData { kind: *k, data: d.clone() });
         for (log, _, flags) in &p.refs {
@@ -6384,7 +6386,7 @@ pub fn write_shortcut_names(
         let (text, utf16) = match &ini {
             Some(p) => match std::fs::read(p) {
                 Ok(b) if b.starts_with(&[0xff, 0xfe]) => {
-                    let units: Vec<u16> = b[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                    let units: Vec<u16> = b[2..].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
                     (String::from_utf16_lossy(&units), true)
                 }
                 Ok(b) => (String::from_utf8_lossy(&b).into_owned(), false),
@@ -7531,7 +7533,7 @@ pub fn write_migration_xml(
         let rank = if l.contains("_microsoft-windows-servicingstack_") { if l.starts_with("x86_") { 0 } else { 1 } } else { 2 };
         new.push((rank, csi_position(csi_pos, &xml), key));
     }
-    new.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    new.sort_by_key(|a| (a.0, a.1));
     if std::env::var_os("LEAN11_DEBUG_CSI").is_some() {
         let _ = std::fs::write(out.join("MIGRATION-ORDER.tsv"), new.iter().map(|(r, p, k)| format!("{r}\t{p}\t{k}\n")).collect::<String>());
     }
@@ -7762,7 +7764,7 @@ pub fn write_autorecover_mofs(
     let mut sw = lean11_hive::Hive::open(&out.join("Windows/System32/config/SOFTWARE"), true)?;
     let mut units: Vec<u16> = sw
         .get(CIMOM, "Autorecover MOFs")?
-        .map(|d| d.data.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect())
+        .map(|d| d.data.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect())
         .unwrap_or_else(|| vec![0]);
     // the list ends with the closing empty string: insert before it
     let at = if units.last() == Some(&0) { units.len() - 1 } else { units.len() };
@@ -7895,7 +7897,7 @@ fn kept_driver_predecessors(root: &std::path::Path, repo: &std::path::Path, gone
             .and_then(|d| d.as_string())
             .map(|a| a.trim_end_matches('\0').to_string());
         // (same architecture; the folder as the image spells it)
-        let arch = |d: &str| d.to_ascii_lowercase().rsplitn(3, '_').nth(1).map(str::to_string);
+        let arch = |d: &str| d.to_ascii_lowercase().rsplit('_').nth(1).map(str::to_string);
         if let Some(old) = active
             .filter(|a| !a.is_empty() && arch(a) == arch(&new))
             .and_then(|a| lean11_wim::resolve_ci(&base_repo, &a))
@@ -8076,7 +8078,7 @@ pub fn write_driver_database(root: &std::path::Path, out: &std::path::Path, name
                     if d.data.len() < 4 || d.data.len() % 2 != 0 {
                         continue;
                     }
-                    let text = String::from_utf16_lossy(&d.data.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>());
+                    let text = String::from_utf16_lossy(&d.data.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>());
                     let lower = text.to_ascii_lowercase();
                     if let Some(i) = lower.find(&needle)
                         && text.is_char_boundary(i)
@@ -8116,7 +8118,7 @@ pub fn write_driver_database(root: &std::path::Path, out: &std::path::Path, name
         let inf_file = std::fs::read_dir(&dir).into_iter().flatten().flatten().find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(&inf)).map(|e| e.path());
         if let Some(text) = inf_file.and_then(|p| std::fs::read(p).ok()).map(|raw| {
             if raw.starts_with(&[0xff, 0xfe]) {
-                String::from_utf16_lossy(&raw[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>())
+                String::from_utf16_lossy(&raw[2..].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>())
             } else {
                 raw.iter().map(|&b| b as char).collect()
             }
@@ -8677,8 +8679,9 @@ fn register_new_driver_packages(
         let keep: std::collections::HashSet<String> =
             full.keys.iter().filter_map(|k| k.path.split('\\').nth(1)).filter(|c| !extension && (in_system || pre_cfg(c))).map(str::to_ascii_lowercase).collect();
         let keep_cfg = |c: &str| keep.contains(&c.to_ascii_lowercase());
-        let mut tree = crate::drvdb::Tree::default();
-        tree.keys = full.keys.iter().filter(|k| k.path.split('\\').nth(1).is_some_and(|c| keep_cfg(c))).cloned().collect();
+        let tree = crate::drvdb::Tree {
+            keys: full.keys.iter().filter(|k| k.path.split('\\').nth(1).is_some_and(keep_cfg)).cloned().collect(),
+        };
         // (an extension INF's hardware ids rank 3: hidgamepad, vocaeffectpack-extension)
         if extension {
             for (_, data) in ix.device_ids.iter_mut() {
@@ -8994,7 +8997,7 @@ pub(crate) fn write_inf_service_ex(
     {
         let gol = format!("{ccs}\\Control\\GroupOrderList");
         if let Some(d) = sys.get(&gol, g)?.filter(|d| d.data.len() >= 4) {
-            let mut tags: Vec<u32> = d.data.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            let mut tags: Vec<u32> = d.data.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
             let tag = if tag_gap { (1u32..).find(|t| !tags[1..].contains(t)).unwrap_or(1) } else { tags[1..].iter().copied().max().unwrap_or(0) + 1 };
             tags.push(tag);
             tags[0] += 1;
@@ -9627,8 +9630,8 @@ pub fn drvdb_check(root: &std::path::Path, filter: Option<&str>, examples: usize
     let (mut n_pkg, mut n_ok) = (0usize, 0usize);
     let show = |d: &RegData| -> String {
         match d.kind & 0xffff {
-            1 | 2 => format!("{:x}:{:?}", d.kind, String::from_utf16_lossy(&d.data.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()).trim_end_matches('\0')),
-            7 => format!("{:x}:{:?}", d.kind, String::from_utf16_lossy(&d.data.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()).trim_end_matches('\0').split('\0').collect::<Vec<_>>()),
+            1 | 2 => format!("{:x}:{:?}", d.kind, String::from_utf16_lossy(&d.data.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()).trim_end_matches('\0')),
+            7 => format!("{:x}:{:?}", d.kind, String::from_utf16_lossy(&d.data.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()).trim_end_matches('\0').split('\0').collect::<Vec<_>>()),
             4 if d.data.len() == 4 => format!("{:x}:0x{:x}", d.kind, u32::from_le_bytes(d.data[..4].try_into().unwrap())),
             _ => format!("{:x}:{}", d.kind, d.data.iter().take(24).map(|b| format!("{b:02x}")).collect::<String>()),
         }
@@ -9827,7 +9830,7 @@ pub fn drvdb_check(root: &std::path::Path, filter: Option<&str>, examples: usize
     }
     log::info!("{n_ok} of {n_pkg} packages match");
     let mut v: Vec<_> = cats.into_iter().collect();
-    v.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+    v.sort_by_key(|b| std::cmp::Reverse(b.1.0));
     for (c, (n, ex)) in v {
         log::info!("{n:6} {c}");
         for e in ex {
@@ -10431,7 +10434,7 @@ pub fn write_driver_config(root: &std::path::Path, out: &std::path::Path, order:
     let own = |sw: &mut lean11_hive::Hive, path: &str, inf: &str| -> Result<()> {
         let k = format!("Microsoft\\Windows\\CurrentVersion\\Setup\\PnpResources\\Registry\\HKLM\\SOFTWARE\\{path}\\/");
         let mut names: Vec<String> = match sw.get(&k, "Owners")? {
-            Some(d) => String::from_utf16_lossy(&d.data.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()).split('\0').filter(|x| !x.is_empty()).map(str::to_string).collect(),
+            Some(d) => String::from_utf16_lossy(&d.data.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()).split('\0').filter(|x| !x.is_empty()).map(str::to_string).collect(),
             None => Vec::new(),
         };
         if !names.iter().any(|n| n.eq_ignore_ascii_case(inf)) {
@@ -10483,7 +10486,7 @@ pub fn write_driver_config(root: &std::path::Path, out: &std::path::Path, order:
             }
         }
         write_autologgers(&sw, &mut sys, &ccs, &prov.guid, Some(&prov.refs))?;
-        let text = |d: &[u8]| String::from_utf16_lossy(&d.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()).trim_end_matches('\0').to_string();
+        let text = |d: &[u8]| String::from_utf16_lossy(&d.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()).trim_end_matches('\0').to_string();
         if let Some(name) = prov.values.iter().find(|(n, _, _)| n.is_empty()).map(|(_, _, d)| text(d)) {
             // imported classic logs (System/Application) get a source with the message file and
             // provider GUID; a provider without imports loses an old classic source of its name
@@ -10607,7 +10610,7 @@ pub fn rename_in_strings_at(h: &mut lean11_hive::Hive, start: lean11_hive::NodeH
             if !matches!(d.kind, 1 | 2 | 7) || d.data.len() < 2 {
                 continue;
             }
-            let units: Vec<u16> = d.data.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            let units: Vec<u16> = d.data.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
             let text = String::from_utf16_lossy(&units);
             let lower = text.to_ascii_lowercase();
             if !renames.iter().any(|(o, _)| lower.contains(o.as_str())) {
@@ -12038,14 +12041,13 @@ pub fn write_versioned_index(
         // WinPE (Safe OS update, superseded packages removed): the stack queries every component but
         // those with CF 0x200 (5116 of 5143 version keys of DISM's WinRE) and drops the indexes of
         // the other stacks
-        if winpe {
-            if let Some(vk) = co.key(VI)? {
+        if winpe
+            && let Some(vk) = co.key(VI)? {
                 let others: Vec<String> = co.children(vk).into_iter().map(|(k, _)| k).filter(|k| !k.eq_ignore_ascii_case(&old_stack)).collect();
                 for k in others {
                     co.delete_key(&format!("{VI}\\{k}"))?;
                 }
             }
-        }
         for (c, e) in &all {
             let query = touched.contains(c) || winners.contains(c) || (winpe && e.cf & 0x200 == 0);
             let fpath = format!("{old_cf}\\{}", e.fam);
@@ -12223,8 +12225,7 @@ pub fn write_driver_owners(
         let akey = format!("Drivers\\{arch}");
         let inf_name = co
             .key(&akey)?
-            .map(|a| co.children(a).into_iter().map(|x| x.0).find(|x| x.eq_ignore_ascii_case(inf)))
-            .flatten()
+            .and_then(|a| co.children(a).into_iter().map(|x| x.0).find(|x| x.eq_ignore_ascii_case(inf)))
             .unwrap_or_else(|| inf.to_ascii_lowercase());
         // versions with the same .inf share the key: collect all their owners first
         targets.entry(format!("{akey}\\{inf_name}\\{hash}")).or_default().extend(owners);
@@ -13061,6 +13062,15 @@ fn identity_name(xml: &str) -> Option<String> {
     Some(tag[n..n + tag[n..].find('"')?].to_ascii_lowercase())
 }
 
+/// `a.b.c.d` as four numbers (missing or bad parts 0).
+fn version_parts_u32(v: &str) -> [u32; 4] {
+    let mut out = [0u32; 4];
+    for (i, p) in v.split('.').take(4).enumerate() {
+        out[i] = p.parse().unwrap_or(0);
+    }
+    out
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -13228,13 +13238,4 @@ mod tests {
         assert!(sw.key(&format!("{PK}\\Package_for_RollupFix~x")).unwrap().is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
-}
-
-/// `a.b.c.d` as four numbers (missing or bad parts 0).
-fn version_parts_u32(v: &str) -> [u32; 4] {
-    let mut out = [0u32; 4];
-    for (i, p) in v.split('.').take(4).enumerate() {
-        out[i] = p.parse().unwrap_or(0);
-    }
-    out
 }

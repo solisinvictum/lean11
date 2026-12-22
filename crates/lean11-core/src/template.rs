@@ -42,7 +42,8 @@ pub struct Template {
     pub no_prompt: bool,
     #[serde(default)]
     pub omit_sxs: bool,
-    #[serde(default)]
+    // added after format 1: omitted when off so older builds still load the template
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub netfx3: bool,
     #[serde(default)]
     pub remove_redundant_data: bool,

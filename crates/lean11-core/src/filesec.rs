@@ -354,7 +354,7 @@ pub fn write_security_plan(
                 // staged payload: the WRP default without audit ACEs
                 Some(_) if !file_projected => Some(plain.clone()),
                 // (an SDDL that takes ACEs from the folder is created in the projection's folder)
-                Some(sddl) if inherits_from_folder(sddl) && main_dest.get(file).is_some() => {
+                Some(sddl) if inherits_from_folder(sddl) && main_dest.contains_key(file) => {
                     let d = main_dest.get(file).map(|d| d.rsplit_once('/').map_or("", |x| x.0).to_string()).unwrap_or_default();
                     rel_plan.push((f.clone(), sddl.to_string(), d));
                     n_payload += 1;

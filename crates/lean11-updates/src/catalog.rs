@@ -59,7 +59,8 @@ pub fn parse_release_information(html: &str) -> Result<Vec<Release>> {
         }
         let Some(k) = kb.captures(cells[5]) else { continue };
         let build = text(cells[7]);
-        if !Regex::new(r"^\d{5}\.\d+$").unwrap().is_match(&build) {
+        static BUILD: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| Regex::new(r"^\d{5}\.\d+$").unwrap());
+        if !BUILD.is_match(&build) {
             continue;
         }
         out.push(Release { version: text(cells[0]), kb: format!("KB{}", &k[1]), latest_build: build, date: text(cells[6]) });

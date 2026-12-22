@@ -147,8 +147,8 @@ fn murmur3_x64_64(data: &[u8], seed: u64) -> u64 {
     let n = data.len();
     let mut h1 = seed;
     let mut h2 = seed;
-    let mut blocks = data.chunks_exact(16);
-    for blk in &mut blocks {
+    let (blocks, tail) = data.as_chunks::<16>();
+    for blk in blocks {
         let mut k1 = u64::from_le_bytes(blk[0..8].try_into().unwrap());
         let mut k2 = u64::from_le_bytes(blk[8..16].try_into().unwrap());
         k1 = k1.wrapping_mul(C1).rotate_left(31).wrapping_mul(C2);
@@ -158,7 +158,6 @@ fn murmur3_x64_64(data: &[u8], seed: u64) -> u64 {
         h2 ^= k2;
         h2 = h2.rotate_left(31).wrapping_add(h1).wrapping_mul(5).wrapping_add(0x3849_5AB5);
     }
-    let tail = blocks.remainder();
     let mut k1 = 0u64;
     let mut k2 = 0u64;
     for i in (8..tail.len()).rev() {
@@ -191,14 +190,13 @@ fn murmur3_x86_32(data: &[u8], seed: u32) -> u32 {
     const C1: u32 = 0xCC9E_2D51;
     const C2: u32 = 0x1B87_3593;
     let mut h = seed;
-    let mut blocks = data.chunks_exact(4);
-    for blk in &mut blocks {
-        let mut k = u32::from_le_bytes(blk.try_into().unwrap());
+    let (blocks, tail) = data.as_chunks::<4>();
+    for &blk in blocks {
+        let mut k = u32::from_le_bytes(blk);
         k = k.wrapping_mul(C1).rotate_left(15).wrapping_mul(C2);
         h ^= k;
         h = h.rotate_left(13).wrapping_mul(5).wrapping_add(0xE654_6B64);
     }
-    let tail = blocks.remainder();
     if !tail.is_empty() {
         let mut k = 0u32;
         for i in (0..tail.len()).rev() {
@@ -227,11 +225,11 @@ fn hash32(data: &[u8], flavor: &Flavor) -> u32 {
 /// `RtlIHA8HashLBlob`: `h = h * 0x1FFFFFFF7 + word` over the u32 LE words, then over the remaining bytes.
 fn iha8_hash(data: &[u8]) -> u64 {
     let mut h = 0u64;
-    let mut words = data.chunks_exact(4);
-    for w in &mut words {
-        h = h.wrapping_mul(K).wrapping_add(u32::from_le_bytes(w.try_into().unwrap()) as u64);
+    let (words, rest) = data.as_chunks::<4>();
+    for &w in words {
+        h = h.wrapping_mul(K).wrapping_add(u32::from_le_bytes(w) as u64);
     }
-    for &b in words.remainder() {
+    for &b in rest {
         h = h.wrapping_mul(K).wrapping_add(b as u64);
     }
     h
@@ -647,6 +645,7 @@ fn serialize(strings: &[u32], idents: &[u32], blobs: &[(u8, Vec<u8>)], order: &[
 /// 4. `GenerateCdf`: identities in bucket order (each interns its attribute strings and adds its type-4
 ///    blob), then the string table in bucket order (one type-2 blob per string);
 /// 5. blobs are placed in bucket order of the blob table; the header hash is the IHA8 hash.
+///
 /// Lower-cased names in the iteration order of a map's section-0 name table (as `build` writes it:
 /// first record per name, 7-bucket table by ci hash, then `bucl_quicksort` by the 32-bit hash).
 pub fn name_table_order(files: &[FileRecord]) -> Vec<String> {
@@ -882,10 +881,10 @@ impl Container<'_> {
 
 /// Words of a type-1 blob (length must be a multiple of 4).
 fn words_of(b: &[u8]) -> Option<Vec<u32>> {
-    if b.len() % 4 != 0 {
+    if !b.len().is_multiple_of(4) {
         return None;
     }
-    Some(b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect())
+    Some(b.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect())
 }
 
 /// Decode a type-9 ulong table `hdr = flags | n << 8; keys; pad4; values` (flags 0x10/0x20: 16-bit keys/values).
@@ -935,7 +934,7 @@ pub fn parse(data: &[u8]) -> Result<FileMap> {
         let w = words_of(b).filter(|w| !w.is_empty() && w.len() == 1 + 3 * w[0] as usize);
         let w = w.ok_or_else(|| anyhow!("identity {idx} (blob {bid}) is malformed"))?;
         let mut attrs = Vec::new();
-        for t in w[1..].chunks_exact(3) {
+        for t in w[1..].as_chunks::<3>().0 {
             attrs.push((c.string(t[0])?, c.text(t[1])?, c.text(t[2])?));
         }
         identities.push(attrs);

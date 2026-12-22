@@ -56,7 +56,7 @@ impl RegData {
     }
     pub fn as_multi(&self) -> Option<Vec<String>> {
         (self.kind == REG_MULTI_SZ).then(|| {
-            let units: Vec<u16> = self.data.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            let units: Vec<u16> = self.data.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
             units.split(|&u| u == 0).filter(|s| !s.is_empty()).map(String::from_utf16_lossy).collect()
         })
     }
@@ -67,7 +67,7 @@ pub fn utf16z(s: &str) -> Vec<u8> {
 }
 
 pub fn from_utf16(b: &[u8]) -> String {
-    let units: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
+    let units: Vec<u16> = b.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).take_while(|&u| u != 0).collect();
     String::from_utf16_lossy(&units)
 }
 
@@ -97,7 +97,7 @@ fn decode_name(b: &[u8], compressed: bool, strict: bool) -> Result<String> {
     if compressed {
         return Ok(b.iter().map(|&c| char::from(c)).collect());
     }
-    let units: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let units: Vec<u16> = b.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
     if strict {
         String::from_utf16(&units).map_err(|_| anyhow!("name is not valid UTF-16"))
     } else {
@@ -181,7 +181,7 @@ impl Hive {
             bail!("hive {} is dirty (sequence {s1} != {s2}); its transaction log is not replayed", path.display());
         }
         let bins_size = le32(&data, 0x28)? as usize;
-        if bins_size % BIN != 0 || BASE + bins_size > data.len() {
+        if !bins_size.is_multiple_of(BIN) || BASE + bins_size > data.len() {
             bail!("hive {} has an invalid hive bin size {bins_size}", path.display());
         }
         let root = le32(&data, 0x24)?;
@@ -207,14 +207,14 @@ impl Hive {
                 bail!("missing hbin signature at offset {off:#x}");
             }
             let len = le32(&self.data, abs + 8)? as usize;
-            if len < BIN || len % BIN != 0 || off + len > size {
+            if len < BIN || !len.is_multiple_of(BIN) || off + len > size {
                 bail!("invalid hbin size {len:#x} at offset {off:#x}");
             }
             let mut c = off + 32;
             while c < off + len {
                 let s = i32::from_le_bytes(self.data[BASE + c..BASE + c + 4].try_into().unwrap());
                 let l = s.unsigned_abs() as usize;
-                if l < 8 || l % 8 != 0 || c + l > off + len {
+                if l < 8 || !l.is_multiple_of(8) || c + l > off + len {
                     bail!("invalid cell size {s} at offset {c:#x}");
                 }
                 if s > 0 {
@@ -244,7 +244,7 @@ impl Hive {
     fn cell_bounds(&self, off: u32) -> Result<(usize, usize)> {
         let limit = BASE + self.bins_size();
         let abs = BASE + off as usize;
-        if off == NONE || off % 8 != 0 || abs + 4 > limit {
+        if off == NONE || !off.is_multiple_of(8) || abs + 4 > limit {
             bail!("invalid cell offset {off:#x}");
         }
         let s = i32::from_le_bytes(self.data[abs..abs + 4].try_into().unwrap());
@@ -333,17 +333,18 @@ impl Hive {
         let (bin_start, bin_end) = self.bin_of(off);
         let (mut start, mut len) = (off, s.unsigned_abs());
         self.set_cell_size(off, len as i32);
-        if off + len < bin_end {
-            if let Some(n) = self.free_del(off + len) {
-                len += n;
-            }
+        if off + len < bin_end
+            && let Some(n) = self.free_del(off + len)
+        {
+            len += n;
         }
-        if let Some((&p, &pl)) = self.free.range(..off).next_back() {
-            if p >= bin_start && p + pl == off {
-                self.free_del(p);
-                start = p;
-                len += pl;
-            }
+        if let Some((&p, &pl)) = self.free.range(..off).next_back()
+            && p >= bin_start
+            && p + pl == off
+        {
+            self.free_del(p);
+            start = p;
+            len += pl;
         }
         self.set_cell_size(start, len as i32);
         self.free_add(start, len);

@@ -104,14 +104,12 @@ impl Policies {
                     let k = (key.to_ascii_lowercase(), vname.to_ascii_lowercase());
                     let entry = p.values.entry(k).or_default();
                     // merge exact values of the same policy (enabled + disabled value)
-                    if let (Some(last), Allowed::Values(v)) = (entry.last_mut(), &allowed) {
-                        if last.policy == format!("{name} ({file})") {
-                            if let Allowed::Values(lv) = &mut last.allowed {
+                    if let (Some(last), Allowed::Values(v)) = (entry.last_mut(), &allowed)
+                        && last.policy == format!("{name} ({file})")
+                            && let Allowed::Values(lv) = &mut last.allowed {
                                 lv.extend(v.iter().cloned());
                                 return;
                             }
-                        }
-                    }
                     entry.push(mk(allowed));
                 };
                 if let Some(vn) = pol.attribute("valueName") {
@@ -182,7 +180,7 @@ impl Policies {
 /// ADMX/ADML files are UTF-8 or UTF-16 with BOM.
 fn decode(raw: &[u8]) -> String {
     if raw.starts_with(&[0xff, 0xfe]) {
-        let u: Vec<u16> = raw[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let u: Vec<u16> = raw[2..].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         String::from_utf16_lossy(&u)
     } else {
         String::from_utf8_lossy(raw.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(raw)).into_owned()

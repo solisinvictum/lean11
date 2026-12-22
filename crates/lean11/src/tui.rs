@@ -11,7 +11,8 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Gauge, List, ListItem, ListState, Paragraph, Wrap};
-use ratatui::{DefaultTerminal, Frame};
+use ratatui::Frame;
+use crate::term::{self, Term};
 use lean11_core::build::{Builder, Recipe, recipe_for};
 use lean11_core::unattend::SetupAnswers;
 use lean11_core::catalog::{self, CleanupOption, Kind, Mode};
@@ -199,7 +200,7 @@ struct App {
     work: String,
     set_state: ListState,
     inv: Vec<Item>,
-    inv_task: Option<Receiver<(ImageKey, std::result::Result<Vec<Item>, String>)>>,
+    inv_task: Option<Receiver<InvResult>>,
     /// Source and edition the inventory and custom actions belong to.
     inv_key: Option<ImageKey>,
     inv_kind: usize,
@@ -360,6 +361,28 @@ impl App {
             *on = sel.contains(&o.id);
         }
         self.output = if mode == Mode::Core { "lean11-core.iso".into() } else { "lean11.iso".into() };
+        // (validate refuses .NET 3.5 with Core: do not carry a stale choice into it)
+        if mode == Mode::Core {
+            self.netfx3 = false;
+        }
+    }
+
+    /// Why .NET Framework 3.5 cannot be turned on with the current choices (the checks of
+    /// `Recipe::validate` and the build's image check), shown at once instead of at build time.
+    fn netfx3_blocked(&self) -> Option<String> {
+        let r = self.recipe_with(false);
+        if r.trims_winsxs() {
+            return Some(".NET Framework 3.5 cannot be combined with Core or WinSxS trimming (trim-winsxs).".into());
+        }
+        if r.actions.iter().any(|a| a.kind == lean11_core::inventory::Kind::ComponentPayload && a.mode == lean11_core::inventory::Mode::Remove) {
+            return Some(".NET Framework 3.5 cannot be combined with removing component payloads.".into());
+        }
+        let ed = self.ed_state.selected().and_then(|i| self.editions.get(i))?;
+        let build: u32 = ed.build.parse().unwrap_or(0);
+        if ed.arch() != "x64" || !(26100..=26300).contains(&build) {
+            return Some(format!(".NET Framework 3.5 needs an x64 image of Windows 11 24H2, 25H2 or 26H2 (this edition: {} build {build}).", ed.arch()));
+        }
+        None
     }
 
     fn recipe(&self) -> Recipe {
@@ -1638,6 +1661,10 @@ impl App {
                     u.1 = true;
                     self.message = Some("Windows Update is turned off too: a trimmed component store cannot take updates.".into());
                 }
+                if self.options[i].0.id == "trim-winsxs" && self.netfx3 {
+                    self.netfx3 = false;
+                    self.message = Some(".NET Framework 3.5 is turned off: it needs the full component store (trim-winsxs).".into());
+                }
             } else if matches!(code, KeyCode::Char('n') | KeyCode::Esc) {
                 self.confirm_option = None;
             }
@@ -1865,7 +1892,10 @@ impl App {
                     16 if self.answers.enabled => self.editing = Some((Field::Account, self.answers.account.clone().unwrap_or_default())),
                     17 if self.answers.enabled && self.answers.account.is_some() => self.editing = Some((Field::Password, String::new())),
                     18 => self.updates = !self.updates,
-                    19 => self.netfx3 = !self.netfx3,
+                    19 => match self.netfx3_blocked() {
+                        Some(why) if !self.netfx3 => self.message = Some(why),
+                        _ => self.netfx3 = !self.netfx3,
+                    },
                     _ => {}
                 },
                 KeyCode::Enter | KeyCode::Right => self.step = Step::Review,
@@ -1887,11 +1917,12 @@ impl App {
                     self.open_usb_pick(UsbPick::After);
                 } else if !running && matches!(code, KeyCode::Char('q') | KeyCode::Enter | KeyCode::Esc) {
                     self.quit = true;
-                } else if running && code == KeyCode::Char('s') {
-                    if let Some(c) = self.build.as_ref().and_then(|b| b.cancel.as_ref()) {
-                        c.store(true, std::sync::atomic::Ordering::SeqCst);
-                        self.message = Some("Stopping after the current stage; the job stays resumable…".into());
-                    }
+                } else if running
+                    && code == KeyCode::Char('s')
+                    && let Some(c) = self.build.as_ref().and_then(|b| b.cancel.as_ref())
+                {
+                    c.store(true, std::sync::atomic::Ordering::SeqCst);
+                    self.message = Some("Stopping after the current stage; the job stays resumable…".into());
                 }
             }
         }
@@ -2734,12 +2765,15 @@ fn popup(f: &mut Frame, title: &str, text: &str) {
     f.render_widget(Paragraph::new(text.to_string()).wrap(Wrap { trim: false }).block(Block::bordered().title(format!(" {title} ")).yellow()), r);
 }
 
-fn run_app(terminal: &mut DefaultTerminal, mut app: App) -> Result<()> {
+/// Inventory of one source and edition, or the error text.
+type InvResult = (ImageKey, std::result::Result<Vec<Item>, String>);
+
+fn run_app(terminal: &mut Term, mut app: App) -> Result<()> {
     while !app.quit {
         app.poll();
         if let Some(job) = app.usb_job.take() {
             // the terminal goes back to normal: sudo/pkexec/UAC can ask, the progress is visible
-            ratatui::restore();
+            term::restore();
             eprintln!("\n== Write USB stick: {}", job.target.describe());
             let r = match &job.ventoy {
                 Some(m) => crate::usb::copy_to_ventoy(&job.source, m).map(|p| eprintln!("Copied to {}.", p.display())),
@@ -2751,7 +2785,7 @@ fn run_app(terminal: &mut DefaultTerminal, mut app: App) -> Result<()> {
             eprint!("\nPress Enter to return to lean11 ");
             let mut s = String::new();
             let _ = std::io::stdin().read_line(&mut s);
-            *terminal = ratatui::init();
+            let reinit = term::init();
             app.message = Some(match &r {
                 Ok(()) => "The USB stick is ready.".into(),
                 Err(e) => format!("Writing the USB stick failed: {e:#}"),
@@ -2759,6 +2793,7 @@ fn run_app(terminal: &mut DefaultTerminal, mut app: App) -> Result<()> {
             if let Some(tx) = job.reply {
                 tx.send(r.map_err(|e| format!("{e:#}"))).ok();
             }
+            *terminal = reinit?;
         }
         terminal.draw(|f| render(f, &mut app))?;
         if event::poll(Duration::from_millis(200))?
@@ -2772,9 +2807,10 @@ fn run_app(terminal: &mut DefaultTerminal, mut app: App) -> Result<()> {
 }
 
 pub fn run(source: Option<PathBuf>) -> Result<()> {
-    let mut terminal = ratatui::init();
+    term::set_panic_hook();
+    let mut terminal = term::init()?;
     let r = run_app(&mut terminal, App::new(source));
-    ratatui::restore();
+    term::restore();
     r
 }
 

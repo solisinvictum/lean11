@@ -179,8 +179,9 @@ pub fn option(id: &str) -> Option<&'static CleanupOption> {
     OPTIONS.iter().find(|o| o.id == id)
 }
 
-/// Option ids selected by a mode. Lean = all apps and all non-capability options, Core = the minimal
-/// selection plus Core's extras.
+/// Option ids selected by a mode. Lean = all apps and every option except the language and retired
+/// accessory capabilities and the irreversible or protection-removing ones (it does remove the IE mode
+/// capability `legacy`), Core = the minimal selection plus Core's extras.
 pub fn for_mode(mode: Mode) -> Vec<&'static str> {
     match mode {
         Mode::Lean => OPTIONS

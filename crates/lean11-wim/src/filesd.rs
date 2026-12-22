@@ -280,7 +280,7 @@ fn rights(s: &str) -> Result<u32> {
         m |= n;
     }
     let b = codes.as_bytes();
-    if b.len() % 2 != 0 {
+    if !b.len().is_multiple_of(2) {
         bail!("bad rights {s}");
     }
     for c in b.chunks(2) {
@@ -319,7 +319,7 @@ fn rights(s: &str) -> Result<u32> {
 fn ace_flags(s: &str) -> Result<u8> {
     let mut f = 0u8;
     let b = s.as_bytes();
-    if b.len() % 2 != 0 {
+    if !b.len().is_multiple_of(2) {
         bail!("bad ACE flags {s}");
     }
     for c in b.chunks(2) {
@@ -351,7 +351,7 @@ fn cond_expr(s: &str) -> Result<Vec<u8>> {
     if pos != toks.len() {
         bail!("trailing tokens in condition {s}");
     }
-    while out.len() % 4 != 0 {
+    while !out.len().is_multiple_of(4) {
         out.push(0);
     }
     Ok(out)
@@ -619,7 +619,7 @@ fn parse_sddl(s: &str) -> Result<Sddl> {
     if depth != 0 || in_str {
         bail!("unbalanced SDDL");
     }
-    if parts.is_empty() || !s.trim_start().starts_with(|c| matches!(c, 'O' | 'G' | 'D' | 'S')) {
+    if parts.is_empty() || !s.trim_start().starts_with(['O', 'G', 'D', 'S']) {
         bail!("no SDDL sections");
     }
     let mut seen = std::collections::HashSet::new();

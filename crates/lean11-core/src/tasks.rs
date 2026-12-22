@@ -189,12 +189,11 @@ fn get_xml(n: roxmltree::Node, src: &str, depth: usize, parent_ns: &str, out: &m
     }
     for a in n.attributes() {
         out.push(' ');
-        if let Some(ans) = a.namespace() {
-            if !ans.is_empty() && ans != ns {
+        if let Some(ans) = a.namespace()
+            && !ans.is_empty() && ans != ns {
                 out.push_str(ans);
                 out.push(':');
             }
-        }
         out.push_str(a.name());
         out.push_str("=\"");
         escape_into(a.value(), out);
@@ -255,10 +254,10 @@ impl W {
         self.put(&v.to_le_bytes());
     }
     fn fill(&mut self, n: usize) {
-        self.0.extend(std::iter::repeat(0x48).take(n));
+        self.0.extend(std::iter::repeat_n(0x48, n));
     }
     fn zero(&mut self, n: usize) {
-        self.0.extend(std::iter::repeat(0).take(n));
+        self.0.extend(std::iter::repeat_n(0, n));
     }
     /// u8 value + 7 bytes (zero when written by Windows, 0x48 fill otherwise)
     fn u1a(&mut self, v: u8, zero_pad: bool) {
@@ -825,7 +824,7 @@ impl<'a, 'i> Task<'a, 'i> {
 
 fn hex(s: &str) -> Result<Vec<u8>> {
     let s = s.trim();
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         bail!("bad hex {s}");
     }
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).with_context(|| format!("bad hex {s}"))).collect()
@@ -865,12 +864,15 @@ struct Ace {
     sid: Vec<u8>,
 }
 
+/// ACL flags and its ACEs (type, flags, mask, SID).
+type Acl = (String, Vec<(u8, u8, u32, String)>);
+
 #[derive(Default)]
 struct Sddl {
     owner: Option<String>,
     group: Option<String>,
-    dacl: Option<(String, Vec<(u8, u8, u32, String)>)>,
-    sacl: Option<(String, Vec<(u8, u8, u32, String)>)>,
+    dacl: Option<Acl>,
+    sacl: Option<Acl>,
 }
 
 fn sid_alias(s: &str) -> Result<Vec<u8>> {
@@ -1269,7 +1271,7 @@ pub fn plain_sd(sddl: &str) -> Result<Vec<u8>> {
         let v: Vec<Ace> = aces.iter().map(|(k, f, m, s)| Ok(Ace { kind: *k, flags: *f, mask: *m, sid: ace_sid(s)? })).collect::<Result<_>>()?;
         Ok(acl_bytes(&v))
     };
-    let mut part = |acl_part: &Option<(String, Vec<(u8, u8, u32, String)>)>, present: u16, prot: u16, ar: u16, ai: u16| -> Result<Option<Vec<u8>>> {
+    let mut part = |acl_part: &Option<Acl>, present: u16, prot: u16, ar: u16, ai: u16| -> Result<Option<Vec<u8>>> {
         let Some((fl, a)) = acl_part else { return Ok(None) };
         ctl |= present;
         if fl.contains('P') {

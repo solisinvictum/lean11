@@ -51,7 +51,7 @@ fn write_then_read_back() {
     // El Torito: boot catalog at sector 22 points into the UDF file data
     let cat = lean11_iso::reader::read_at(&out, 22 * 2048, 128).unwrap();
     assert_eq!((cat[0], cat[30], cat[31]), (1, 0x55, 0xAA));
-    let sum = cat[..32].chunks_exact(2).fold(0u16, |a, c| a.wrapping_add(u16::from_le_bytes([c[0], c[1]])));
+    let sum = cat[..32].as_chunks::<2>().0.iter().fold(0u16, |a, c| a.wrapping_add(u16::from_le_bytes([c[0], c[1]])));
     assert_eq!(sum, 0, "validation entry checksum");
     let bios_lba = u32::from_le_bytes(cat[40..44].try_into().unwrap()) as u64;
     assert_eq!(lean11_iso::reader::read_at(&out, bios_lba * 2048, 4).unwrap(), vec![0xEB; 4]);

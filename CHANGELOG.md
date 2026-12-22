@@ -3,6 +3,20 @@
 Release notes of every version, newest first. The release workflow publishes the section of a tag as its
 GitHub release text (a tag without a section fails the release).
 
+## v0.6.1
+
+### Fixed
+- The TUI could not be used in a console window with "Use legacy console" turned on (Windows 10 console properties) ([#27](https://github.com/solisinvictum/lean11/issues/27)). It drew the first screen and then quit with `Error: SetUnderlineColor not supported by winapi.`, so arrow keys and Enter went to the prompt below. The TUI library always reset the underline color after drawing, which the legacy console cannot do; lean11 now draws without it (it never used underline colors). Tested in the legacy console, cmd, Windows PowerShell and Windows Terminal on Windows 10 and 11, and on Linux and macOS.
+- The Windows `lean11.exe` needed the Visual C++ runtime (`VCRUNTIME140.dll`) and did not start at all on a PC without the Visual C++ Redistributable, for example a fresh Lean install. The C runtime is now linked into the exe.
+- With `--netfx3`, problems are found before the build starts instead of late in it: .NET Framework 3.5 together with options that remove component payloads is refused at validation (the TUI refuses the same combination), and the image's .NET 3.5 support is checked before the media is extracted. A resumed build checks the copied .NET 3.5 package before using it, and the package is removed with the work files.
+- Smaller fixes found in review: templates no longer store `netfx3 = false`, an empty `setup_old.exe` on the media no longer hides `setup.exe` when the legacy setup program is chosen, and a setup image without `System32` gives an error instead of a crash.
+
+### Other
+- New tests for the Setup and recovery WIM metadata and a locale independent wimlib check ([#25](https://github.com/solisinvictum/lean11/pull/25)), contributed by [@grassified](https://github.com/grassified).
+- Code cleanup for the Rust 1.99 lints, no change in behavior.
+
+**Full Changelog**: https://github.com/solisinvictum/lean11/compare/v0.6.0...v0.6.1
+
 ## v0.6.0
 
 ### New: .NET Framework 3.5 built into the image ([#22](https://github.com/solisinvictum/lean11/issues/22))

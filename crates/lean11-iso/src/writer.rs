@@ -319,7 +319,7 @@ fn write_iso_inner(
         cat[4..4 + 6].copy_from_slice(b"lean11");
         cat[30] = 0x55;
         cat[31] = 0xAA;
-        let sum = cat[0..32].chunks_exact(2).fold(0u16, |a, c| a.wrapping_add(u16::from_le_bytes([c[0], c[1]])));
+        let sum = cat[0..32].as_chunks::<2>().0.iter().fold(0u16, |a, c| a.wrapping_add(u16::from_le_bytes([c[0], c[1]])));
         cat[28..30].copy_from_slice(&0u16.wrapping_sub(sum).to_le_bytes());
         let entry = |lba: u32, count: u16| -> [u8; 32] {
             let mut e = [0u8; 32];

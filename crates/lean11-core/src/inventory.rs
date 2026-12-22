@@ -117,6 +117,7 @@ pub fn read(root: &Path) -> Result<Vec<Item>> {
     // Language satellites carry unreliable texts (some ship Microsoft's pseudo-localization, e.g.
     // "VβŞÇЃĪΡŦ"): they take name and description from the language-neutral package of the same name
     // and architecture, newest version first.
+    #[allow(clippy::type_complexity)] // local lookup table, spelled out once
     let mut neutral: HashMap<(String, String), Vec<(Vec<u32>, &cbs::Mum)>> = HashMap::new();
     for (id, m) in &store.mums {
         if let [name, _, arch, "", ver] = id.split('~').collect::<Vec<_>>().as_slice() {
@@ -130,13 +131,11 @@ pub fn read(root: &Path) -> Result<Vec<Item>> {
         let f: Vec<&str> = identity.split('~').collect();
         let own = store.mums.get(identity);
         let mut cands: Vec<&cbs::Mum> = Vec::new();
-        if let [name, _, arch, lang, _] = f.as_slice() {
-            if !lang.is_empty() {
-                if let Some(v) = neutral.get(&(name.to_ascii_lowercase(), arch.to_ascii_lowercase())) {
+        if let [name, _, arch, lang, _] = f.as_slice()
+            && !lang.is_empty()
+                && let Some(v) = neutral.get(&(name.to_ascii_lowercase(), arch.to_ascii_lowercase())) {
                     cands.extend(v.iter().map(|(_, m)| *m));
                 }
-            }
-        }
         cands.extend(own);
         let name = cands.iter().map(|m| text(&m.display_name)).find(|n| !n.is_empty() && n != "default").unwrap_or_default();
         let desc = cands.iter().map(|m| text(&m.description)).find(|d| !d.is_empty()).unwrap_or_default();
@@ -587,12 +586,15 @@ pub fn apply_servicing(root: &Path, actions: &[Action], log: &mut dyn FnMut(&str
 /// Payload packages installed and reports "Disabled"). Such features are moved to `later` as disables (run
 /// in the next pass); features that cannot be disabled either are left unchanged with a log line. Returns
 /// the plan with the targets it covers, or None when nothing is left.
+/// A CBS target and the action it came from.
+type Targeted<'a> = (cbs::Target, &'a Action);
+
 fn plan_with_fallback<'a>(
     store: &cbs::Store,
-    mut targets: Vec<(cbs::Target, &'a Action)>,
-    later: &mut Vec<(cbs::Target, &'a Action)>,
+    mut targets: Vec<Targeted<'a>>,
+    later: &mut Vec<Targeted<'a>>,
     log: &mut dyn FnMut(&str),
-) -> Result<Option<(cbs::Plan, Vec<(cbs::Target, &'a Action)>)>> {
+) -> Result<Option<(cbs::Plan, Vec<Targeted<'a>>)>> {
     let shared = |e: &anyhow::Error| e.to_string().contains("removal would take");
     loop {
         if targets.is_empty() {

@@ -1,0 +1,7 @@
+# Link the C runtime statically on Windows: the release exe must start on a PC without the
+# Visual C++ Redistributable (VCRUNTIME140.dll), see issue #27.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

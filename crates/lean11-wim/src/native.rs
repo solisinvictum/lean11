@@ -172,7 +172,7 @@ impl Wim {
 
 /// Decodes a UTF-16LE WIM name.
 pub fn wim_name(raw: &[u8]) -> Result<String> {
-    let units: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let units: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
     String::from_utf16(&units).map_err(|_| anyhow!("file name is not valid UTF-16: {}", String::from_utf16_lossy(&units)))
 }
 
@@ -436,7 +436,7 @@ pub fn extract(wim: &Wim, index: u32, dir: &Path, log: Log) -> Result<Extracted>
         let mut last_tenth = -1i64;
         while next.load(Ordering::Relaxed) < groups.len() + workers && !failed.load(Ordering::Relaxed) {
             let d = done.load(Ordering::Relaxed);
-            let pct = if total == 0 { 100 } else { (d * 100 / total) as i64 };
+            let pct = (d * 100).checked_div(total).unwrap_or(100) as i64;
             if pct / 10 != last_tenth {
                 last_tenth = pct / 10;
                 log(&format!("Extracting file data: {:.2} GiB of {:.2} GiB ({pct}%) done", d as f64 / (1u64 << 30) as f64, total as f64 / (1u64 << 30) as f64));

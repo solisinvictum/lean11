@@ -1160,7 +1160,7 @@ mod tests {
             fs::create_dir_all(input.join(format!("d{i}"))).unwrap();
         }
         let l = Limits { max_files: 3, ..Limits::default() };
-        assert!(collect(&[input.clone()], &d.join("job"), l, &mut |_| {}).is_err());
+        assert!(collect(std::slice::from_ref(&input), &d.join("job"), l, &mut |_| {}).is_err());
         assert!(collect(&[input], &d.join("job2"), Limits::default(), &mut |_| {}).is_ok());
         fs::remove_dir_all(&d).ok();
     }

@@ -252,11 +252,10 @@ impl Op {
         if kinds.iter().filter(|k| **k).count() != 1 {
             bail!("op needs exactly one of reg, service, task, hosts, firewall_block: {self:?}");
         }
-        if let Some(p) = &self.firewall_block {
-            if !p.starts_with("%SystemRoot%\\") || p.contains(['|', '\r', '\n']) || !p.to_ascii_lowercase().ends_with(".exe") {
+        if let Some(p) = &self.firewall_block
+            && (!p.starts_with("%SystemRoot%\\") || p.contains(['|', '\r', '\n']) || !p.to_ascii_lowercase().ends_with(".exe")) {
                 bail!("firewall_block needs a %SystemRoot%\\…\\name.exe path: {p}");
             }
-        }
         if let Some(r) = &self.reg {
             split_reg(r)?;
             if self.delete_key && (self.name.is_some() || self.delete) {
@@ -285,16 +284,14 @@ impl Op {
         } else if self.start.is_some() || self.name.is_some() || self.delete || self.delete_key {
             bail!("fields of another op kind: {self:?}");
         }
-        if let Some(h) = &self.hosts {
-            if h.is_empty() || h.iter().any(|x| x.is_empty() || x.contains(char::is_whitespace)) {
+        if let Some(h) = &self.hosts
+            && (h.is_empty() || h.iter().any(|x| x.is_empty() || x.contains(char::is_whitespace))) {
                 bail!("bad hosts list: {h:?}");
             }
-        }
-        if let Some(t) = &self.task {
-            if !t.starts_with('\\') || t.ends_with('\\') {
+        if let Some(t) = &self.task
+            && (!t.starts_with('\\') || t.ends_with('\\')) {
                 bail!("task path must be \\Folder\\Name: {t}");
             }
-        }
         Ok(())
     }
 }
@@ -405,11 +402,10 @@ fn components_regs(r: &Recipe) -> HashMap<RegKey, RegData> {
 
 pub fn status(s: &Setting, r: &Recipe) -> Status {
     for c in &s.hidden_if {
-        if let Ok(c) = Condition::parse(c) {
-            if c.holds(r) {
+        if let Ok(c) = Condition::parse(c)
+            && c.holds(r) {
                 return Status::Hidden(c.reason());
             }
-        }
     }
     // every registry write already done identically by the selected Components options
     let comp = components_regs(r);
@@ -644,7 +640,7 @@ pub fn disable_task(root: &std::path::Path, software: &mut Hive, task: &str) -> 
     if body.len() % 2 != 0 {
         bail!("task {task}: XML has an odd byte length; left unchanged");
     }
-    let units: Vec<u16> = body.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let units: Vec<u16> = body.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
     let xml = String::from_utf16(&units).map_err(|_| anyhow!("task {task}: XML is not valid UTF-16"))?;
     let new = disable_in_xml(&xml)?;
     let mut bytes = vec![0xff, 0xfe];
@@ -937,7 +933,7 @@ pub fn registry_pol_entries(settings: &[&Setting]) -> Option<Vec<u8>> {
 pub fn registry_pol(existing: Option<&[u8]>, entries: &[u8]) -> Result<Vec<u8>> {
     const HEAD: &[u8] = b"PReg\x01\x00\x00\x00";
     let mut out = match existing {
-        Some(b) if b.is_empty() => HEAD.to_vec(),
+        Some([]) => HEAD.to_vec(),
         Some(b) if b.starts_with(HEAD) => {
             if b.ends_with(entries) {
                 return Ok(b.to_vec());
@@ -1210,11 +1206,10 @@ pub fn validate_catalog(c: &Catalog) -> Result<()> {
         }
     }
     for cat in &c.category {
-        if let Some(p) = &cat.parent {
-            if !cats.contains(p.as_str()) {
+        if let Some(p) = &cat.parent
+            && !cats.contains(p.as_str()) {
                 bail!("category {} has unknown parent {p}", cat.id);
             }
-        }
     }
     let ids: BTreeSet<&str> = c.setting.iter().map(|s| s.id.as_str()).collect();
     if ids.len() != c.setting.len() {

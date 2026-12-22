@@ -106,7 +106,7 @@ impl<'a> Pe<'a> {
             if n == id % 16 {
                 // a length past the table end rejects the string instead of returning a prefix
                 let bytes = tbl.get(o..o.checked_add(2 * len)?)?;
-                let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
                 // some tables count the terminating NUL into the length
                 let s = String::from_utf16_lossy(&units);
                 let s = s.trim_matches(|c: char| c == '\0' || c.is_whitespace());
@@ -192,10 +192,9 @@ fn image_path(p: &str) -> Option<String> {
         format!("Windows/{r}")
     } else if !p.contains('/') {
         format!("Windows/System32/{p}")
-    } else if let Some(r) = lower.strip_prefix("system32/").map(|_| &p[9..]) {
-        format!("Windows/System32/{r}")
     } else {
-        return None;
+        let r = lower.strip_prefix("system32/").map(|_| &p[9..])?;
+        format!("Windows/System32/{r}")
     };
     Some(PathBuf::from(rel).to_string_lossy().into_owned())
 }

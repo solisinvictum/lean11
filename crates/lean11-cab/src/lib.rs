@@ -24,6 +24,7 @@ pub struct Entry {
     pub size: u64,
 }
 
+#[allow(clippy::large_enum_variant)] // one per opened package, never in bulk
 enum Kind {
     /// Names as stored in the cabinet (with `\`), parallel to `entries`.
     Cab(Vec<String>),
@@ -101,7 +102,7 @@ impl Package {
                 let i = self.position(name).ok_or_else(|| anyhow!("{} has no {name}", self.path.display()))?;
                 let e = &self.entries[i];
                 let mut cab = cab::Cabinet::new(File::open(&self.path)?)?;
-                let mut r = cab.read_file(&raw[i])?;
+                let r = cab.read_file(&raw[i])?;
                 // the size is the header's claim: reserve at most PREALLOC, the rest grows with the data
                 let mut out = Vec::with_capacity(e.size.min(PREALLOC) as usize);
                 r.take(e.size).read_to_end(&mut out).with_context(|| format!("reading {name} from {}", self.path.display()))?;

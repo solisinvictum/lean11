@@ -112,11 +112,10 @@ fn nv(name: &str, val: &str) -> u64 {
 /// `CalculateKeysForBuiltinAttributes`. A `neutral` culture is not hashed.
 fn keys(id: &Identity) -> (u64, u64, u64) {
     let mut h = nv("name", &id.name);
-    if let Some(l) = &id.culture {
-        if l != "neutral" {
+    if let Some(l) = &id.culture
+        && l != "neutral" {
             h = h.wrapping_mul(K).wrapping_add(nv("culture", l));
         }
-    }
     if let Some(t) = &id.type_name {
         h = h.wrapping_mul(K).wrapping_add(nv("typeName", t));
     }
@@ -421,6 +420,7 @@ mod tests {
         let read = |f: &str| std::fs::read_to_string(wcp.join(f)).unwrap_or_else(|e| panic!("{f}: {e}"));
 
         // manifests indexed by (name, version, arch, culture) lower-cased, in file order: (source, file, identity)
+        #[allow(clippy::type_complexity)] // local lookup table, spelled out once
         let mut index: HashMap<(String, String, String, String), Vec<(String, String, Identity)>> = HashMap::new();
         for l in read("identities.tsv").lines() {
             let p: Vec<&str> = l.split('\t').collect();
@@ -834,11 +834,10 @@ impl ExecCtx<'_> {
         }
         let (old, new) = (self.old, self.new);
         let Some(m) = new.get(n).or_else(|| old.get(n)) else { return };
-        if let Some(nn) = new.get(n) {
-            if !self.states.contains_key(n) && (self.intended)(n) {
+        if let Some(nn) = new.get(n)
+            && !self.states.contains_key(n) && (self.intended)(n) {
                 self.push_updates(nn, OpKind::Install, n);
             }
-        }
         for c in &m.children {
             self.ipass(c);
         }
@@ -978,7 +977,7 @@ pub fn exec_order_with(
     // last dotted component = build revision, descending (Python: key=-int(p.rsplit('.',1)[1]))
     let rev = |p: &str| p.rsplit('.').next().and_then(|r| r.parse::<i64>().ok()).unwrap_or(0);
     for v in inst_by.values_mut() {
-        v.sort_by(|a, b| rev(*b).cmp(&rev(*a)).then_with(|| a.cmp(b)));
+        v.sort_by(|a, b| rev(b).cmp(&rev(a)).then_with(|| a.cmp(b)));
     }
 
     // new tree of every root with a global visited set (merged view)
@@ -1174,12 +1173,11 @@ mod exec_tests {
                 let n = rest.trim();
                 let n = &n[..n.len().saturating_sub(1)];
                 cur = if n.contains('\\') { None } else { Some(n.to_string()) };
-            } else if l.starts_with("\"CurrentState\"") {
-                if let Some(c) = &cur {
+            } else if l.starts_with("\"CurrentState\"")
+                && let Some(c) = &cur {
                     let v = l.split(':').nth(1).unwrap().trim();
                     states.insert(c.clone(), u32::from_str_radix(v, 16).unwrap());
                 }
-            }
         }
         let intended: HashSet<String> = text(&cb.join("packages.txt"))
             .lines()

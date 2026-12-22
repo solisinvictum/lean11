@@ -289,7 +289,9 @@ pub fn defender_kit(arch: Arch) -> Result<UpdateFile> {
         if !(200..300).contains(&status) {
             bail!("definitionupdates.microsoft.com answered HTTP {status}");
         }
-        let version = regex::Regex::new(r"packageVersion=([0-9.]+)").unwrap().captures(&url).map(|c| c[1].to_string()).unwrap_or_default();
+        static VERSION: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| regex::Regex::new(r"packageVersion=([0-9.]+)").unwrap());
+        let version = VERSION.captures(&url).map(|c| c[1].to_string()).unwrap_or_default();
         let file = url.split('?').next().unwrap_or("").rsplit('/').next().unwrap_or("defender-update-kit.zip");
         let stem = file.trim_end_matches(".zip");
         return Ok(UpdateFile {

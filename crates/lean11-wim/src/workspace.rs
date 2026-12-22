@@ -431,6 +431,7 @@ fn hash_file(p: &Path) -> Result<([u8; 20], u64)> {
 }
 
 /// Rebuilds image `index` of `wim_path` from the edited directory.
+#[allow(clippy::too_many_arguments)]
 pub fn commit_image(
     wim_path: &Path,
     index: u32,
@@ -452,6 +453,7 @@ pub fn commit_image(
 
     // hash changed and new files in parallel
     let next = AtomicUsize::new(0);
+    #[allow(clippy::type_complexity)] // per file: (SHA-1, size) once hashed
     let hashes: Mutex<Vec<Option<Result<([u8; 20], u64)>>>> = Mutex::new((0..w.todo.len()).map(|_| None).collect());
     let todo = &w.todo;
     std::thread::scope(|s| {

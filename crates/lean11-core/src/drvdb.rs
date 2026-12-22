@@ -67,12 +67,9 @@ fn num(t: &str) -> u32 {
 /// `<s>.NT<arch>`, `<s>.NT`, `<s>`; returns the header spelling.
 pub fn ddinstall(inf: &Inf, base: &str, arch: &str) -> Option<String> {
     // the name keeps the model line's spelling with a canonical decoration
-    for cand in [format!("{base}.NT{arch}"), format!("{base}.NT"), base.to_string()] {
-        if inf.sections.iter().any(|(n, _)| n.eq_ignore_ascii_case(&cand)) {
-            return Some(cand);
-        }
-    }
-    None
+    [format!("{base}.NT{arch}"), format!("{base}.NT"), base.to_string()]
+        .into_iter()
+        .find(|cand| inf.sections.iter().any(|(n, _)| n.eq_ignore_ascii_case(cand)))
 }
 
 /// Model lines of the INF for `arch`: (description token or text, install section base, hardware

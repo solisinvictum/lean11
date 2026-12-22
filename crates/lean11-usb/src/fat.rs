@@ -194,7 +194,7 @@ fn fix_dot_entries<D: Read + Write + Seek>(part: &mut D) -> Result<()> {
         'chain: while (2..max).contains(&c) && steps < max {
             part.seek(SeekFrom::Start(pos(c)))?;
             part.read_exact(&mut buf)?;
-            for e in buf.chunks_exact(32) {
+            for e in buf.as_chunks::<32>().0 {
                 match e[0] {
                     0 => break 'chain,
                     0xe5 | b'.' => continue,
@@ -501,7 +501,7 @@ mod tests {
         assert_eq!(root[11], 0x08);
         // ".." of a directory in the root is cluster 0
         let cl = u16::from_le_bytes([raw[p + 11], raw[p + 12]]) as usize * raw[p + 13] as usize;
-        let efi = root.chunks_exact(32).find(|e| &e[..11] == b"EFI        " && e[11] == 0x10).unwrap();
+        let efi = root.as_chunks::<32>().0.iter().find(|e| &e[..11] == b"EFI        " && e[11] == 0x10).unwrap();
         let c = (u16::from_le_bytes([efi[20], efi[21]]) as usize) << 16 | u16::from_le_bytes([efi[26], efi[27]]) as usize;
         let dd = &root[(c - 2) * cl + 32..(c - 2) * cl + 64];
         assert_eq!(&dd[..11], b"..         ");
