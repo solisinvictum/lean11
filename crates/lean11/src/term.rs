@@ -184,7 +184,7 @@ pub fn set_panic_hook() {
 /// Raw mode + alternate screen, like `ratatui::init()` but with `SafeBackend` and without the panic hook.
 pub fn init() -> io::Result<Term> {
     enable_raw_mode()?;
-    let t = execute!(stdout(), EnterAlternateScreen).and_then(|()| Terminal::new(SafeBackend::new(stdout())));
+    let t = enter_alternate_screen().and_then(|()| Terminal::new(SafeBackend::new(stdout())));
     if t.is_err() {
         restore();
     }
@@ -193,10 +193,109 @@ pub fn init() -> io::Result<Term> {
 
 /// Leave raw mode and the alternate screen (errors are only printed, like `ratatui::restore()`).
 pub fn restore() {
-    let r = disable_raw_mode().and_then(|()| execute!(stdout(), LeaveAlternateScreen));
+    let r = disable_raw_mode().and_then(|()| leave_alternate_screen());
     if let Err(e) = r {
         // never panic here: this also runs inside the panic hook
         let _ = writeln!(io::stderr(), "Failed to restore terminal: {e}");
+    }
+}
+
+fn enter_alternate_screen() -> io::Result<()> {
+    #[cfg(windows)]
+    if !ratatui::crossterm::ansi_support::supports_ansi() {
+        return legacy::enter();
+    }
+    execute!(stdout(), EnterAlternateScreen)
+}
+
+fn leave_alternate_screen() -> io::Result<()> {
+    #[cfg(windows)]
+    if legacy::leave()? {
+        return Ok(());
+    }
+    execute!(stdout(), LeaveAlternateScreen)
+}
+
+/// Alternate screen for the Windows legacy console (no VT support).
+///
+/// crossterm's WinAPI `EnterAlternateScreen` only makes a new screen buffer active. Text still goes
+/// through `stdout()`, i.e. the standard output handle and with it the original buffer, while cursor
+/// and colour commands go to `CONOUT$`; its `LeaveAlternateScreen` re-shows `CONOUT$`, which is
+/// still the new buffer. The TUI ended up in the user's console and stayed there after quitting
+/// (issue #27). Here the standard output handle is pointed at the new buffer as well (Rust's
+/// `stdout()` looks it up on every write), and both are switched back on exit.
+#[cfg(windows)]
+mod legacy {
+    use std::io;
+    use std::ptr::null;
+    use std::sync::Mutex;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+    use windows_sys::Win32::System::Console::{
+        CONSOLE_TEXTMODE_BUFFER, CreateConsoleScreenBuffer, GetStdHandle, STD_OUTPUT_HANDLE,
+        SetConsoleActiveScreenBuffer, SetStdHandle,
+    };
+
+    /// (original standard output, alternate buffer), as addresses: HANDLE is not Send.
+    static SAVED: Mutex<Option<(usize, usize)>> = Mutex::new(None);
+
+    fn check(ok: i32) -> io::Result<()> {
+        if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    }
+
+    pub fn enter() -> io::Result<()> {
+        let mut saved = SAVED.lock().unwrap_or_else(|e| e.into_inner());
+        if saved.is_some() {
+            return Ok(());
+        }
+        // SAFETY: Win32 console calls on handles owned by this process; every failure path undoes
+        // what was done before it.
+        unsafe {
+            let original = GetStdHandle(STD_OUTPUT_HANDLE);
+            if original.is_null() || original == INVALID_HANDLE_VALUE {
+                return Err(io::Error::other("standard output is no console"));
+            }
+            let alternate = CreateConsoleScreenBuffer(
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                null(),
+                CONSOLE_TEXTMODE_BUFFER,
+                null(),
+            );
+            if alternate == INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            if let Err(e) = check(SetConsoleActiveScreenBuffer(alternate)) {
+                CloseHandle(alternate);
+                return Err(e);
+            }
+            if let Err(e) = check(SetStdHandle(STD_OUTPUT_HANDLE, alternate)) {
+                SetConsoleActiveScreenBuffer(original);
+                CloseHandle(alternate);
+                return Err(e);
+            }
+            *saved = Some((original as usize, alternate as usize));
+        }
+        Ok(())
+    }
+
+    /// Restores the original buffer; false when `enter` was not used (or already undone).
+    pub fn leave() -> io::Result<bool> {
+        let Some((original, alternate)) = SAVED.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return Ok(false);
+        };
+        let (original, alternate) = (original as HANDLE, alternate as HANDLE);
+        // SAFETY: handles saved by `enter`; the alternate buffer is closed only after nothing
+        // points at it any more.
+        unsafe {
+            let std = check(SetStdHandle(STD_OUTPUT_HANDLE, original));
+            let active = check(SetConsoleActiveScreenBuffer(original));
+            CloseHandle(alternate);
+            std.and(active)?;
+        }
+        Ok(true)
     }
 }
 
