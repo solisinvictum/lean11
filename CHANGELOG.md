@@ -3,6 +3,11 @@
 Release notes of every version, newest first. The release workflow publishes the section of a tag as its
 GitHub release text (a tag without a section fails the release).
 
+## Unreleased
+
+### Fixed
+- A build could not be resumed when saving its progress failed right after "Compress image" (for example a full disk or a file lock): the compressed image was already in the media folder and the working image was deleted, so `--resume` refused the job, while the build history said the step had completed. lean11 now keeps the working image until the checkpoint is saved; if saving fails, it removes the compressed image again (after checking it is the file it wrote), records the failure and leaves a job that `--resume` continues ([#28](https://github.com/solisinvictum/lean11/pull/28)), contributed by [@grassified](https://github.com/grassified).
+
 ## v0.6.1
 
 ### Fixed

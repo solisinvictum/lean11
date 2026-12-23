@@ -901,11 +901,36 @@ impl<'a> Builder<'a> {
             return Err(e);
         }
         let secs = t.elapsed().as_secs_f64();
-        self.log(&format!("   {title} done in {secs:.0} s"));
+        let previous = self.job.stage;
         self.job.timings.push((title.to_string(), secs));
         self.op(id, title.to_string(), "Completed", None, Some(secs * 1000.0));
         self.job.stage = stage;
-        self.save()
+        if let Err(e) = self.save() {
+            if stage == Stage::Compressed {
+                // run() retries save on error. Restore the prior state before it can do so.
+                self.job.stage = previous;
+                self.job.timings.pop();
+                let error = e.context("Could not save the compressed image checkpoint");
+                self.log(&format!("{error:#}. Rolling back compression."));
+                let error = match self.rollback_compression() {
+                    Ok(()) => error,
+                    Err(rollback) => error.context(format!("Compression rollback failed: {rollback:#}")),
+                };
+                self.op(format!("stage:{stage:?}"), title.to_string(), "Failed", Some(format!("{error:#}")), Some(secs * 1000.0));
+                return Err(error);
+            }
+            return Err(e);
+        }
+        if stage == Stage::Compressed {
+            if let Err(e) = self.clean_compression() {
+                self.log(&format!("Could not clean up after compression: {e:#}"));
+            }
+            if !self.job.recipe.keep_work {
+                let _ = fs::remove_file(self.working_wim());
+            }
+        }
+        self.log(&format!("   {title} done in {secs:.0} s"));
+        Ok(())
     }
 
     /// Adds the "Write USB stick" stage.
@@ -927,7 +952,16 @@ impl<'a> Builder<'a> {
             let _ = self.save();
             let _ = self.write_history();
             let kind = if cancelled { "cancelled" } else { "failed" };
-            let resumable = self.job.stage > Stage::Start;
+            // Compression can have placed a file before its checkpoint failed.
+            let (e, resumable) = if self.job.stage == Stage::Serviced
+                && let Err(check) = self.verify_checkpoint().and_then(|_| {
+                    iso_output::require_absent(&self.dir.join("compress"), "inspect the compression files before retrying")
+                })
+            {
+                (e.context(format!("Cannot verify the serviced checkpoint: {check:#}")), false)
+            } else {
+                (e, self.job.stage > Stage::Start)
+            };
             self.log(&format!("Build {kind}: {e:#}"));
             return Err(e.context(format!(
                 "Build {kind}. The source was not changed. Working files and logs are retained at {}.{}",
@@ -1005,14 +1039,13 @@ impl<'a> Builder<'a> {
 
     fn cleanup_work(&mut self) {
         if !self.job.recipe.keep_work {
-            // media, mount, scratch, setup and compress go, plus the working image
+            // Compression removes its own files at checkpoint time.
             for p in [
                 self.media(),
                 self.working_wim(),
                 self.dir.join("source-install.wim"),
                 self.dir.join("source-install.esd"),
                 self.dir.join("setup"),
-                self.dir.join("compress"),
                 self.dir.join("update"),
                 self.dir.join(NETFX3_CAB_LOCAL),
             ] {
@@ -2600,37 +2633,69 @@ impl<'a> Builder<'a> {
     // ---------------------------------------------------------------- compress
 
     fn compress(&mut self) -> Result<()> {
-        let comp = self.job.recipe.compression;
-        let sources = self.media().join("sources");
-        for old in ["install.wim", "install.esd"] {
-            let _ = fs::remove_file(sources.join(old));
+        let dir = self.dir.join("compress");
+        fs::create_dir(&dir).context("creating a fresh compression directory")?;
+        let result = self.place_compressed_image();
+        if result.is_err() && let Err(e) = self.clean_compression() {
+            self.log(&format!("Could not clean up after compression: {e:#}"));
         }
-        // export into a fresh private folder, check it, then place it
-        let partial_dir = self.dir.join("compress");
-        let _ = fs::remove_dir_all(&partial_dir);
-        fs::create_dir_all(&partial_dir)?;
-        let partial = partial_dir.join(comp.file_name());
+        result
+    }
+
+    fn clean_compression(&self) -> Result<()> {
+        let dir = self.dir.join("compress");
+        let partial = dir.join(self.job.recipe.compression.file_name());
+        if partial.try_exists()? {
+            fs::remove_file(&partial).with_context(|| format!("removing {}", partial.display()))?;
+        }
+        fs::remove_dir(&dir).with_context(|| format!("removing {}", dir.display()))
+    }
+
+    fn place_compressed_image(&mut self) -> Result<()> {
+        let comp = self.job.recipe.compression;
+        let partial = self.dir.join("compress").join(comp.file_name());
         lean11_wim::export(&self.working_wim(), 1, &partial, comp, &mut |l| self.log(l))?;
         let images = lean11_wim::info(&partial)?;
         let want = self.job.image.clone().ok_or_else(|| anyhow!("the job has no image record"))?;
         if images.len() != 1 || images[0].build != want.build || images[0].arch() != want.arch() {
             bail!("The final installation image failed its edition/build/architecture check.");
         }
-        let dest = sources.join(comp.file_name());
-        fs::rename(&partial, &dest)?;
-        let _ = fs::remove_dir_all(&partial_dir);
-        self.log(&format!("{}: {:.2} GiB", comp.file_name(), fs::metadata(&dest)?.len() as f64 / 1073741824.0));
         self.log("Hashing the compressed image…");
-        self.job
-            .checkpoint
-            .media
-            .retain(|k, _| !k.eq_ignore_ascii_case("sources/install.wim") && !k.eq_ignore_ascii_case("sources/install.esd"));
-        self.record_media(&format!("sources/{}", comp.file_name()))?;
-        // the working image is only needed until a verified compressed checkpoint exists
-        if !self.job.recipe.keep_work {
-            let _ = fs::remove_file(self.working_wim());
+        let digest = file_digest(&partial)?;
+        self.log(&format!("{}: {:.2} GiB", comp.file_name(), digest.0 as f64 / 1073741824.0));
+        let media = self.media();
+        let present = list_files(&media)?;
+        if present.iter().ne(self.job.checkpoint.media.keys())
+            || present.iter().any(|p| p.eq_ignore_ascii_case("sources/install.wim") || p.eq_ignore_ascii_case("sources/install.esd"))
+        {
+            bail!("Unexpected files in staged media before compression placement. Check the job directory.");
         }
+        let rel = format!("sources/{}", comp.file_name());
+        // No replacement. Keep the private name until save so rollback can check file identity.
+        fs::hard_link(&partial, media.join(&rel)).context("placing the compressed installation image")?;
+        self.job.checkpoint.media.insert(rel, digest);
         Ok(())
+    }
+
+    fn rollback_compression(&mut self) -> Result<()> {
+        let name = self.job.recipe.compression.file_name();
+        let rel = format!("sources/{name}");
+        let expected = self.job.checkpoint.media.remove(&rel).context("missing compressed image record")?;
+        let dest = self.media().join(rel);
+        let partial = self.dir.join("compress").join(name);
+        let identity = |path: &Path| -> Result<_> {
+            let meta = fs::symlink_metadata(path)?;
+            if !meta.is_file() {
+                bail!("{} is no longer a regular file", path.display());
+            }
+            let stat = lean11_wim::platform::stat_of(path, &meta)?;
+            Ok((stat.dev, stat.ino))
+        };
+        if file_digest(&partial)? != expected || identity(&partial)? != identity(&dest)? {
+            bail!("{} changed during compression. Leaving both files for inspection.", dest.display());
+        }
+        fs::remove_file(&dest).with_context(|| format!("removing {}", dest.display()))?;
+        self.clean_compression()
     }
 
     // ---------------------------------------------------------------- boot.wim
@@ -3008,3 +3073,6 @@ mod tests {
         fs::remove_dir(&dir).unwrap();
     }
 }
+
+#[cfg(test)]
+mod checkpoint_tests;
