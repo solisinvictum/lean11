@@ -251,6 +251,43 @@ fn assert_stream(
 }
 
 #[test]
+fn commit_and_export_preserve_rp_fix_default() -> anyhow::Result<()> {
+    const RP_FIX: u32 = 0x80;
+    for expected in [0, RP_FIX] {
+        let scratch = Scratch::new()?;
+        let dir = &scratch.0;
+        let source = dir.join("source.wim");
+        let selected = dir.join("selected.wim");
+        let all = dir.join("all.wim");
+        let solid = dir.join("all.esd");
+        write_fixture(&source)?;
+        // The archive default is independent of the individual reparse records.
+        let mut bytes = fs::read(&source)?;
+        let mut header = wim_format::Header::parse_seekable(&bytes).map_err(pe)?;
+        header.flags = (header.flags & !RP_FIX) | expected;
+        bytes[..wim_format::HEADER_SIZE].copy_from_slice(&header.encode());
+        fs::write(&source, bytes)?;
+
+        // Exercise both export paths directly so a commit cannot mask an export bug.
+        write::export(&source, 2, &selected, Compression::Fast, &mut |_| {})?;
+        write::export_images(&source, &[], &all, Compression::Lzx, &mut |_| {})?;
+        write::export_images(&source, &[], &solid, Compression::Recovery, &mut |_| {})?;
+        let workspace = Workspace::rw(&source, 2, &dir.join("workspace"), &mut |_| {})?;
+        fs::write(workspace.path(EDITED_PATH), NEW_CONTENT)?;
+        workspace.commit(&mut |_| {})?;
+
+        for path in [&source, &selected, &all, &solid] {
+            assert_eq!(
+                Wim::open(path)?.header().flags & RP_FIX,
+                expected,
+                "{path:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn setup_commit_and_export_preserve_windows_metadata() -> anyhow::Result<()> {
     let scratch = Scratch::new()?;
     exercise_setup(&scratch.0)
@@ -626,6 +663,85 @@ fn wimlib_reads_setup_and_recovery_outputs() -> anyhow::Result<()> {
                 b"unchanged WinPE content"
             );
         }
+    }
+    Ok(())
+}
+
+// Capture an image-rooted link and check the default directory apply, without forcing --rpfix.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires wimlib-imagex on PATH"]
+fn wimlib_applies_absolute_links_after_commit_and_export() -> anyhow::Result<()> {
+    use std::os::unix::fs::symlink;
+    use std::process::Command;
+
+    let scratch = Scratch::new()?;
+    let dir = scratch.0.canonicalize()?;
+    let tree = dir.join("tree");
+    fs::create_dir(&tree)?;
+    fs::write(tree.join("target"), b"content")?;
+    fs::write(tree.join("edit"), OLD_CONTENT)?;
+    symlink(tree.join("target"), tree.join("absolute"))?;
+    symlink("target", tree.join("relative"))?;
+    let run = |args: &[&str]| -> anyhow::Result<()> {
+        let result = Command::new("wimlib-imagex")
+            .current_dir(&dir)
+            .env("LC_ALL", "C")
+            .args(args)
+            .output()?;
+        anyhow::ensure!(
+            result.status.success(),
+            "wimlib-imagex {args:?}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        Ok(())
+    };
+
+    run(&[
+        "capture",
+        "tree",
+        "source.wim",
+        "Links",
+        "--rpfix",
+        "--compress=LZX",
+    ])?;
+    let source = dir.join("source.wim");
+    let edited = dir.join("edited.wim");
+    fs::copy(&source, &edited)?;
+    let workspace = Workspace::rw(&edited, 1, &dir.join("workspace"), &mut |_| {})?;
+    fs::write(workspace.path("edit"), NEW_CONTENT)?;
+    workspace.commit(&mut |_| {})?;
+    write::export(
+        &source,
+        1,
+        &dir.join("selected.wim"),
+        Compression::Fast,
+        &mut |_| {},
+    )?;
+    write::export_images(
+        &source,
+        &[],
+        &dir.join("all.esd"),
+        Compression::Recovery,
+        &mut |_| {},
+    )?;
+
+    for file in ["source.wim", "edited.wim", "selected.wim", "all.esd"] {
+        let dest = format!("{file}-applied");
+        run(&["verify", file])?;
+        run(&["apply", file, "1", &dest])?;
+        let applied = dir.join(dest);
+        assert_eq!(
+            fs::read_link(applied.join("absolute"))?,
+            applied.join("target"),
+            "{file}"
+        );
+        assert_eq!(
+            fs::read_link(applied.join("relative"))?,
+            Path::new("target"),
+            "{file}"
+        );
+        println!("{file}: verified and applied with both symlink targets preserved");
     }
     Ok(())
 }

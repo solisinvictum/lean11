@@ -26,6 +26,7 @@ use crate::{Compression, Log};
 
 /// Uncompressed size of one LZMS solid chunk (wimlib's default for LZMS).
 pub const SOLID_CHUNK: u32 = 1 << 26;
+const HDR_FLAG_RP_FIX: u32 = 0x80;
 const FLAG_METADATA: u8 = 2;
 const FLAG_COMPRESSED: u8 = 4;
 const FLAG_SOLID: u8 = 16;
@@ -442,10 +443,12 @@ impl<'a> WimWriter<'a> {
         } else {
             ResourceHeader::default()
         };
+        // Preserve the archive-wide reparse fixup default, as wimlib does on export.
+        let rp_fix = self.sources.iter().fold(0, |flags, w| flags | (w.header().flags & HDR_FLAG_RP_FIX));
         let header = Header {
             magic: WIM_MAGIC,
             version: if self.codec.kind == C::Lzms || self.codec.solid { 0xe00 } else { 0x10d00 },
-            flags: self.codec.header_flags(),
+            flags: self.codec.header_flags() | rp_fix,
             chunk_size: if self.codec.kind == C::None { 0 } else { self.codec.chunk },
             guid: *uuid::Uuid::new_v4().as_bytes(),
             part_number: 1,
