@@ -654,6 +654,82 @@ fn list_files(root: &Path) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// `rel` (`/` separated) with every existing part spelled as on disk. On a case-insensitive file
+/// system (Windows, macOS) a write through `SOURCES/AcRes.dll` reaches `sources/acres.dll`, and the
+/// checkpoint has to name the file as `list_files` sees it.
+fn on_disk_rel(root: &Path, rel: &str) -> Result<String> {
+    let mut cur = root.to_path_buf();
+    let mut out: Vec<String> = Vec::new();
+    for part in rel.split(['/', '\\']).filter(|p| !p.is_empty()) {
+        let mut name = part.to_string();
+        if cur.is_dir() {
+            let mut exact = false;
+            let mut folded = None;
+            for e in fs::read_dir(&cur).with_context(|| format!("reading {}", cur.display()))? {
+                let n = e?.file_name().to_string_lossy().into_owned();
+                if n == part {
+                    exact = true;
+                    break;
+                }
+                if folded.is_none() && n.eq_ignore_ascii_case(part) {
+                    folded = Some(n);
+                }
+            }
+            if !exact && let Some(n) = folded {
+                name = n;
+            }
+        }
+        cur.push(&name);
+        out.push(name);
+    }
+    Ok(out.join("/"))
+}
+
+/// Jobs saved before `on_disk_rel` can name one file twice on a case-insensitive file system: as
+/// listed after "Prepare media" (`sources/acres.dll`, the original digest) and in the Setup Dynamic
+/// Update's spelling (`sources/AcRes.dll`, the digest written over it). Records that reach the same
+/// file on disk become one record in its on-disk spelling, with the digest the file has now when that
+/// is one of the recorded digests; otherwise the file changed after it was saved. Separate files that
+/// differ only in letter case (a case-sensitive file system) stay separate.
+fn merge_media_spellings(media: &Path, recorded: &mut std::collections::BTreeMap<String, (u64, String)>) -> Result<()> {
+    let mut by_disk: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+    for k in recorded.keys() {
+        by_disk.entry(on_disk_rel(media, k)?).or_default().push(k.clone());
+    }
+    for (disk, keys) in by_disk {
+        if keys.len() == 1 && keys[0] == disk {
+            continue;
+        }
+        let digests: Vec<(u64, String)> = keys.iter().filter_map(|k| recorded.remove(k)).collect();
+        let keep = if digests.len() == 1 {
+            digests.into_iter().next()
+        } else {
+            let now = media.join(&disk);
+            let now = if now.is_file() { Some(file_digest(&now)?) } else { None };
+            now.filter(|d| digests.contains(d))
+        };
+        let Some(d) = keep else {
+            bail!("The staged file {disk} changed after it was saved, so the job cannot be resumed. Start a new build.");
+        };
+        recorded.insert(disk, d);
+    }
+    Ok(())
+}
+
+/// The staged media holds exactly the recorded files (letter case ignored, the records are in the
+/// on-disk spelling after `merge_media_spellings`).
+fn same_media_files<'k>(present: &[String], recorded: impl Iterator<Item = &'k String>) -> bool {
+    let fold = |v: &mut Vec<String>| {
+        v.iter_mut().for_each(|s| s.make_ascii_lowercase());
+        v.sort();
+    };
+    let mut a = present.to_vec();
+    let mut b: Vec<String> = recorded.cloned().collect();
+    fold(&mut a);
+    fold(&mut b);
+    a == b
+}
+
 pub struct Builder<'a> {
     pub dir: PathBuf,
     pub job: Job,
@@ -795,8 +871,8 @@ impl<'a> Builder<'a> {
             self.log("Verifying the staged media…");
             let media = self.media();
             let present = list_files(&media)?;
-            let expected: Vec<String> = self.job.checkpoint.media.keys().cloned().collect();
-            if present != expected {
+            merge_media_spellings(&media, &mut self.job.checkpoint.media)?;
+            if !same_media_files(&present, self.job.checkpoint.media.keys()) {
                 bail!("The staged media differs from the saved progress (files added or missing). Start a new build.");
             }
             for (rel, want) in self.job.checkpoint.media.clone() {
@@ -810,8 +886,9 @@ impl<'a> Builder<'a> {
     }
 
     fn record_media(&mut self, rel: &str) -> Result<()> {
-        let d = file_digest(&self.media().join(rel))?;
-        self.job.checkpoint.media.insert(rel.to_string(), d);
+        let rel = on_disk_rel(&self.media(), rel)?;
+        let d = file_digest(&self.media().join(&rel))?;
+        self.job.checkpoint.media.insert(rel, d);
         Ok(())
     }
 
@@ -2665,7 +2742,7 @@ impl<'a> Builder<'a> {
         self.log(&format!("{}: {:.2} GiB", comp.file_name(), digest.0 as f64 / 1073741824.0));
         let media = self.media();
         let present = list_files(&media)?;
-        if present.iter().ne(self.job.checkpoint.media.keys())
+        if !same_media_files(&present, self.job.checkpoint.media.keys())
             || present.iter().any(|p| p.eq_ignore_ascii_case("sources/install.wim") || p.eq_ignore_ascii_case("sources/install.esd"))
         {
             bail!("Unexpected files in staged media before compression placement. Check the job directory.");
@@ -3061,6 +3138,64 @@ mod tests {
         assert!(image_entry(&root, "sources/setup.exe", true).is_err());
         assert_eq!(image_entry(&root, "sources/missing.exe", false).unwrap(), None);
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn media_paths_are_recorded_as_spelled_on_disk() {
+        let root = std::env::temp_dir().join(format!("lean11-ondisk-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("sources/de-de")).unwrap();
+        fs::write(root.join("sources/acres.dll"), b"x").unwrap();
+        fs::write(root.join("sources/de-de/AcRes.dll.mui"), b"x").unwrap();
+        // a Setup Dynamic Update names the files in its own spelling
+        assert_eq!(on_disk_rel(&root, "Sources/AcRes.dll").unwrap(), "sources/acres.dll");
+        assert_eq!(on_disk_rel(&root, "sources/DE-DE/acres.dll.MUI").unwrap(), "sources/de-de/AcRes.dll.mui");
+        // a new file keeps its name, below the existing folders' spelling
+        assert_eq!(on_disk_rel(&root, "SOURCES/New/File.txt").unwrap(), "sources/New/File.txt");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn old_records_of_one_file_in_two_spellings_are_merged() {
+        let root = std::env::temp_dir().join(format!("lean11-spellings-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("sources")).unwrap();
+        fs::write(root.join("sources/acres.dll"), b"new").unwrap();
+        fs::write(root.join("setup.exe"), b"MZ").unwrap();
+        let (new, old, mz) = (file_digest(&root.join("sources/acres.dll")).unwrap(), (3u64, "0ld".to_string()), file_digest(&root.join("setup.exe")).unwrap());
+        let mut rec: std::collections::BTreeMap<String, (u64, String)> =
+            [("sources/acres.dll".to_string(), old.clone()), ("sources/AcRes.dll".to_string(), new.clone()), ("setup.exe".to_string(), mz.clone())].into();
+        merge_media_spellings(&root, &mut rec).unwrap();
+        assert_eq!(rec, [("sources/acres.dll".to_string(), new.clone()), ("setup.exe".to_string(), mz)].into());
+        // neither recorded digest is the file's: it changed after it was saved
+        let mut bad: std::collections::BTreeMap<String, (u64, String)> = [("sources/acres.dll".to_string(), old.clone()), ("sources/ACRES.DLL".to_string(), old)].into();
+        assert!(merge_media_spellings(&root, &mut bad).is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn separate_files_differing_in_case_stay_separate() {
+        let root = std::env::temp_dir().join(format!("lean11-casefiles-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.txt"), b"1").unwrap();
+        fs::write(root.join("A.txt"), b"2").unwrap();
+        let mut rec: std::collections::BTreeMap<String, (u64, String)> =
+            [("a.txt".to_string(), file_digest(&root.join("a.txt")).unwrap()), ("A.txt".to_string(), file_digest(&root.join("A.txt")).unwrap())].into();
+        let before = rec.clone();
+        merge_media_spellings(&root, &mut rec).unwrap();
+        assert_eq!(rec, before);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn media_comparison_ignores_letter_case_only() {
+        let present: Vec<String> = ["sources/acres.dll", "setup.exe"].map(String::from).to_vec();
+        let recorded = |v: &[&str]| v.iter().map(|s| (s.to_string(), ())).collect::<std::collections::BTreeMap<String, ()>>();
+        assert!(same_media_files(&present, recorded(&["setup.exe", "sources/AcRes.dll"]).keys()));
+        assert!(!same_media_files(&present, recorded(&["setup.exe"]).keys()));
+        assert!(!same_media_files(&present, recorded(&["setup.exe", "sources/acres.dll", "sources/install.esd"]).keys()));
     }
 
     #[test]

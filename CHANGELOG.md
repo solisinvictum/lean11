@@ -3,12 +3,18 @@
 Release notes of every version, newest first. The release workflow publishes the section of a tag as its
 GitHub release text (a tag without a section fails the release).
 
-## Unreleased
+## v0.7.0
+
+### New
+- 13 more programs in the software catalog, suggested in [#30](https://github.com/solisinvictum/lean11/issues/30) by [@GameSoul7Eugene](https://github.com/GameSoul7Eugene): IrfanView plugins, K-Lite Codec Pack Standard, Mp3tag, ShareX, LibreOffice, SumatraPDF, Portmaster, Sandboxie-Plus, VeraCrypt, Everything, Notepad++, WinDirStat and Windhawk. Like the other programs they are installed silently for all users during setup. Tested with all of them selected in one image: every installer finished with exit code 0. Paint.NET and Rufus from the same list are not included: Paint.NET's WinGet package has no silent machine-wide installer, and Rufus is a portable program without an installer.
 
 ### Fixed
 - In a console window with "Use legacy console" turned on, the TUI stayed on screen after quitting with `q`, over the console's previous content ([#27](https://github.com/solisinvictum/lean11/issues/27)). Without VT support the terminal library only switched to a second screen buffer while the text kept going to the original one, and switching back did nothing. lean11 now gives the TUI its own screen buffer in the legacy console and restores the original one when it quits, also after an error. Tested in the legacy console with cmd and Windows PowerShell on Windows 10, and in the normal console and Windows Terminal on Windows 10 and 11.
 - A build could not be resumed when saving its progress failed right after "Compress image" (for example a full disk or a file lock): the compressed image was already in the media folder and the working image was deleted, so `--resume` refused the job, while the build history said the step had completed. lean11 now keeps the working image until the checkpoint is saved; if saving fails, it removes the compressed image again (after checking it is the file it wrote), records the failure and leaves a job that `--resume` continues ([#28](https://github.com/solisinvictum/lean11/pull/28)), contributed by [@grassified](https://github.com/grassified).
 - Images written by lean11 lost the archive-wide "reparse point fixup" flag (0x80) of Microsoft's images (install.esd came out as 0x80002 instead of 0x80082). lean11 now keeps it like wimlib's export does, so tools applying the image later rewrite absolute link targets the same way as with the original ([#26](https://github.com/solisinvictum/lean11/pull/26)), contributed by [@grassified](https://github.com/grassified).
+- On Windows and macOS, a build with `--updates` could not be resumed: `--resume` refused the job with "The staged media differs from the saved progress", because files of the Setup Dynamic Update were recorded in the update's letter case instead of the media's (for example `sources/AcRes.dll` for `sources/acres.dll`). lean11 now records the media files as they are spelled on disk and compares them without letter case, so jobs saved by older versions resume too.
+
+**Full Changelog**: https://github.com/solisinvictum/lean11/compare/v0.6.1...v0.7.0
 
 ## v0.6.1
 

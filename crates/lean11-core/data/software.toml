@@ -80,11 +80,102 @@ winget = ["IrfanSkiljan.IrfanView"]
 description = "Fast image viewer with batch conversion, simple editing and screenshots. Free for private and non-commercial use only."
 
 [[program]]
+id = "irfanview-plugins"
+name = "IrfanView plugins"
+category = "Media and graphics"
+winget = ["IrfanSkiljan.IrfanView.PlugIns"]
+description = "Official plugin pack for IrfanView (more formats such as WebP, HEIC, RAW, PDF, plus effects). Needs IrfanView. Free for private and non-commercial use only."
+
+[[program]]
+id = "k-lite"
+name = "K-Lite Codec Pack Standard"
+category = "Media and graphics"
+winget = ["CodecGuide.K-LiteCodecPack.Standard"]
+description = "DirectShow codecs and splitters (LAV Filters) with MPC-HC as player, so Windows apps can play most audio and video formats. Freeware."
+
+[[program]]
+id = "mp3tag"
+name = "Mp3tag"
+category = "Media and graphics"
+winget = ["FlorianHeidenreich.Mp3tag"]
+description = "Edits tags of audio files (ID3, Vorbis, MP4 and more) in batches, renames files from tags and fetches album data from online sources. Freeware."
+
+[[program]]
+id = "sharex"
+name = "ShareX"
+category = "Media and graphics"
+winget = ["ShareX.ShareX"]
+description = "Screenshots and screen recordings with annotation, OCR and upload to many services. Open source."
+
+[[program]]
 id = "gimp"
 name = "GIMP"
 category = "Media and graphics"
 winget = ["GIMP.GIMP.3", "GIMP.GIMP"]
 description = "Open source image editor (layers, masks, filters, painting), an alternative to Photoshop."
+
+[[program]]
+id = "libreoffice"
+name = "LibreOffice"
+category = "Documents"
+winget = ["TheDocumentFoundation.LibreOffice"]
+description = "Open source office suite (Writer, Calc, Impress, Draw, Base) that opens and saves Microsoft Office files."
+
+[[program]]
+id = "sumatrapdf"
+name = "SumatraPDF"
+category = "Documents"
+winget = ["SumatraPDF.SumatraPDF"]
+description = "Small, fast reader for PDF, EPUB, MOBI, CBZ/CBR, DjVu and XPS. Open source."
+
+[[program]]
+id = "portmaster"
+name = "Portmaster"
+category = "Security"
+winget = ["Safing.Portmaster"]
+description = "Application firewall: shows and blocks connections per program, with DNS filter lists. Installs a network driver. Its window needs the WebView2 runtime: if lean11 removed Edge and WebView2, install the runtime or use the old interface it offers. Open source core, some features paid."
+
+[[program]]
+id = "sandboxie-plus"
+name = "Sandboxie-Plus"
+category = "Security"
+winget = ["Sandboxie.Plus"]
+description = "Runs programs in an isolated sandbox so their changes to files and the registry can be thrown away. Installs a kernel driver. Open source, some features need a supporter certificate."
+
+[[program]]
+id = "veracrypt"
+name = "VeraCrypt"
+category = "Security"
+winget = ["IDRIX.VeraCrypt"]
+description = "Encrypted containers and full disk or partition encryption (successor of TrueCrypt). Installs a driver. Open source."
+
+[[program]]
+id = "everything"
+name = "Everything"
+category = "Utilities"
+winget = ["voidtools.Everything"]
+description = "Finds files and folders by name instantly from the NTFS index; runs as a service. Freeware."
+
+[[program]]
+id = "notepadplusplus"
+name = "Notepad++"
+category = "Utilities"
+winget = ["Notepad++.Notepad++"]
+description = "Text and source code editor with syntax highlighting, tabs, macros and plugins. Open source."
+
+[[program]]
+id = "windirstat"
+name = "WinDirStat"
+category = "Utilities"
+winget = ["WinDirStat.WinDirStat"]
+description = "Shows what takes up disk space as a tree and a treemap. Open source."
+
+[[program]]
+id = "windhawk"
+name = "Windhawk"
+category = "Utilities"
+winget = ["RamenSoftware.Windhawk"]
+description = "Installs community mods that change Windows and program behavior (taskbar, start menu, Explorer) by code injection. Some antivirus programs flag this. Open source."
 
 [[program]]
 id = "unigetui"
