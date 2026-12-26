@@ -220,7 +220,7 @@ fn threads() -> usize {
     std::env::var("LEAN11_THREADS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(16))
+        .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4))
         .max(1)
 }
 
@@ -303,6 +303,7 @@ pub fn extract(wim: &Wim, index: u32, dir: &Path, log: Log) -> Result<Extracted>
         bail!("extraction directory {} is not empty", dir.display());
     }
     std::fs::create_dir_all(dir)?;
+    let mut t = std::time::Instant::now();
     let raw = wim.metadata(index)?;
     let meta = Metadata::parse(&raw).map_err(pe).context("cannot parse the image metadata")?;
 
@@ -392,6 +393,7 @@ pub fn extract(wim: &Wim, index: u32, dir: &Path, log: Log) -> Result<Extracted>
         }
         last = Some(key);
     }
+    crate::timing(&mut t, "extract: tree");
     let total: u64 = groups.iter().flatten().map(|j| j.size).sum();
     let done = AtomicU64::new(0);
     let next = AtomicUsize::new(0);
@@ -451,14 +453,88 @@ pub fn extract(wim: &Wim, index: u32, dir: &Path, log: Log) -> Result<Extracted>
         return Err(e);
     }
 
+    crate::timing(&mut t, "extract: data");
     // Record the extracted state (after all links exist: linking changes ctime).
     let mut nodes = Vec::with_capacity(n);
     for i in 0..n {
         let s = crate::platform::stat(&dir.join(&rel[i])).with_context(|| format!("cannot stat {}", rel[i].display()))?;
         nodes.push(NodeState { kind: kind[i], rel: std::mem::take(&mut rel[i]), dev: s.dev, ino: s.ino, size: s.len, mtime_ns: s.mtime_ns, ctime_ns: s.ctime_ns });
     }
+    crate::timing(&mut t, "extract: stat");
     log(&format!("Extracted {files} files, {dirs} directories ({:.2} GiB)", total as f64 / (1u64 << 30) as f64));
     Ok(Extracted { metadata: raw, nodes, files, dirs, bytes: total })
+}
+
+/// The state of `dir` as a workspace of the image metadata `raw` when `dir` already holds exactly that
+/// image (a commit from `dir` just wrote it): what `extract` records, without extracting again
+/// (HL-313: the next stage of a build edits the image it just committed).
+pub fn adopt(raw: Vec<u8>, dir: &Path) -> Result<Extracted> {
+    let mut t = std::time::Instant::now();
+    let meta = Metadata::parse(&raw).map_err(pe).context("cannot parse the image metadata")?;
+    let n = meta.nodes.len();
+    let mut rel: Vec<PathBuf> = vec![PathBuf::new(); n];
+    let mut kind = vec![NodeKind::Root; n];
+    let (mut files, mut dirs) = (0usize, 0usize);
+    let mut stack = vec![0usize];
+    while let Some(i) = stack.pop() {
+        for &c in &meta.nodes[i].children {
+            let e = &meta.nodes[c].entry;
+            let name = wim_name(e.name)?;
+            if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+                bail!("invalid file name {name:?} in {}", rel[i].display());
+            }
+            rel[c] = rel[i].join(&name);
+            if e.attributes & ATTR_REPARSE_POINT != 0 {
+                kind[c] = NodeKind::Reparse;
+            } else if e.is_directory() {
+                kind[c] = NodeKind::Dir;
+                dirs += 1;
+                stack.push(c);
+            } else {
+                kind[c] = NodeKind::File;
+                files += 1;
+            }
+        }
+    }
+    // (stat on several threads: ~240k entries in an install image)
+    #[allow(clippy::type_complexity)] // per node: (is a directory, stat) once inspected
+    let stats: Vec<Mutex<Option<Result<(std::fs::FileType, crate::platform::Stat)>>>> = (0..n).map(|_| Mutex::new(None)).collect();
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..threads().min(n.div_ceil(4096)).max(1) {
+            s.spawn(|| {
+                loop {
+                    let start = next.fetch_add(4096, Ordering::Relaxed);
+                    if start >= n {
+                        return;
+                    }
+                    for i in start..(start + 4096).min(n) {
+                        let p = dir.join(&rel[i]);
+                        let r = std::fs::symlink_metadata(&p)
+                            .and_then(|m| Ok((m.file_type(), crate::platform::stat_of(&p, &m)?)))
+                            .with_context(|| format!("cannot stat {}", rel[i].display()));
+                        *stats[i].lock().unwrap() = Some(r);
+                    }
+                }
+            });
+        }
+    });
+    let mut nodes = Vec::with_capacity(n);
+    for (i, s) in stats.into_iter().enumerate() {
+        let (ft, s) = s.into_inner().unwrap().ok_or_else(|| anyhow!("{} was not inspected", rel[i].display()))??;
+        // the placeholders extract() creates: directories, and regular files for everything else
+        let fits = match kind[i] {
+            NodeKind::Root | NodeKind::Dir => ft.is_dir(),
+            NodeKind::File => ft.is_file(),
+            NodeKind::Reparse => if meta.nodes[i].entry.is_directory() { ft.is_dir() } else { ft.is_file() },
+        };
+        if !fits {
+            bail!("{} does not match the committed image", rel[i].display());
+        }
+        nodes.push(NodeState { kind: kind[i], rel: std::mem::take(&mut rel[i]), dev: s.dev, ino: s.ino, size: s.len, mtime_ns: s.mtime_ns, ctime_ns: s.ctime_ns });
+    }
+    crate::timing(&mut t, "adopt");
+    Ok(Extracted { metadata: raw, nodes, files, dirs, bytes: 0 })
 }
 
 pub fn hex(b: &[u8]) -> String {

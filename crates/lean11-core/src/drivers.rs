@@ -931,7 +931,7 @@ fn inspect(snap: &Snapshot, rel: &str, arch: Arch, lower: &HashMap<String, Strin
     let raw = snap.read_verified(rel)?;
     let inf = crate::inf::Inf::from_bytes(&raw);
     let strings = inf.strings();
-    let sig = inf.version_value("Signature").map(|s| crate::inf::subst(s, &strings)).unwrap_or_default();
+    let sig = inf.version_value("Signature").map(|s| crate::inf::subst(s, strings)).unwrap_or_default();
     if !sig.eq_ignore_ascii_case("$Windows NT$") && !sig.eq_ignore_ascii_case("$Chicago$") {
         bail!("no INF signature ($Windows NT$)");
     }
@@ -939,8 +939,8 @@ fn inspect(snap: &Snapshot, rel: &str, arch: Arch, lower: &HashMap<String, Strin
     let mut devices = 0usize;
     let mut any_arch = false;
     for line in manufacturer {
-        let Some(base) = line.fields.first().map(|f| crate::inf::subst(f, &strings)) else { continue };
-        for dec in line.fields.iter().skip(1).map(|d| crate::inf::subst(d, &strings)) {
+        let Some(base) = line.fields.first().map(|f| crate::inf::subst(f, strings)) else { continue };
+        for dec in line.fields.iter().skip(1).map(|d| crate::inf::subst(d, strings)) {
             if !decoration_matches(dec.trim(), arch) {
                 continue;
             }
@@ -964,7 +964,7 @@ fn inspect(snap: &Snapshot, rel: &str, arch: Arch, lower: &HashMap<String, Strin
         for sect in [name.to_string(), format!("{name}.{dsuffix}")] {
             for l in inf.section(&sect).unwrap_or_default() {
                 if let Some(k) = &l.key {
-                    m.insert(crate::inf::subst(k, &strings).to_lowercase(), l.fields.iter().map(|f| crate::inf::subst(f, &strings)).collect());
+                    m.insert(crate::inf::subst(k, strings).to_lowercase(), l.fields.iter().map(|f| crate::inf::subst(f, strings)).collect());
                 }
             }
         }
@@ -1017,7 +1017,7 @@ fn inspect(snap: &Snapshot, rel: &str, arch: Arch, lower: &HashMap<String, Strin
 
     let cat_name = [format!("CatalogFile.NT{}", arch.name()), "CatalogFile.NT".into(), "CatalogFile".into()]
         .iter()
-        .find_map(|k| inf.version_value(k).map(|v| crate::inf::subst(v, &strings)))
+        .find_map(|k| inf.version_value(k).map(|v| crate::inf::subst(v, strings)))
         .filter(|v| !v.trim().is_empty());
     let catalog = match cat_name {
         Some(c) => {
@@ -1047,7 +1047,7 @@ fn inspect(snap: &Snapshot, rel: &str, arch: Arch, lower: &HashMap<String, Strin
                 continue;
             }
             for l in inf.section(&rs).unwrap_or_default() {
-                let f = |i: usize| l.fields.get(i).map(|v| crate::inf::subst(v, &strings).trim().to_string()).unwrap_or_default();
+                let f = |i: usize| l.fields.get(i).map(|v| crate::inf::subst(v, strings).trim().to_string()).unwrap_or_default();
                 let r = f(0).to_ascii_uppercase();
                 if r != "HKLM" && r != "HKEY_LOCAL_MACHINE" {
                     continue;
@@ -1060,19 +1060,19 @@ fn inspect(snap: &Snapshot, rel: &str, arch: Arch, lower: &HashMap<String, Strin
         }
     }
     // a DriverVer date far in the future outranks every other driver for the same device
-    if let Some(year) = driver_ver_year(&inf, &strings) {
+    if let Some(year) = driver_ver_year(&inf, strings) {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let this_year = 1970 + (now / 31_556_952) as u32;
         if year > this_year + 1 {
             warnings.push(format!("DriverVer date {year} lies in the future: ranks above other drivers for the same devices"));
         }
     }
-    let ver = |k: &str| inf.version_value(k).map(|v| crate::inf::subst(v, &strings)).unwrap_or_default();
+    let ver = |k: &str| inf.version_value(k).map(|v| crate::inf::subst(v, strings)).unwrap_or_default();
     // DriverVer = date, version (two fields)
     let driver_ver = inf
         .section("Version")
         .and_then(|s| s.iter().find(|l| l.key.as_deref().is_some_and(|k| k.eq_ignore_ascii_case("DriverVer"))))
-        .map(|l| l.fields.iter().map(|f| crate::inf::subst(f, &strings).trim().to_string()).collect::<Vec<_>>().join(","))
+        .map(|l| l.fields.iter().map(|f| crate::inf::subst(f, strings).trim().to_string()).collect::<Vec<_>>().join(","))
         .unwrap_or_default();
     Ok(Package {
         inf: rel.to_string(),

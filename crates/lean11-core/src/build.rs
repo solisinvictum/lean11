@@ -31,6 +31,10 @@ pub struct Recipe {
     /// Selected catalog option ids.
     pub options: Vec<String>,
     pub compression: Compression,
+    /// Level of the final compression (1-100, wimlib's scale; none: the codec's default, 50 for
+    /// recovery and fast, 100 for maximum). Lower is faster and gives a larger image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compress_level: Option<u32>,
     pub local_account: bool,
     pub compact: bool,
     /// Add an OpenSSH server and these authorized keys (built-in Administrator); one key per line.
@@ -238,6 +242,13 @@ impl Recipe {
 
     /// Checks the recipe before a build.
     pub fn validate(&self) -> Result<()> {
+        if self.compression == Compression::Stored {
+            bail!("Uncompressed output is not supported; choose recovery, maximum or fast compression.");
+        }
+        if let Some(l) = self.compress_level
+            && !(1..=100).contains(&l) {
+                bail!("The compression level must be between 1 and 100 (got {l}).");
+            }
         if self.mode != Mode::Custom {
             let preset: std::collections::BTreeSet<&str> = catalog::for_mode(self.mode).into_iter().collect();
             let chosen: std::collections::BTreeSet<&str> = self.options.iter().map(String::as_str).collect();
@@ -633,6 +644,66 @@ fn file_digest(p: &Path) -> Result<(u64, String)> {
     Ok((fs::metadata(p)?.len(), sha256(p)?))
 }
 
+/// Chunk size of `checkpoint_digest`.
+const CHECKPOINT_CHUNK: u64 = 16 << 20;
+
+/// Length and digest of a big job file for the resume checks: `t16:` + SHA-256 over the SHA-256
+/// of each 16 MiB piece, the pieces hashed on several threads (a plain SHA-256 of the working image
+/// takes about 40 s on one core without SHA instructions). Only the job compares it.
+fn checkpoint_digest(p: &Path) -> Result<(u64, String)> {
+    checkpoint_digest_prefix(p, None)
+}
+
+/// `checkpoint_digest` of the first `limit` bytes (the whole file without a limit).
+fn checkpoint_digest_prefix(p: &Path, limit: Option<u64>) -> Result<(u64, String)> {
+    use lean11_wim::platform::ReadExactAt;
+    use sha2::{Digest, Sha256};
+    let f = fs::File::open(p).with_context(|| format!("reading {}", p.display()))?;
+    let len = f.metadata()?.len();
+    let len = limit.map_or(len, |l| l.min(len));
+    let n = usize::try_from(len.div_ceil(CHECKPOINT_CHUNK))?;
+    let parts: Vec<std::sync::Mutex<Option<std::io::Result<[u8; 32]>>>> = (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|sc| {
+        for _ in 0..crate::prefetch::threads().min(n) {
+            sc.spawn(|| {
+                let mut buf = vec![0u8; CHECKPOINT_CHUNK as usize];
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= n {
+                        break;
+                    }
+                    let at = i as u64 * CHECKPOINT_CHUNK;
+                    let l = (len - at).min(CHECKPOINT_CHUNK) as usize;
+                    let r = f.read_exact_at(&mut buf[..l], at).map(|()| {
+                        let d = ring::digest::digest(&ring::digest::SHA256, &buf[..l]);
+                        let mut a = [0u8; 32];
+                        a.copy_from_slice(d.as_ref());
+                        a
+                    });
+                    *parts[i].lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(r);
+                }
+            });
+        }
+    });
+    let mut all = Sha256::new();
+    for m in parts {
+        let d = m.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner).ok_or_else(|| anyhow!("{} was not read completely", p.display()))?;
+        all.update(d.with_context(|| format!("reading {}", p.display()))?);
+    }
+    Ok((len, format!("t16:{}", hex::encode(all.finalize()))))
+}
+
+/// Whether a file still has the recorded length and digest (a `checkpoint_digest` or, from older
+/// jobs and for small files, a plain SHA-256).
+fn digest_matches(p: &Path, want: &(u64, String)) -> Result<bool> {
+    if fs::metadata(p)?.len() != want.0 {
+        return Ok(false);
+    }
+    let got = if want.1.starts_with("t16:") { checkpoint_digest(p)? } else { file_digest(p)? };
+    Ok(got == *want)
+}
+
 /// Relative paths of every file below `root` (`/` separated).
 fn list_files(root: &Path) -> Result<Vec<String>> {
     let mut out = Vec::new();
@@ -743,6 +814,9 @@ pub struct Builder<'a> {
     /// Writes the finished media folder to a USB stick (set by the CLI or TUI, which handle the drive
     /// choice and administrator rights); runs as the stage after the ISO.
     usb: Option<UsbWriter<'a>>,
+    /// The working image's mount after the updates' commit, taken over by the removals (HL-313:
+    /// extracting the image it just committed again took ~60 s); dropped with the builder.
+    kept_mount: Option<Mount>,
 }
 
 /// Called with the media folder and a log function.
@@ -863,7 +937,16 @@ impl<'a> Builder<'a> {
         if self.job.stage >= Stage::Exported && self.job.stage < Stage::Compressed {
             let (len, sha) = self.job.checkpoint.working.clone().ok_or_else(|| anyhow!("this job has no saved working image record; start a new build"))?;
             self.log("Verifying the saved Windows image…");
-            if file_digest(&self.working_wim())? != (len, sha) {
+            // a commit interrupted before its header was written appended data the saved image does
+            // not reference (lean11_wim appends to the uncompressed working image); drop it
+            let w = self.working_wim();
+            // only when the saved image is still intact below that length: a commit that already
+            // rewrote the header left a different image, which a truncation would break
+            if fs::metadata(&w).is_ok_and(|m| m.len() > len) && sha.starts_with("t16:") && checkpoint_digest_prefix(&w, Some(len))? == (len, sha.clone()) {
+                self.log("   dropping data an interrupted commit appended to the working image");
+                fs::OpenOptions::new().write(true).open(&w)?.set_len(len)?;
+            }
+            if !digest_matches(&w, &(len, sha))? {
                 bail!("The saved working image changed after it was saved (its SHA-256 differs), so it cannot be trusted. Start a new build.");
             }
         }
@@ -876,7 +959,7 @@ impl<'a> Builder<'a> {
                 bail!("The staged media differs from the saved progress (files added or missing). Start a new build.");
             }
             for (rel, want) in self.job.checkpoint.media.clone() {
-                if file_digest(&media.join(&rel))? != want {
+                if !digest_matches(&media.join(&rel), &want)? {
                     bail!("The staged file {rel} changed after it was saved, so the job cannot be resumed. Start a new build.");
                 }
             }
@@ -894,7 +977,7 @@ impl<'a> Builder<'a> {
 
     fn with(dir: PathBuf, job: Job, lock: fs::File, sink: &'a mut dyn FnMut(&str)) -> Result<Self> {
         let log_file = fs::OpenOptions::new().create(true).append(true).open(dir.join("build.log"))?;
-        let b = Builder { dir, job, _lock: lock, cancel: None, current_stage: "Prepare".into(), log_file: log_file.into(), sink: std::cell::RefCell::new(sink), usb: None };
+        let b = Builder { dir, job, _lock: lock, cancel: None, current_stage: "Prepare".into(), log_file: log_file.into(), sink: std::cell::RefCell::new(sink), usb: None, kept_mount: None };
         b.save()?;
         Ok(b)
     }
@@ -1007,6 +1090,10 @@ impl<'a> Builder<'a> {
             }
         }
         self.log(&format!("   {title} done in {secs:.0} s"));
+        // (development: stop after a stage to rerun the next ones from a copy of the job, HL-313)
+        if std::env::var("LEAN11_STOP_AFTER").is_ok_and(|s| s.eq_ignore_ascii_case(&format!("{stage:?}"))) {
+            bail!("Stopped after \"{title}\" (LEAN11_STOP_AFTER). Resume with: lean11 build --resume {}", self.dir.display());
+        }
         Ok(())
     }
 
@@ -1025,6 +1112,7 @@ impl<'a> Builder<'a> {
         self.log(&format!("job directory: {}", self.dir.display()));
         if let Err(e) = self.run_stages() {
             // failure path: keep the operation history and timings, point at resume
+            self.drop_kept_mount();
             let cancelled = self.cancel.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst));
             let _ = self.save();
             let _ = self.write_history();
@@ -1069,7 +1157,7 @@ impl<'a> Builder<'a> {
         })?;
         self.stage(Stage::Exported, "Export edition", |b| {
             b.export_edition()?;
-            b.job.checkpoint.working = Some(file_digest(&b.working_wim())?);
+            b.job.checkpoint.working = Some(checkpoint_digest(&b.working_wim())?);
             Ok(())
         })?;
         if self.job.recipe.has_drivers() {
@@ -1078,16 +1166,20 @@ impl<'a> Builder<'a> {
         if self.job.recipe.updates || self.job.recipe.netfx3 {
             let title = if self.job.recipe.updates { "Integrate updates" } else { "Turn on .NET Framework 3.5" };
             self.stage(Stage::Updated, title, |b| {
-                b.update_image()?;
+                let decoded = b.dir.join("decoded-manifests");
+                crate::update_apply::set_decoded_cache(&decoded);
+                let r = b.update_image();
+                crate::update_apply::clear_decoded_cache(&decoded, b.job.recipe.keep_work);
+                r?;
                 b.log("Hashing the committed image…");
-                b.job.checkpoint.working = Some(file_digest(&b.working_wim())?);
+                b.job.checkpoint.working = Some(checkpoint_digest(&b.working_wim())?);
                 Ok(())
             })?;
         }
         self.stage(Stage::Serviced, "Remove components and apply settings", |b| {
             b.service()?;
             b.log("Hashing the committed image…");
-            b.job.checkpoint.working = Some(file_digest(&b.working_wim())?);
+            b.job.checkpoint.working = Some(checkpoint_digest(&b.working_wim())?);
             Ok(())
         })?;
         self.stage(Stage::Compressed, "Compress image", Self::compress)?;
@@ -1156,6 +1248,7 @@ impl<'a> Builder<'a> {
             "SelectedOptions": r.options,
             "ExpertActions": r.actions,
             "Compression": r.compression,
+            "CompressionLevel": r.compress_level,
             "TurboMode": r.turbo,
             "RemoveRedundantData": r.remove_redundant_data,
             "OmitNetFx3SetupPayload": r.omit_sxs,
@@ -1299,13 +1392,21 @@ impl<'a> Builder<'a> {
         self.log(&format!("selected [{}] {} {} {}", img.index, img.name, img.arch(), img.version()));
         let work = self.working_wim();
         let _ = fs::remove_file(&work);
-        // fast-compressed working image
+        // uncompressed working image: committing it encodes nothing and mounting/compressing it decodes
+        // nothing (HL-313); Turbo keeps XPRESS for tiny11's choices (fast output reuses its blobs as they are)
         let r = &self.job.recipe;
         let fast_working = r.turbo
             && (r.trims_winsxs()
                 || r.compression == Compression::Fast
                 || r.actions.iter().any(|a| a.kind == inventory::Kind::ComponentPayload));
-        let working = if fast_working { Compression::Fast } else { Compression::Lzx };
+        let working = if fast_working { Compression::Fast } else { Compression::Stored };
+        // (development: LEAN11_WORKING_COMPRESSION=fast|lzx|none measures the choice, HL-313)
+        let working = match std::env::var("LEAN11_WORKING_COMPRESSION").as_deref() {
+            Ok("fast") => Compression::Fast,
+            Ok("lzx") => Compression::Lzx,
+            Ok("none") => Compression::Stored,
+            _ => working,
+        };
         if fast_working {
             self.log("Turbo: using fast intermediate compression to accelerate commit. Final compression remains as selected.");
         }
@@ -1344,8 +1445,24 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// Discards the workspace an earlier stage kept; a failure is logged and the mount directory
+    /// released, so the next stage can mount the image afresh.
+    fn drop_kept_mount(&mut self) {
+        if let Some(m) = self.kept_mount.take() {
+            let dir = m.dir.clone();
+            if let Err(e) = m.discard(&mut |l| self.log(l)) {
+                self.log(&format!("Could not discard the kept workspace: {e:#}"));
+                if let Err(e) = lean11_wim::release_stale(&self.working_wim(), &dir, &mut |l| self.log(l)) {
+                    self.log(&format!("Could not release {}: {e:#}", dir.display()));
+                }
+            }
+        }
+    }
+
     fn update_image(&mut self) -> Result<()> {
         use lean11_updates::Role;
+        // (a retried stage: the mount an earlier attempt kept)
+        self.drop_kept_mount();
         self.job.updates.clear();
         self.job.netfx3 = None;
         let img = self.job.image.clone().ok_or_else(|| anyhow!("the image information is missing"))?;
@@ -1359,8 +1476,8 @@ impl<'a> Builder<'a> {
                 let _ = mount.discard(&mut |_| {});
                 return Err(e);
             }
-            mount.commit(&mut |l| self.log(l))?;
-            if !lean11_wim::is_mountpoint(&mount_dir) {
+            self.kept_mount = mount.commit_keep(&mut |l| self.log(l))?;
+            if self.kept_mount.is_none() && !lean11_wim::is_mountpoint(&mount_dir) {
                 let _ = lean11_wim::release_stale(&self.working_wim(), &mount_dir, &mut |_| {});
             }
             return Ok(());
@@ -1373,6 +1490,20 @@ impl<'a> Builder<'a> {
         let cancel = self.cancel.clone();
         let mut last = 0u64;
         let want = self.job.recipe.update_roles();
+        // the Windows image is extracted while the update catalog is asked and the cache is checked
+        // (both take a minute or more and neither needs the other, HL-313)
+        let parallel = parallel_images();
+        if !parallel {
+            self.log("   little memory: the images are serviced one after the other");
+        }
+        let mount_dir = self.dir.join("mount");
+        let early_mount = {
+            let (wim, dir) = (self.working_wim(), mount_dir.clone());
+            Background::spawn(parallel, "mount", move |lines| {
+                let _ph = crate::timing::Phase::new("install.wim: mount");
+                Mount::rw(&wim, 1, &dir, &mut |l| lines.push(l.to_string()))
+            })
+        };
         let (set, cache) = lean11_updates::fetch(line, arch, &want, &mut |m| self.log(&format!("   {m}")), &mut |name, done, total| {
             // a line per 10 % (or per 200 MB without a known size)
             let step = total.map(|t| (t / 10).max(1)).unwrap_or(200 << 20);
@@ -1382,6 +1513,7 @@ impl<'a> Builder<'a> {
                 self.log(&format!("   {name}: {} MB{pct}", done >> 20));
             }
         }, cancel.as_deref())?;
+        // (an error from here on drops early_mount, whose workspace removes itself)
         let lcu = set.of(Role::Cumulative).next().cloned().ok_or_else(|| anyhow!("no cumulative update for build {line}"))?;
         let target_rev = set.target_build.rsplit('.').next().and_then(|r| r.parse::<u32>().ok()).unwrap_or(0);
         let image_rev = img.service_pack_build.parse::<u32>().unwrap_or(0);
@@ -1392,10 +1524,46 @@ impl<'a> Builder<'a> {
             self.log(&format!("   {} {}: not integrated yet", f.kb, f.role.title()));
         }
         let checkpoint = set.of(Role::Checkpoint).next().cloned();
-        let mount_dir = self.dir.join("mount");
+        let cp = checkpoint.as_ref().map(|c| cache.join(&c.file_name));
+        let lcu_file = cache.join(&lcu.file_name);
+        // boot.wim and WinRE are serviced on their own threads next to the Windows image (HL-313);
+        // their inputs are the media's boot.wim and the image's original Winre.wim either way
+        let boot = {
+            let (job, media, keep) = (self.dir.clone(), self.media(), self.job.recipe.keep_work);
+            let (l, c) = (lcu_file.clone(), cp.clone());
+            let du = set.of(Role::SetupDynamic).next().map(|s| cache.join(&s.file_name));
+            Background::spawn(parallel, "boot.wim", move |lines| service_boot(&job, &media, keep, &l, c.as_deref(), du.as_deref(), target_rev, lines))
+        };
         let work = self.dir.join("update");
         let _ = fs::remove_dir_all(&work);
-        let mut mount = Mount::rw(&self.working_wim(), 1, &mount_dir, &mut |l| self.log(l))?;
+        let mut ph = crate::timing::Phase::new("install.wim: mount (wait)");
+        let (lines, mounted) = early_mount.join();
+        for l in &lines {
+            self.log(l);
+        }
+        let mut mount = mounted?;
+        // the recovery environment (Windows\System32\Recovery\Winre.wim): the cumulative update's
+        // servicing stack and the Safe OS Dynamic Update, like Microsoft's media dynamic update
+        // procedure (WinPE takes only the SSU of the cumulative update)
+        let safeos_file = set.of(Role::SafeOsDynamic).next().cloned();
+        let winre = match &safeos_file {
+            Some(s) if !self.job.recipe.removes_winre() => match lean11_wim::resolve_ci(&mount.dir, "Windows/System32/Recovery/Winre.wim") {
+                Some(target) => {
+                    let copy = self.dir.join("winre.wim");
+                    let before = fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
+                    if let Err(e) = fs::copy(&target, &copy).context("copying Winre.wim") {
+                        let _ = mount.discard(&mut |_| {});
+                        return Err(e.context(format!("updating WinRE with {}", s.kb)));
+                    }
+                    let (job, keep, l, c, so) = (self.dir.clone(), self.job.recipe.keep_work, lcu_file.clone(), cp.clone(), cache.join(&s.file_name));
+                    let cc = copy.clone();
+                    Some((target, copy, before, Background::spawn(parallel, "WinRE", move |lines| service_winre(&job, keep, &cc, &l, c.as_deref(), &so, lines))))
+                }
+                None => None,
+            },
+            _ => None,
+        };
+        ph.next("install.wim: netfx3");
         // .NET Framework 3.5 first, so the cumulative updates service its packages too (DISM order)
         if self.job.recipe.netfx3
             && let Err(e) = self.enable_netfx3(&mut mount) {
@@ -1409,8 +1577,9 @@ impl<'a> Builder<'a> {
             // update's parents are the edition packages at the checkpoint build, so the checkpoint is
             // installed first, like DISM does with both packages in one folder
             // (an image older than the checkpoint gets it staged in the same session, install_update)
+            ph.next("install.wim: cumulative update");
             self.log(&format!("   installing {} ({}) on build {}.{image_rev}", lcu.kb, lcu.title, img.build));
-            let r = crate::update_apply::install_update(&mount.dir, &cache.join(&lcu.file_name), checkpoint.as_ref().map(|c| cache.join(&c.file_name)).as_deref(), &work);
+            let r = crate::update_apply::install_update(&mount.dir, &lcu_file, cp.as_deref(), &work);
             let summary = match r {
                 Ok(s) => s,
                 Err(e) => {
@@ -1426,11 +1595,13 @@ impl<'a> Builder<'a> {
             }
             self.log(&format!("   {summary}"));
             // the file security descriptors the update gives its files (crate::filesec)
+            ph.next("install.wim: security plan");
             crate::filesec::apply_security_plan(&mut mount, crate::filesec::read_security_plan(&work));
         }
         // then the .NET Framework cumulative update (an express CAB without servicing stack, one
         // DISM session) on top of the updated image, like DISM /Add-Package after the LCU
         let ndp = set.of(Role::DotNet).next().cloned();
+        ph.next("install.wim: .NET update");
         if let Some(n) = &ndp {
             let ndp_work = self.dir.join("update-ndp");
             let _ = fs::remove_dir_all(&ndp_work);
@@ -1451,27 +1622,42 @@ impl<'a> Builder<'a> {
         // servicing stack and the Safe OS Dynamic Update, like Microsoft's media dynamic update
         // procedure (WinPE takes only the SSU of the cumulative update)
         let mut safeos = None;
-        if let Some(s) = set.of(Role::SafeOsDynamic).next().cloned() {
+        ph.next("WinRE (wait)");
+        if let Some(s) = safeos_file {
             if self.job.recipe.removes_winre() {
                 self.log(&format!("   {} {}: left out, the build removes WinRE", s.kb, s.role.title()));
-            } else {
-                let cp = checkpoint.as_ref().map(|c| cache.join(&c.file_name));
-                match self.update_winre(&mount.dir, &cache.join(&lcu.file_name), cp.as_deref(), &cache.join(&s.file_name)) {
-                    Ok(Some(summary)) => {
+            } else if let Some((target, copy, before, task)) = winre {
+                let (lines, r) = task.join();
+                for l in &lines {
+                    self.log(l);
+                }
+                let r = r.and_then(|(summary, fresh)| {
+                    replace_file(&fresh, &target).context("writing Winre.wim back")?;
+                    for f in [&copy, &fresh] {
+                        let _ = fs::remove_file(f);
+                    }
+                    log::debug!("WinRE: {summary}");
+                    let after = fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
+                    Ok(format!("WinRE updated ({} MB -> {} MB)", before >> 20, after >> 20))
+                });
+                match r {
+                    Ok(summary) => {
                         self.log(&format!("   {} {}: {summary}", s.kb, s.role.title()));
                         safeos = Some(s);
                     }
-                    Ok(None) => self.log(&format!("   {} {}: the image has no WinRE", s.kb, s.role.title())),
                     Err(e) => {
                         let _ = mount.discard(&mut |_| {});
                         return Err(e.context(format!("updating WinRE with {}", s.kb)));
                     }
                 }
+            } else {
+                self.log(&format!("   {} {}: the image has no WinRE", s.kb, s.role.title()));
             }
         }
         // Microsoft Defender platform, engine and signatures for images (KB4568292 kit, like
         // DefenderUpdateWinImage.ps1 AddUpdate); left out when the build turns Defender off
         let mut defender = None;
+        ph.next("install.wim: defender, msrt, security app");
         if let Some(d) = set.of(Role::Defender).next().cloned() {
             if self.job.recipe.disables_defender() {
                 self.log(&format!("   {} {}: left out, the build turns Microsoft Defender off", d.kb, d.role.title()));
@@ -1553,21 +1739,25 @@ impl<'a> Builder<'a> {
                 self.log(&format!("   {} {}: no installer for x64", first.kb, first.role.title()));
             }
         }
-        mount.commit(&mut |l| self.log(l))?;
-        if !lean11_wim::is_mountpoint(&mount_dir) {
+        ph.next("install.wim: commit");
+        self.kept_mount = mount.commit_keep(&mut |l| self.log(l))?;
+        if self.kept_mount.is_none() && !lean11_wim::is_mountpoint(&mount_dir) {
             let _ = lean11_wim::release_stale(&self.working_wim(), &mount_dir, &mut |_| {});
         }
+        ph.next("boot.wim (wait)");
         // boot.wim (WinPE and Windows Setup): the cumulative update in every image, like Microsoft's
         // media dynamic update procedure; Windows Setup's setup binaries and boot manager files are kept
         // for the media
-        let cp = checkpoint.as_ref().map(|c| cache.join(&c.file_name));
-        let setup_du_file = set.of(Role::SetupDynamic).next().map(|s| cache.join(&s.file_name));
-        let saved = self
-            .update_boot(&cache.join(&lcu.file_name), cp.as_deref(), setup_du_file.as_deref(), target_rev)
-            .with_context(|| format!("updating boot.wim with {}", lcu.kb))?;
+        let (lines, r) = boot.join();
+        for l in &lines {
+            self.log(l);
+        }
+        let (saved, rel) = r.with_context(|| format!("updating boot.wim with {}", lcu.kb))?;
+        self.record_media(&rel)?;
         // the Setup Dynamic Update: setup files copied over the media's sources folder (only together
         // with the serviced boot.wim: its SetupPlatform needs Windows Setup's setuphost.exe after the
         // cumulative update, an unserviced one fails with 0xC1900100, VM test upd11)
+        ph.next("setup dynamic update, media files");
         let mut setup_du = None;
         if let Some(s) = set.of(Role::SetupDynamic).next().cloned() {
             let written = crate::dynamic::apply_setup_du(&self.media(), &cache.join(&s.file_name), &self.dir.join("update-setupdu"))
@@ -1618,7 +1808,14 @@ impl<'a> Builder<'a> {
         self.job.removed.clear();
         self.job.warnings.retain(|w| !w.starts_with(LEGACY_APPX_WARNING));
         let mount_dir = self.dir.join("mount");
-        let mount = Mount::rw(&self.working_wim(), 1, &mount_dir, &mut |l| self.log(l))?;
+        let mount = match self.kept_mount.take() {
+            Some(m) if m.dir == mount_dir && m.is_current(&self.working_wim(), 1) => m,
+            other => {
+                self.kept_mount = other;
+                self.drop_kept_mount();
+                Mount::rw(&self.working_wim(), 1, &mount_dir, &mut |l| self.log(l))?
+            }
+        };
         let result = self.service_mounted(&mount);
         let r = match result {
             Ok(()) => mount.commit(&mut |l| self.log(l)),
@@ -1961,160 +2158,6 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    /// Installs the cumulative update into every image of the media's boot.wim (WinPE takes the whole
-    /// update here: both images carry Package_for_RollupFix). Returns the folder with the files kept
-    /// from Windows Setup's image (index 2): sources\setup.exe, sources\setuphost.exe and
-    /// Windows\Boot\EFI\{bootmgfw.efi, bootmgr.efi, boot.stl}.
-    fn update_boot(&mut self, lcu: &Path, checkpoint: Option<&Path>, setup_du: Option<&Path>, target_rev: u32) -> Result<PathBuf> {
-        let media = self.media();
-        let staged = lean11_wim::resolve_ci(&media, "sources/boot.wim").ok_or_else(|| anyhow!("the media has no sources/boot.wim"))?;
-        let dir = self.dir.join("update-boot");
-        let _ = fs::remove_dir_all(&dir);
-        let saved = dir.join("saved");
-        fs::create_dir_all(&saved)?;
-        let copy = dir.join("boot.wim");
-        fs::copy(&staged, &copy).context("copying boot.wim")?;
-        let images = lean11_wim::info(&copy)?;
-        // Windows Setup: the image named so, else index 2 (as boot_image finds it)
-        let setup_index = images
-            .iter()
-            .find(|i| i.name.to_ascii_lowercase().contains("setup"))
-            .or_else(|| images.iter().find(|i| i.index == 2))
-            .map(|i| i.index)
-            .ok_or_else(|| anyhow!("Cannot identify Windows Setup in boot.wim."))?;
-        let mount_dir = self.dir.join("mount-boot");
-        for img in &images {
-            if let Ok(have) = img.service_pack_build.parse::<u32>()
-                && target_rev > 0
-                && have >= target_rev
-            {
-                self.log(&format!("   boot.wim image {} ({}): already at revision {have}", img.index, img.name));
-                if img.index == setup_index {
-                    let mount = Mount::ro(&copy, img.index, &mount_dir, &mut |l| self.log(l))?;
-                    // the mount is released also when a copy fails
-                    let copied = ["sources/setup.exe", "sources/setuphost.exe", "Windows/Boot/EFI/bootmgfw.efi", "Windows/Boot/EFI/bootmgr.efi", "Windows/Boot/EFI/boot.stl"]
-                        .iter()
-                        .try_for_each(|rel| -> Result<()> {
-                            if let Some(src) = image_entry(&mount.dir, rel, false)? {
-                                fs::copy(&src, saved.join(rel.rsplit('/').next().unwrap_or(rel)))?;
-                            }
-                            Ok(())
-                        });
-                    let discarded = mount.discard(&mut |_| {});
-                    copied?;
-                    discarded?;
-                }
-                continue;
-            }
-            let work = dir.join(format!("work{}", img.index));
-            let mut mount = Mount::rw(&copy, img.index, &mount_dir, &mut |l| self.log(l))?;
-            // Windows Setup's own binaries before servicing: media whose Setup image lacks the WinPE
-            // Setup packages (UUP dump's converter builds it from WinRE plus copied files) has no
-            // component owning sources\setup.exe and setuphost.exe, the cumulative update leaves them
-            // at the base build and copying them over the Setup Dynamic Update's newer SetupHost.exe
-            // mixes builds (SetupHost dies when relaunched from $Windows.~BT, 24H2 RTM test)
-            let setup_bins = ["sources/setup.exe", "sources/setuphost.exe"];
-            let before: Vec<Option<Vec<u8>>> = if img.index == setup_index {
-                let read = setup_bins
-                    .iter()
-                    .map(|rel| image_entry(&mount.dir, rel, false)?.map(|p| fs::read(p).map_err(anyhow::Error::from)).transpose())
-                    .collect::<Result<Vec<_>>>();
-                match read {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let _ = mount.discard(&mut |_| {});
-                        return Err(e.context("reading Windows Setup's setup binaries"));
-                    }
-                }
-            } else {
-                Vec::new()
-            };
-            let mut unserviced: Vec<&str> = Vec::new();
-            let r = (|| -> Result<String> {
-                let mut s = crate::update_apply::install_update(&mount.dir, lcu, checkpoint, &work)?;
-                crate::filesec::apply_security_plan(&mut mount, crate::filesec::read_security_plan(&work));
-                // component cleanup /ResetBase as in Microsoft's procedure
-                if let Some(c) = crate::update_apply::reset_base_winpe(&mount.dir)? {
-                    s.push_str(&format!("; {c}"));
-                }
-                // setup files the cumulative update did not service (see dynamic::refresh_setup_sources)
-                if img.index == setup_index
-                    && let Some(du) = setup_du
-                    && let Some(host) = image_entry(&mount.dir, "sources/setuphost.exe", false)?
-                    && before.get(1).and_then(|b| b.as_deref()) == Some(fs::read(&host)?.as_slice())
-                    && let Some(src_dir) = image_entry(&mount.dir, "sources", true)?
-                {
-                    let n = crate::dynamic::refresh_setup_sources(&src_dir, du, &work.join("setupdu"))?;
-                    s.push_str(&format!("; Windows Setup's sources not serviced by the cumulative update: {n} files from the Setup Dynamic Update"));
-                }
-                if img.index == setup_index {
-                    for rel in ["sources/setup.exe", "sources/setuphost.exe", "Windows/Boot/EFI/bootmgfw.efi", "Windows/Boot/EFI/bootmgr.efi", "Windows/Boot/EFI/boot.stl"] {
-                        if let Some(src) = image_entry(&mount.dir, rel, false)? {
-                            let name = rel.rsplit('/').next().unwrap_or(rel);
-                            if let Some(i) = setup_bins.iter().position(|b| b == &rel)
-                                && before.get(i).and_then(|b| b.as_deref()) == Some(fs::read(&src)?.as_slice())
-                            {
-                                // not serviced: kept aside only to prove Windows Setup has it
-                                fs::create_dir_all(saved.join("unserviced"))?;
-                                fs::copy(&src, saved.join("unserviced").join(name))?;
-                                unserviced.push(name);
-                                continue;
-                            }
-                            fs::copy(&src, saved.join(name))?;
-                        }
-                    }
-                }
-                Ok(s)
-            })();
-            match r {
-                Ok(s) => {
-                    mount.commit(&mut |l| self.log(l))?;
-                    self.log(&format!("   boot.wim image {} ({}): {s}", img.index, img.name));
-                    if !unserviced.is_empty() {
-                        self.log(&format!(
-                            "   boot.wim's Windows Setup: {} not serviced by the cumulative update (no component owns them), the media keeps its own",
-                            unserviced.join(", ")
-                        ));
-                    }
-                }
-                Err(e) => {
-                    let _ = mount.discard(&mut |_| {});
-                    return Err(e.context(format!("boot.wim image {}", img.index)));
-                }
-            }
-            if !lean11_wim::is_mountpoint(&mount_dir) {
-                let _ = lean11_wim::release_stale(&copy, &mount_dir, &mut |_| {});
-            }
-            if !self.job.recipe.keep_work {
-                let _ = fs::remove_dir_all(&work);
-            }
-        }
-        // (the Setup Dynamic Update needs Windows Setup's own setup binaries on the media)
-        for name in ["setup.exe", "setuphost.exe"] {
-            if !saved.join(name).is_file() && !saved.join("unserviced").join(name).is_file() {
-                bail!("Windows Setup in boot.wim has no sources\\{name}");
-            }
-        }
-        let after = lean11_wim::info(&copy)?;
-        if after.iter().map(|i| i.index).collect::<Vec<_>>() != images.iter().map(|i| i.index).collect::<Vec<_>>() {
-            bail!("the serviced boot.wim no longer lists its original images");
-        }
-        // a fresh WIM without the replaced data, boot index kept (Export-WindowsImage in Microsoft's procedure)
-        let fresh = dir.join("boot-new.wim");
-        let _ = fs::remove_file(&fresh);
-        lean11_wim::export_all(&copy, &fresh, Compression::Lzx, &mut |l| self.log(l))?;
-        let before = fs::metadata(&staged).map(|m| m.len()).unwrap_or(0);
-        replace_file(&fresh, &staged).context("writing boot.wim back")?;
-        let after = fs::metadata(&staged).map(|m| m.len()).unwrap_or(0);
-        self.log(&format!("   boot.wim: {} MB -> {} MB", before >> 20, after >> 20));
-        for f in [&copy, &fresh] {
-            let _ = fs::remove_file(f);
-        }
-        let rel = staged.strip_prefix(&media)?.to_string_lossy().replace('\\', "/");
-        self.record_media(&rel)?;
-        Ok(saved)
-    }
-
     /// Copies the files kept from boot.wim's Windows Setup image over the media: sources\setup.exe
     /// and sources\setuphost.exe, bootmgfw.efi over every bootmgfw/bootx64/bootia32/bootaa64.efi,
     /// bootmgr.efi over every bootmgr.efi, boot.stl to efi\microsoft\boot\boot.stl.
@@ -2161,57 +2204,6 @@ impl<'a> Builder<'a> {
             out.push(rel);
         }
         Ok(out)
-    }
-
-    /// Updates the image's Winre.wim (mounted install image at `root`): a copy is mounted, gets the
-    /// cumulative update (of which WinPE takes the servicing stack) and the Safe OS Dynamic Update,
-    /// is exported to a fresh WIM and written back. `None` when the image has no Winre.wim.
-    fn update_winre(&mut self, root: &Path, lcu: &Path, checkpoint: Option<&Path>, safeos: &Path) -> Result<Option<String>> {
-        let Some(target) = lean11_wim::resolve_ci(root, "Windows/System32/Recovery/Winre.wim") else { return Ok(None) };
-        let (copy, fresh) = (self.dir.join("winre.wim"), self.dir.join("winre-new.wim"));
-        let (mount_dir, work) = (self.dir.join("mount-winre"), self.dir.join("update-winre"));
-        for f in [&copy, &fresh] {
-            let _ = fs::remove_file(f);
-        }
-        let _ = fs::remove_dir_all(&work);
-        let before = fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
-        fs::copy(&target, &copy).context("copying Winre.wim")?;
-        let mut mount = Mount::rw(&copy, 1, &mount_dir, &mut |l| self.log(l))?;
-        let run = |mount: &mut Mount| -> Result<String> {
-            let a = crate::update_apply::install_update_ext(&mount.dir, lcu, checkpoint, &work.join("lcu"), true)?;
-            crate::filesec::apply_security_plan(mount, crate::filesec::read_security_plan(&work.join("lcu")));
-            let b = crate::update_apply::install_update(&mount.dir, safeos, None, &work.join("safeos"))?;
-            if let Some(rev) = crate::dynamic::safeos_revision(&work.join("safeos").join("lcu")) {
-                mount.set_service_pack_build(rev);
-            }
-            crate::filesec::apply_security_plan(mount, crate::filesec::read_security_plan(&work.join("safeos")));
-            // component cleanup /ResetBase as in Microsoft's procedure (the previous servicing stack goes)
-            let c = crate::update_apply::reset_base_winpe(&mount.dir)?.unwrap_or_default();
-            Ok(format!("{a}; {b}; {c}"))
-        };
-        let summary = match run(&mut mount) {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = mount.discard(&mut |_| {});
-                return Err(e);
-            }
-        };
-        mount.commit(&mut |l| self.log(l))?;
-        if !lean11_wim::is_mountpoint(&mount_dir) {
-            let _ = lean11_wim::release_stale(&copy, &mount_dir, &mut |_| {});
-        }
-        // a fresh WIM without the replaced data (Export-WindowsImage in Microsoft's procedure)
-        lean11_wim::export(&copy, 1, &fresh, Compression::Lzx, &mut |l| self.log(l))?;
-        replace_file(&fresh, &target).context("writing Winre.wim back")?;
-        let after = fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
-        for f in [&copy, &fresh] {
-            let _ = fs::remove_file(f);
-        }
-        if !self.job.recipe.keep_work {
-            let _ = fs::remove_dir_all(&work);
-        }
-        log::debug!("WinRE: {summary}");
-        Ok(Some(format!("WinRE updated ({} MB -> {} MB)", before >> 20, after >> 20)))
     }
 
     fn remove_winre(&mut self, root: &Path) -> Result<()> {
@@ -2731,14 +2723,14 @@ impl<'a> Builder<'a> {
     fn place_compressed_image(&mut self) -> Result<()> {
         let comp = self.job.recipe.compression;
         let partial = self.dir.join("compress").join(comp.file_name());
-        lean11_wim::export(&self.working_wim(), 1, &partial, comp, &mut |l| self.log(l))?;
+        lean11_wim::export_level(&self.working_wim(), 1, &partial, comp, self.job.recipe.compress_level, &mut |l| self.log(l))?;
         let images = lean11_wim::info(&partial)?;
         let want = self.job.image.clone().ok_or_else(|| anyhow!("the job has no image record"))?;
         if images.len() != 1 || images[0].build != want.build || images[0].arch() != want.arch() {
             bail!("The final installation image failed its edition/build/architecture check.");
         }
         self.log("Hashing the compressed image…");
-        let digest = file_digest(&partial)?;
+        let digest = checkpoint_digest(&partial)?;
         self.log(&format!("{}: {:.2} GiB", comp.file_name(), digest.0 as f64 / 1073741824.0));
         let media = self.media();
         let present = list_files(&media)?;
@@ -2768,7 +2760,7 @@ impl<'a> Builder<'a> {
             let stat = lean11_wim::platform::stat_of(path, &meta)?;
             Ok((stat.dev, stat.ino))
         };
-        if file_digest(&partial)? != expected || identity(&partial)? != identity(&dest)? {
+        if !digest_matches(&partial, &expected)? || identity(&partial)? != identity(&dest)? {
             bail!("{} changed during compression. Leaving both files for inspection.", dest.display());
         }
         fs::remove_file(&dest).with_context(|| format!("removing {}", dest.display()))?;
@@ -3051,6 +3043,7 @@ pub fn recipe_for(mode: Mode, source: PathBuf, output: PathBuf) -> Recipe {
         core: mode == Mode::Core,
         options: catalog::for_mode(mode).into_iter().map(str::to_string).collect(),
         compression: Compression::Recovery,
+        compress_level: None,
         local_account: true,
         compact: true,
         ssh_authorized_key: None,
@@ -3079,6 +3072,271 @@ pub fn recipe_for(mode: Mode, source: PathBuf, output: PathBuf) -> Recipe {
         virtio_sha256: None,
         virtio_tools: None,
         installers: Vec::new(),
+    }
+}
+
+/// Installs the cumulative update into every image of the media's boot.wim (WinPE takes the whole
+/// update here: both images carry Package_for_RollupFix), on its own thread (Background). Returns the
+/// folder with the files kept from Windows Setup's image (index 2): sources\setup.exe,
+/// sources\setuphost.exe and Windows\Boot\EFI\{bootmgfw.efi, bootmgr.efi, boot.stl}, and the media
+/// path of the boot.wim written back (to record).
+#[allow(clippy::too_many_arguments)]
+fn service_boot(job: &Path, media: &Path, keep_work: bool, lcu: &Path, checkpoint: Option<&Path>, setup_du: Option<&Path>, target_rev: u32, lines: &mut Vec<String>) -> Result<(PathBuf, String)> {
+    let mut log = |l: &str| lines.push(l.to_string());
+    let staged = lean11_wim::resolve_ci(media, "sources/boot.wim").ok_or_else(|| anyhow!("the media has no sources/boot.wim"))?;
+    let dir = job.join("update-boot");
+    let _ = fs::remove_dir_all(&dir);
+    let saved = dir.join("saved");
+    fs::create_dir_all(&saved)?;
+    let copy = dir.join("boot.wim");
+    fs::copy(&staged, &copy).context("copying boot.wim")?;
+    let images = lean11_wim::info(&copy)?;
+    // Windows Setup: the image named so, else index 2 (as boot_image finds it)
+    let setup_index = images
+        .iter()
+        .find(|i| i.name.to_ascii_lowercase().contains("setup"))
+        .or_else(|| images.iter().find(|i| i.index == 2))
+        .map(|i| i.index)
+        .ok_or_else(|| anyhow!("Cannot identify Windows Setup in boot.wim."))?;
+    let mount_dir = job.join("mount-boot");
+    for img in &images {
+        if let Ok(have) = img.service_pack_build.parse::<u32>()
+            && target_rev > 0
+            && have >= target_rev
+        {
+            log(&format!("   boot.wim image {} ({}): already at revision {have}", img.index, img.name));
+            if img.index == setup_index {
+                let mount = Mount::ro(&copy, img.index, &mount_dir, &mut log)?;
+                // the mount is released also when a copy fails
+                let copied = ["sources/setup.exe", "sources/setuphost.exe", "Windows/Boot/EFI/bootmgfw.efi", "Windows/Boot/EFI/bootmgr.efi", "Windows/Boot/EFI/boot.stl"]
+                    .iter()
+                    .try_for_each(|rel| -> Result<()> {
+                        if let Some(src) = image_entry(&mount.dir, rel, false)? {
+                            fs::copy(&src, saved.join(rel.rsplit('/').next().unwrap_or(rel)))?;
+                        }
+                        Ok(())
+                    });
+                let discarded = mount.discard(&mut |_| {});
+                copied?;
+                discarded?;
+            }
+            continue;
+        }
+        let work = dir.join(format!("work{}", img.index));
+        let mut ph = crate::timing::Phase::new(format!("boot.wim {}: mount", img.index));
+        let mut mount = Mount::rw(&copy, img.index, &mount_dir, &mut log)?;
+        ph.next(format!("boot.wim {}: service", img.index));
+        // Windows Setup's own binaries before servicing: media whose Setup image lacks the WinPE
+        // Setup packages (UUP dump's converter builds it from WinRE plus copied files) has no
+        // component owning sources\setup.exe and setuphost.exe, the cumulative update leaves them
+        // at the base build and copying them over the Setup Dynamic Update's newer SetupHost.exe
+        // mixes builds (SetupHost dies when relaunched from $Windows.~BT, 24H2 RTM test)
+        let setup_bins = ["sources/setup.exe", "sources/setuphost.exe"];
+        let before: Vec<Option<Vec<u8>>> = if img.index == setup_index {
+            let read = setup_bins
+                .iter()
+                .map(|rel| image_entry(&mount.dir, rel, false)?.map(|p| fs::read(p).map_err(anyhow::Error::from)).transpose())
+                .collect::<Result<Vec<_>>>();
+            match read {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = mount.discard(&mut |_| {});
+                    return Err(e.context("reading Windows Setup's setup binaries"));
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        let mut unserviced: Vec<&str> = Vec::new();
+        let r = (|| -> Result<String> {
+            let mut s = crate::update_apply::install_update(&mount.dir, lcu, checkpoint, &work)?;
+            crate::filesec::apply_security_plan(&mut mount, crate::filesec::read_security_plan(&work));
+            // component cleanup /ResetBase as in Microsoft's procedure
+            if let Some(c) = crate::update_apply::reset_base_winpe(&mount.dir)? {
+                s.push_str(&format!("; {c}"));
+            }
+            // setup files the cumulative update did not service (see dynamic::refresh_setup_sources)
+            if img.index == setup_index
+                && let Some(du) = setup_du
+                && let Some(host) = image_entry(&mount.dir, "sources/setuphost.exe", false)?
+                && before.get(1).and_then(|b| b.as_deref()) == Some(fs::read(&host)?.as_slice())
+                && let Some(src_dir) = image_entry(&mount.dir, "sources", true)?
+            {
+                let n = crate::dynamic::refresh_setup_sources(&src_dir, du, &work.join("setupdu"))?;
+                s.push_str(&format!("; Windows Setup's sources not serviced by the cumulative update: {n} files from the Setup Dynamic Update"));
+            }
+            if img.index == setup_index {
+                for rel in ["sources/setup.exe", "sources/setuphost.exe", "Windows/Boot/EFI/bootmgfw.efi", "Windows/Boot/EFI/bootmgr.efi", "Windows/Boot/EFI/boot.stl"] {
+                    if let Some(src) = image_entry(&mount.dir, rel, false)? {
+                        let name = rel.rsplit('/').next().unwrap_or(rel);
+                        if let Some(i) = setup_bins.iter().position(|b| b == &rel)
+                            && before.get(i).and_then(|b| b.as_deref()) == Some(fs::read(&src)?.as_slice())
+                        {
+                            // not serviced: kept aside only to prove Windows Setup has it
+                            fs::create_dir_all(saved.join("unserviced"))?;
+                            fs::copy(&src, saved.join("unserviced").join(name))?;
+                            unserviced.push(name);
+                            continue;
+                        }
+                        fs::copy(&src, saved.join(name))?;
+                    }
+                }
+            }
+            Ok(s)
+        })();
+        match r {
+            Ok(s) => {
+                ph.next(format!("boot.wim {}: commit", img.index));
+                mount.commit(&mut log)?;
+                drop(ph);
+                log(&format!("   boot.wim image {} ({}): {s}", img.index, img.name));
+                if !unserviced.is_empty() {
+                    log(&format!(
+                        "   boot.wim's Windows Setup: {} not serviced by the cumulative update (no component owns them), the media keeps its own",
+                        unserviced.join(", ")
+                    ));
+                }
+            }
+            Err(e) => {
+                let _ = mount.discard(&mut |_| {});
+                return Err(e.context(format!("boot.wim image {}", img.index)));
+            }
+        }
+        if !lean11_wim::is_mountpoint(&mount_dir) {
+            let _ = lean11_wim::release_stale(&copy, &mount_dir, &mut |_| {});
+        }
+        if !keep_work {
+            let _ = fs::remove_dir_all(&work);
+        }
+    }
+    // (the Setup Dynamic Update needs Windows Setup's own setup binaries on the media)
+    for name in ["setup.exe", "setuphost.exe"] {
+        if !saved.join(name).is_file() && !saved.join("unserviced").join(name).is_file() {
+            bail!("Windows Setup in boot.wim has no sources\\{name}");
+        }
+    }
+    let after = lean11_wim::info(&copy)?;
+    if after.iter().map(|i| i.index).collect::<Vec<_>>() != images.iter().map(|i| i.index).collect::<Vec<_>>() {
+        bail!("the serviced boot.wim no longer lists its original images");
+    }
+    // a fresh WIM without the replaced data, boot index kept (Export-WindowsImage in Microsoft's procedure)
+    let fresh = dir.join("boot-new.wim");
+    let _ = fs::remove_file(&fresh);
+    lean11_wim::export_all(&copy, &fresh, Compression::Lzx, &mut log)?;
+    let before = fs::metadata(&staged).map(|m| m.len()).unwrap_or(0);
+    replace_file(&fresh, &staged).context("writing boot.wim back")?;
+    let after = fs::metadata(&staged).map(|m| m.len()).unwrap_or(0);
+    log(&format!("   boot.wim: {} MB -> {} MB", before >> 20, after >> 20));
+    for f in [&copy, &fresh] {
+        let _ = fs::remove_file(f);
+    }
+    let rel = staged.strip_prefix(media)?.to_string_lossy().replace('\\', "/");
+    Ok((saved, rel))
+}
+
+
+/// Updates a copy of the image's Winre.wim, on its own thread (Background): the copy is mounted, gets
+/// the cumulative update (of which WinPE takes the servicing stack) and the Safe OS Dynamic Update and
+/// is exported to a fresh WIM. Returns the summary and the fresh WIM to write back.
+fn service_winre(job: &Path, keep_work: bool, copy: &Path, lcu: &Path, checkpoint: Option<&Path>, safeos: &Path, lines: &mut Vec<String>) -> Result<(String, PathBuf)> {
+    let mut log = |l: &str| lines.push(l.to_string());
+    let fresh = job.join("winre-new.wim");
+    let (mount_dir, work) = (job.join("mount-winre"), job.join("update-winre"));
+    let _ = fs::remove_file(&fresh);
+    let _ = fs::remove_dir_all(&work);
+    let mut ph = crate::timing::Phase::new("WinRE: mount");
+    let mut mount = Mount::rw(copy, 1, &mount_dir, &mut log)?;
+    ph.next("WinRE: service");
+    let run = |mount: &mut Mount| -> Result<String> {
+        let a = crate::update_apply::install_update_ext(&mount.dir, lcu, checkpoint, &work.join("lcu"), true)?;
+        crate::filesec::apply_security_plan(mount, crate::filesec::read_security_plan(&work.join("lcu")));
+        let b = crate::update_apply::install_update(&mount.dir, safeos, None, &work.join("safeos"))?;
+        if let Some(rev) = crate::dynamic::safeos_revision(&work.join("safeos").join("lcu")) {
+            mount.set_service_pack_build(rev);
+        }
+        crate::filesec::apply_security_plan(mount, crate::filesec::read_security_plan(&work.join("safeos")));
+        // component cleanup /ResetBase as in Microsoft's procedure (the previous servicing stack goes)
+        let c = crate::update_apply::reset_base_winpe(&mount.dir)?.unwrap_or_default();
+        Ok(format!("{a}; {b}; {c}"))
+    };
+    let summary = match run(&mut mount) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = mount.discard(&mut |_| {});
+            return Err(e);
+        }
+    };
+    ph.next("WinRE: commit");
+    mount.commit(&mut log)?;
+    if !lean11_wim::is_mountpoint(&mount_dir) {
+        let _ = lean11_wim::release_stale(copy, &mount_dir, &mut |_| {});
+    }
+    // a fresh WIM without the replaced data (Export-WindowsImage in Microsoft's procedure)
+    ph.next("WinRE: export");
+    lean11_wim::export(copy, 1, &fresh, Compression::Lzx, &mut log)?;
+    if !keep_work {
+        let _ = fs::remove_dir_all(&work);
+    }
+    Ok((summary, fresh))
+}
+
+/// Whether boot.wim and WinRE are serviced next to the Windows image (HL-313): each servicing holds
+/// its image's component store in memory, so not on small hosts; `LEAN11_PARALLEL_IMAGES=0|1` decides.
+fn parallel_images() -> bool {
+    if let Ok(v) = std::env::var("LEAN11_PARALLEL_IMAGES") {
+        return v != "0";
+    }
+    lean11_wim::platform::available_memory().is_none_or(|b| b >= PARALLEL_IMAGES_MEMORY)
+}
+
+/// Available memory below which the images are serviced one after the other.
+const PARALLEL_IMAGES_MEMORY: u64 = 12 << 30;
+
+/// A step on its own thread whose log lines are shown when it is joined. Dropping it waits for the
+/// thread, so an error path leaves no servicing running in the job directory. Without `parallel` the
+/// step runs right away on the calling thread.
+struct Background<T: Send + 'static> {
+    name: &'static str,
+    handle: Option<std::thread::JoinHandle<(Vec<String>, Result<T>)>>,
+    done: Option<(Vec<String>, Result<T>)>,
+}
+
+impl<T: Send + 'static> Background<T> {
+    fn spawn(parallel: bool, name: &'static str, f: impl FnOnce(&mut Vec<String>) -> Result<T> + Send + 'static) -> Self {
+        let run = move || {
+            let mut lines = Vec::new();
+            let r = f(&mut lines);
+            (lines, r)
+        };
+        if parallel {
+            let handle = std::thread::Builder::new().name(name.into()).spawn(run).ok();
+            if handle.is_some() {
+                return Background { name, handle, done: None };
+            }
+            // (no thread available: run it here)
+            return Background { name, handle: None, done: Some((Vec::new(), Err(anyhow!("could not start a thread for {name}")))) };
+        }
+        Background { name, handle: None, done: Some(run()) }
+    }
+
+    fn join(mut self) -> (Vec<String>, Result<T>) {
+        if let Some(d) = self.done.take() {
+            return d;
+        }
+        let name = self.name;
+        match self.handle.take().map(|h| h.join()) {
+            Some(Ok(d)) => d,
+            Some(Err(_)) => (Vec::new(), Err(anyhow!("servicing {name} stopped unexpectedly (thread panicked)"))),
+            None => (Vec::new(), Err(anyhow!("servicing {name} has no result"))),
+        }
+    }
+}
+
+impl<T: Send + 'static> Drop for Background<T> {
+    fn drop(&mut self) {
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
     }
 }
 

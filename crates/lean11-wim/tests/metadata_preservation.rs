@@ -745,3 +745,145 @@ fn wimlib_applies_absolute_links_after_commit_and_export() -> anyhow::Result<()>
     }
     Ok(())
 }
+
+/// The uncompressed working image (HL-313): export, edit and commit stay uncompressed, and the final
+/// LZMS export of it carries the edit.
+#[test]
+fn stored_working_image_round_trip() -> anyhow::Result<()> {
+    let scratch = Scratch::new()?;
+    let dir = &scratch.0;
+    let source = dir.join("source.wim");
+    let stored = dir.join("stored.wim");
+    let solid = dir.join("final.esd");
+    write_fixture(&source)?;
+    write::export(&source, 2, &stored, Compression::Stored, &mut |_| {})?;
+    assert_eq!(codec_of(&Wim::open(&stored)?).kind, wim_format::Compression::None);
+    let workspace = Workspace::rw(&stored, 1, &dir.join("workspace"), &mut |_| {})?;
+    assert_eq!(fs::read(workspace.path(EDITED_PATH))?, OLD_CONTENT);
+    fs::write(workspace.path(EDITED_PATH), NEW_CONTENT)?;
+    let before = fs::read(&stored)?;
+    workspace.commit(&mut |_| {})?;
+    // appended in place: the old data resources are still where they were
+    let after = fs::read(&stored)?;
+    assert!(after.len() > before.len());
+    let header = wim_format::HEADER_SIZE;
+    fs::write(dir.join("before.wim"), &before)?;
+    let old = Wim::open(&dir.join("before.wim"))?;
+    for r in old.lookup().resources.iter().filter(|r| r.header.flags & 2 == 0) {
+        let (at, n) = (r.header.offset_in_wim as usize, r.header.size_in_wim as usize);
+        assert!(at >= header);
+        assert_eq!(after[at..at + n], before[at..at + n]);
+    }
+    let wim = Wim::open(&stored)?;
+    assert_eq!(codec_of(&wim).kind, wim_format::Compression::None);
+    assert!(wim.lookup().resources.iter().all(|r| r.header.size_in_wim == r.header.uncompressed_size));
+    // a second commit on the appended archive (no change, then the old content back)
+    let workspace = Workspace::rw(&stored, 1, &dir.join("workspace"), &mut |_| {})?;
+    assert_eq!(fs::read(workspace.path(EDITED_PATH))?, NEW_CONTENT);
+    workspace.commit(&mut |_| {})?;
+    let workspace = Workspace::rw(&stored, 1, &dir.join("workspace"), &mut |_| {})?;
+    fs::write(workspace.path(EDITED_PATH), OLD_CONTENT)?;
+    workspace.commit(&mut |_| {})?;
+    let workspace = Workspace::rw(&stored, 1, &dir.join("workspace"), &mut |_| {})?;
+    assert_eq!(fs::read(workspace.path(EDITED_PATH))?, OLD_CONTENT);
+    fs::write(workspace.path(EDITED_PATH), NEW_CONTENT)?;
+    workspace.commit(&mut |_| {})?;
+    write::export(&stored, 1, &solid, Compression::Recovery, &mut |_| {})?;
+    let check = Workspace::ro(&solid, 1, &dir.join("check"), &mut |_| {})?;
+    assert_eq!(fs::read(check.path(EDITED_PATH))?, NEW_CONTENT);
+    check.discard(&mut |_| {})?;
+    // the final output is the same as from a rewritten (never appended) working image
+    let fresh = dir.join("fresh.wim");
+    let fresh_esd = dir.join("fresh.esd");
+    write::export(&stored, 1, &fresh, Compression::Stored, &mut |_| {})?;
+    write::export(&fresh, 1, &fresh_esd, Compression::Recovery, &mut |_| {})?;
+    // a lower level gives the same content
+    let fast_esd = dir.join("fast.esd");
+    write::export_images_level(&fresh, &[1], &fast_esd, Compression::Recovery, Some(10), &mut |_| {})?;
+    let check = Workspace::ro(&fast_esd, 1, &dir.join("check-fast"), &mut |_| {})?;
+    assert_eq!(fs::read(check.path(EDITED_PATH))?, NEW_CONTENT);
+    check.discard(&mut |_| {})?;
+    assert!(fs::metadata(&fresh)?.len() < fs::metadata(&stored)?.len());
+    let (a, b) = (Wim::open(&solid)?, Wim::open(&fresh_esd)?);
+    assert_eq!(a.metadata(1)?, b.metadata(1)?);
+    assert_eq!(a.metadata(1)?, Wim::open(&fast_esd)?.metadata(1)?);
+    // a level outside 1-100 is refused, not passed to the compressor
+    assert!(write::export_images_level(&fresh, &[1], &dir.join("bad.esd"), Compression::Recovery, Some(0), &mut |_| {}).is_err());
+    Ok(())
+}
+
+/// Paths with attributes, security, reparse data, stream hashes, hard link group and (files only) times.
+#[allow(clippy::type_complexity)]
+fn image_summary(wim: &Path) -> anyhow::Result<Vec<(String, u32, Vec<u8>, Option<(u32, u16, u16)>, Vec<[u8; 20]>, String, Option<[u64; 3]>)>> {
+    let w = Wim::open(wim)?;
+    let raw = w.metadata(1)?;
+    let meta = Metadata::parse(&raw).map_err(pe)?;
+    let names = paths(&meta)?;
+    let mut first_of_inode = std::collections::HashMap::new();
+    let mut out = Vec::new();
+    for (i, name) in names.iter().enumerate().skip(1) {
+        let e = meta.inode_entry(i).unwrap();
+        let em = entry_metadata(&meta, i);
+        let group = first_of_inode.entry(meta.nodes[i].inode).or_insert_with(|| name.clone()).clone();
+        let dir = e.attributes & ATTR_DIRECTORY != 0;
+        out.push((name.clone(), em.attributes, em.security, em.reparse, e.streams.iter().map(|s| s.hash).collect(), group, (!dir).then_some(em.times)));
+    }
+    out.sort();
+    Ok(out)
+}
+
+#[test]
+fn kept_workspace_commits_like_a_fresh_extraction() -> anyhow::Result<()> {
+    let scratch = Scratch::new()?;
+    let dir = &scratch.0;
+    let source = dir.join("source.wim");
+    write_fixture(&source)?;
+    let t = UNIX_EPOCH + Duration::from_secs(EDITED_MTIME);
+    let first = |ws: &Workspace| -> anyhow::Result<()> {
+        fs::write(ws.path(EDITED_PATH), NEW_CONTENT)?;
+        fs::create_dir(ws.path("New"))?;
+        fs::write(ws.path("New/added.txt"), b"added")?;
+        fs::hard_link(ws.path("New/added.txt"), ws.path("New/linked.txt"))?;
+        for p in [EDITED_PATH, "New/added.txt"] {
+            File::options().write(true).open(ws.path(p))?.set_times(FileTimes::new().set_modified(t))?;
+        }
+        Ok(())
+    };
+    let second = |ws: &Workspace| -> anyhow::Result<()> {
+        assert_eq!(fs::read(ws.path(EDITED_PATH))?, NEW_CONTENT);
+        assert_eq!(fs::read(ws.path("New/linked.txt"))?, b"added");
+        fs::write(ws.path("New/added.txt"), b"changed")?;
+        fs::write(ws.path("second.txt"), b"second")?;
+        fs::remove_file(ws.path(LINKED_PATH))?;
+        for p in ["New/added.txt", "second.txt"] {
+            File::options().write(true).open(ws.path(p))?.set_times(FileTimes::new().set_modified(t))?;
+        }
+        Ok(())
+    };
+    let (kept, fresh) = (dir.join("kept.wim"), dir.join("fresh.wim"));
+    for (p, c) in [(&kept, Compression::Stored), (&fresh, Compression::Stored)] {
+        write::export(&source, 2, p, c, &mut |_| {})?;
+    }
+    // kept: one extraction, two commits
+    let ws = Workspace::rw(&kept, 1, &dir.join("ws-kept"), &mut |_| {})?;
+    first(&ws)?;
+    let ws = ws.commit_keep(&mut |_| {})?;
+    assert!(ws.is_current(&kept, 1));
+    second(&ws)?;
+    ws.commit(&mut |_| {})?;
+    // fresh: extracted again for the second edit
+    let ws = Workspace::rw(&fresh, 1, &dir.join("ws-fresh"), &mut |_| {})?;
+    first(&ws)?;
+    ws.commit(&mut |_| {})?;
+    let ws = Workspace::rw(&fresh, 1, &dir.join("ws-fresh"), &mut |_| {})?;
+    second(&ws)?;
+    ws.commit(&mut |_| {})?;
+    assert_eq!(image_summary(&kept)?, image_summary(&fresh)?);
+    // a kept workspace whose WIM changed behind its back is not current
+    let ws = Workspace::rw(&kept, 1, &dir.join("ws-kept"), &mut |_| {})?;
+    let ws = ws.commit_keep(&mut |_| {})?;
+    fs::write(&kept, fs::read(&fresh)?)?;
+    assert!(!ws.is_current(&kept, 1));
+    ws.discard(&mut |_| {})?;
+    Ok(())
+}

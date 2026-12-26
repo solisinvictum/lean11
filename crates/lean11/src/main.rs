@@ -470,8 +470,12 @@ struct BuildArgs {
     #[arg(long)]
     work: Option<PathBuf>,
     /// Final compression (default recovery)
-    #[arg(long, value_enum)]
+    #[arg(long, value_enum, conflicts_with = "resume")]
     compression: Option<CompArg>,
+    /// Level of the final compression, 1-100 (default 50; 100 with maximum). Lower is faster and
+    /// gives a larger image: with recovery, 20 compresses about a third faster for ~4 % more size
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=100), conflicts_with = "resume")]
+    compress_level: Option<u32>,
     /// Add catalog options (comma separated ids, see `lean11 catalog`)
     #[arg(long, value_delimiter = ',')]
     enable: Vec<String>,
@@ -556,7 +560,7 @@ struct BuildArgs {
     /// Volume label (default: the source's)
     #[arg(long)]
     label: Option<String>,
-    /// Load the recipe from a JSON file (other options are ignored except the driver options; a SOURCE
+    /// Load the recipe from a JSON file (other options are ignored except the driver and compression options; a SOURCE
     /// given replaces the recipe's ISO, a missing ISO is offered for download)
     #[arg(long)]
     recipe: Option<PathBuf>,
@@ -687,6 +691,7 @@ fn main() -> Result<()> {
                 "lzx" => lean11_wim::Compression::Lzx,
                 "maximum" => lean11_wim::Compression::Maximum,
                 "recovery" => lean11_wim::Compression::Recovery,
+                "none" => lean11_wim::Compression::Stored,
                 o => anyhow::bail!("unknown compression {o}"),
             };
             // (index 0: every image, boot index kept)
@@ -1182,6 +1187,20 @@ fn pair_installers(m: &clap::ArgMatches, files: &[PathBuf], args: &[String]) -> 
     Ok(out)
 }
 
+/// `--compression` and `--compress-level` over a recipe's or template's settings, where given.
+fn compression_flags(a: &BuildArgs, r: &mut lean11_core::build::Recipe) {
+    if let Some(c) = a.compression {
+        r.compression = match c {
+            CompArg::Recovery => lean11_wim::Compression::Recovery,
+            CompArg::Maximum => lean11_wim::Compression::Maximum,
+            CompArg::Fast => lean11_wim::Compression::Fast,
+        };
+    }
+    if a.compress_level.is_some() {
+        r.compress_level = a.compress_level;
+    }
+}
+
 fn build(a: BuildArgs) -> Result<()> {
     use lean11_core::build::{Builder, Recipe, recipe_for};
     // a closed stderr must not panic a running build: write errors are ignored
@@ -1208,6 +1227,8 @@ fn build(a: BuildArgs) -> Result<()> {
         r.core_acknowledged = a.accept_core;
         r.expert_acknowledged = a.accept_expert;
         r.breaking_acknowledged = a.accept_breaking;
+        // given compression flags replace the recipe's (a saved recipe is a starting point, like a template)
+        compression_flags(&a, &mut r);
         if let Some(s) = &a.source {
             r.source = s.clone();
         } else if !r.source.exists() {
@@ -1239,13 +1260,7 @@ fn build(a: BuildArgs) -> Result<()> {
         }
         r.edition = a.edition.clone();
         // flags change a template's settings only where they are given
-        if let Some(c) = a.compression {
-            r.compression = match c {
-                CompArg::Recovery => lean11_wim::Compression::Recovery,
-                CompArg::Maximum => lean11_wim::Compression::Maximum,
-                CompArg::Fast => lean11_wim::Compression::Fast,
-            };
-        }
+        compression_flags(&a, &mut r);
         r.local_account &= !a.no_local_account;
         r.compact &= !a.no_compact;
         r.no_prompt |= a.no_prompt;

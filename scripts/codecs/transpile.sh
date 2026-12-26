@@ -44,5 +44,7 @@ PY
         -e 's/::core::ffi::c_ulonglong/u64/g; s/::core::ffi::c_ulong\b/u64/g; s/::core::ffi::c_long\b/i64/g' \
         "$src"
   } > "$OUT/$f.rs"
+  # c2rust drops __builtin_prefetch (wimlib's prefetchw): put the prefetches back
+  python3 "$HERE/fix_prefetch.py" "$OUT/$f.rs"
   echo "$f: $(wc -l < "$OUT/$f.rs") lines ($lic)"
 done

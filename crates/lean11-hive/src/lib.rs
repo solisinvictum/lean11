@@ -117,16 +117,32 @@ fn encode_name(s: &str) -> (Vec<u8>, bool) {
 /// Upper-cased UTF-16 code units, the order and hash basis of subkey lists. Like Windows, each
 /// code unit is mapped on its own (surrogates stay unchanged).
 fn upcase(s: &str) -> Vec<u16> {
-    s.encode_utf16()
-        .map(|unit| {
-            let Some(c) = char::from_u32(u32::from(unit)) else { return unit };
-            let mut up = c.to_uppercase();
-            match (up.next(), up.next()) {
-                (Some(u), None) if u.len_utf16() == 1 => u as u32 as u16,
-                _ => unit,
-            }
-        })
-        .collect()
+    s.encode_utf16().map(upcase_unit).collect()
+}
+
+fn upcase_unit(unit: u16) -> u16 {
+    if unit < 0x80 {
+        return u16::from((unit as u8).to_ascii_uppercase());
+    }
+    let Some(c) = char::from_u32(u32::from(unit)) else { return unit };
+    let mut up = c.to_uppercase();
+    match (up.next(), up.next()) {
+        (Some(u), None) if u.len_utf16() == 1 => u as u32 as u16,
+        _ => unit,
+    }
+}
+
+/// `want` against the upper-cased stored name `raw`, without decoding it. None for a name with a
+/// surrogate unit: the lossy decode of the name decides there.
+fn cmp_raw_name(want: &[u16], raw: &[u8], compressed: bool) -> Option<std::cmp::Ordering> {
+    if compressed {
+        return Some(want.iter().copied().cmp(raw.iter().map(|&b| upcase_unit(u16::from(b)))));
+    }
+    let units = raw.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c));
+    if units.clone().any(|u| (0xD800..=0xDFFF).contains(&u)) {
+        return None;
+    }
+    Some(want.iter().copied().cmp(units.map(upcase_unit)))
 }
 
 fn name_len_units(s: &str) -> u32 {
@@ -761,6 +777,12 @@ impl Hive {
     }
 
     fn key_order(&self, a: &[u16], b: u32) -> Result<std::cmp::Ordering> {
+        let p = self.nk(b)?;
+        let len = usize::from(le16(p, 72)?);
+        let raw = p.get(76..76 + len).ok_or_else(|| anyhow!("key name exceeds its cell"))?;
+        if let Some(o) = cmp_raw_name(a, raw, le16(p, 2)? & KEY_COMP_NAME != 0) {
+            return Ok(o);
+        }
         Ok(a.cmp(&upcase(&self.nk_name(b)?)))
     }
 
@@ -877,7 +899,7 @@ impl Hive {
     /// Compares a stored key or value name with upper-cased `want` without allocating for misses.
     fn name_matches(raw: &[u8], compressed: bool, want: &[u16]) -> bool {
         let units = if compressed { raw.len() } else { raw.len() / 2 };
-        units == want.len() && decode_name(raw, compressed, false).is_ok_and(|n| upcase(&n) == want)
+        units == want.len() && cmp_raw_name(want, raw, compressed).map_or_else(|| decode_name(raw, compressed, false).is_ok_and(|n| upcase(&n) == want), |o| o.is_eq())
     }
 
     fn list_garbage(&self, list: u32, g: &mut Garbage) -> Result<()> {
@@ -1361,6 +1383,21 @@ pub fn create_empty(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_name_order_matches_decoded() {
+        let names = ["", "a", "Abc", "abd", "ÿx", "ßtraße", "ä", "Ä", "Zz", "x\u{3a3}", "\u{1F600}", "ab"];
+        for a in names {
+            let want = upcase(a);
+            for b in names {
+                let (raw, comp) = encode_name(b);
+                let old = want.cmp(&upcase(&decode_name(&raw, comp, false).unwrap()));
+                assert_eq!(cmp_raw_name(&want, &raw, comp).unwrap_or(old), old, "{a} vs {b}");
+            }
+        }
+        // a lone surrogate is left to the lossy decode
+        assert_eq!(cmp_raw_name(&[0x41], &[0x00, 0xD8], false), None);
+    }
 
     #[test]
     fn utf16_roundtrip() {

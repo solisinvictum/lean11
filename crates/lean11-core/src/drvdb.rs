@@ -3,7 +3,7 @@
 //! Rules: docs/re/driver-servicing.md; checked against every package of the base image with the
 //! `drvdb-check` developer command.
 
-use crate::inf::{needed_sections, subst, Inf, InfLine};
+use crate::inf::{needed_sections, subst, Inf, InfLine, InfRef};
 use lean11_hive::RegData;
 use std::collections::HashMap;
 
@@ -145,7 +145,7 @@ fn best_decoration<'a>(decorations: &[&'a String], arch: &str) -> Option<&'a Str
 pub struct Gen<'a> {
     pub inf_name: String,
     pub inf: &'a Inf,
-    pub load: &'a dyn Fn(&str) -> Option<Inf>,
+    pub load: &'a dyn Fn(&str) -> Option<std::rc::Rc<Inf>>,
     pub arch: &'a str,
     /// the package's legacy-installer flags (version blob bytes 40..48) are set: every
     /// configuration gets ConfigFlags 0x400
@@ -285,17 +285,17 @@ fn inf_version(v: &str) -> u64 {
     out
 }
 
-impl Gen<'_> {
-    fn load_inf(&self, name: &str) -> Option<Inf> {
+impl<'a> Gen<'a> {
+    fn load_inf(&self, name: &str) -> Option<InfRef<'a>> {
         if name.eq_ignore_ascii_case(&self.inf_name) {
-            return Some(self.inf.clone());
+            return Some(InfRef::Borrowed(self.inf));
         }
-        (self.load)(name)
+        (self.load)(name).map(InfRef::Shared)
     }
 
     /// `(inf, section)` expansion of a section, with every Include= seen on the way (as written,
     /// first spelling wins).
-    fn expand(&self, section: &str, includes: &mut Vec<String>) -> Vec<(String, Inf, String)> {
+    fn expand(&self, section: &str, includes: &mut Vec<String>) -> Vec<(String, InfRef<'a>, String)> {
         let mut out = Vec::new();
         if self.inf.section(section).is_none() {
             return out;
@@ -371,7 +371,7 @@ impl Gen<'_> {
 
     /// HKR AddReg of `secs` below `base` (device, driver, service or interface key); well-known
     /// names become properties of `pbase` (`None`: no property mapping).
-    fn addreg(&self, tree: &mut Tree, secs: &[(String, Inf, String)], base: &str, cfg_path: &str, kind: Kind) {
+    fn addreg(&self, tree: &mut Tree, secs: &[(String, InfRef<'a>, String)], base: &str, cfg_path: &str, kind: Kind) {
         for (_, y, s) in secs {
             let strings = y.strings();
             for dr in y.directive_values(s, "DelReg") {
@@ -379,7 +379,7 @@ impl Gen<'_> {
                     if !line.fields.first().is_some_and(|r| r.trim().eq_ignore_ascii_case("HKR")) {
                         continue;
                     }
-                    let f = |i: usize| line.fields.get(i).map(|x| subst(x, &strings)).unwrap_or_default();
+                    let f = |i: usize| line.fields.get(i).map(|x| subst(x, strings)).unwrap_or_default();
                     let (sub, name) = (f(1).split('\\').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\\"), f(2));
                     let path = if sub.is_empty() { base.to_string() } else { format!("{base}\\{sub}") };
                     if line.fields.len() < 3 {
@@ -402,7 +402,7 @@ impl Gen<'_> {
                     if !line.fields.first().is_some_and(|r| r.trim().eq_ignore_ascii_case("HKR")) {
                         continue;
                     }
-                    let Some((sub, name, data)) = db_value(line, &strings) else { continue };
+                    let Some((sub, name, data)) = db_value(line, strings) else { continue };
                     let sub = sub.trim_matches('\\').to_string();
                     if sub.is_empty() {
                         if kind == Kind::Hw && (name.eq_ignore_ascii_case("UpperFilters") || name.eq_ignore_ascii_case("LowerFilters")) {
@@ -417,7 +417,7 @@ impl Gen<'_> {
                         };
                         if let Some((g, pid, ty)) = prop {
                             let pbase = if kind == Kind::Interface { base.trim_end_matches("\\Device").to_string() } else { cfg_path.to_string() };
-                            if let Some(d) = Self::prop_data(ty, yn, line, &strings, &data) {
+                            if let Some(d) = Self::prop_data(ty, yn, line, strings, &data) {
                                 Self::property(tree, &pbase, g, pid, ty, d);
                             }
                             continue;
@@ -458,7 +458,7 @@ impl Gen<'_> {
         }
     }
 
-    fn add_properties(&self, tree: &mut Tree, secs: &[(String, Inf, String)], base: &str) {
+    fn add_properties(&self, tree: &mut Tree, secs: &[(String, InfRef<'a>, String)], base: &str) {
         for (_, y, s) in secs {
             let strings = y.strings();
             for ap in y.directive_values(s, "AddProperty") {
@@ -466,7 +466,7 @@ impl Gen<'_> {
                     if line.key.is_some() {
                         continue;
                     }
-                    let f = |i: usize| line.fields.get(i).map(|v| subst(v, &strings)).unwrap_or_default();
+                    let f = |i: usize| line.fields.get(i).map(|v| subst(v, strings)).unwrap_or_default();
                     let first = f(0);
                     let (g, pid, ty) = if first.trim().starts_with('{') {
                         (first.trim().to_ascii_lowercase(), num(&f(1)), num(&f(2)))
@@ -503,7 +503,7 @@ impl Gen<'_> {
         // a configuration with its own DriverVer only records that date and version
         if let Some(dv) = self.inf.directives(cfg, "DriverVer").next() {
             let strings = self.inf.strings();
-            let f = |i: usize| dv.fields.get(i).map(|v| subst(v, &strings)).unwrap_or_default();
+            let f = |i: usize| dv.fields.get(i).map(|v| subst(v, strings)).unwrap_or_default();
             if let Some(ft) = inf_date(&f(0)) {
                 tree.set(&cp, "DriverDate", RegData { kind: 3, data: ft.to_le_bytes().to_vec() });
             }
@@ -522,7 +522,7 @@ impl Gen<'_> {
         tree.set(&cp, "ConfigFlags", RegData::dword(if self.legacy { 0x400 } else { 0 }));
         tree.set(&cp, "ConfigScope", RegData::dword(0xf7f));
         let strings = self.inf.strings();
-        let excl: Vec<String> = self.inf.directives(cfg, "ExcludeId").flat_map(|l| l.fields.iter().map(|v| subst(v, &strings).trim().to_string())).filter(|v| !v.is_empty()).collect();
+        let excl: Vec<String> = self.inf.directives(cfg, "ExcludeId").flat_map(|l| l.fields.iter().map(|v| subst(v, strings).trim().to_string())).filter(|v| !v.is_empty()).collect();
         if !excl.is_empty() {
             tree.set(&cp, "ExcludeIds", multi(&excl));
         }
@@ -544,8 +544,8 @@ impl Gen<'_> {
         for (_, y, s) in &svc {
             let strings = y.strings();
             for l in y.directives(s, "AddService") {
-                let name = l.fields.first().map(|v| subst(v, &strings)).unwrap_or_default();
-                let flags = l.fields.get(1).map(|v| num(&subst(v, &strings))).unwrap_or(0);
+                let name = l.fields.first().map(|v| subst(v, strings)).unwrap_or_default();
+                let flags = l.fields.get(1).map(|v| num(&subst(v, strings))).unwrap_or(0);
                 if flags & 0x2 != 0 && service.is_none() {
                     service = Some(name.clone());
                 }
@@ -571,7 +571,7 @@ impl Gen<'_> {
         let dkey = format!("{cp}\\Driver");
         if self.inf.version_value("Class").is_some_and(|c| c.trim().eq_ignore_ascii_case("Display")) {
             let fs = self.inf.directives(cfg, "FeatureScore").next().and_then(|l| l.fields.first()).map(|v| {
-                let v = subst(v, &strings);
+                let v = subst(v, strings);
                 let t = v.trim();
                 u32::from_str_radix(t.trim_start_matches("0x").trim_start_matches("0X"), 16).unwrap_or(0xff)
             });
@@ -579,27 +579,27 @@ impl Gen<'_> {
         }
         let net = self.inf.version_value("Class").is_some_and(|c| c.trim().to_ascii_lowercase().starts_with("net"));
         if net && let Some(v) = self.inf.directives(cfg, "BusType").next().and_then(|l| l.fields.first()) {
-            tree.set(&dkey, "BusType", RegData { kind: 1, data: sz(subst(v, &strings).trim()) });
+            tree.set(&dkey, "BusType", RegData { kind: 1, data: sz(subst(v, strings).trim()) });
         }
         for k in ["Characteristics", "*IfType", "*MediaType", "*PhysicalMediaType", "*IfConnectorPresent", "*ConnectionType", "*DirectionType", "*AccessType", "*HardwareLoopback", "NumberOfNetworkInterfaces"] {
             if !net {
                 break;
             }
             if let Some(v) = self.inf.directives(cfg, k).next().and_then(|l| l.fields.first()) {
-                tree.set(&dkey, k, RegData::dword(num(&subst(v, &strings))));
+                tree.set(&dkey, k, RegData::dword(num(&subst(v, strings))));
             }
         }
         self.addreg(tree, &dd, &dkey, &cp, Kind::Driver);
         // AddProperty of the package's own sections (not of included INFs)
-        let own = |v: &[(String, Inf, String)]| -> Vec<(String, Inf, String)> { v.iter().filter(|(n, _, _)| n.eq_ignore_ascii_case(&self.inf_name)).cloned().collect() };
+        let own = |v: &[(String, InfRef<'a>, String)]| -> Vec<(String, InfRef<'a>, String)> { v.iter().filter(|(n, _, _)| n.eq_ignore_ascii_case(&self.inf_name)).cloned().collect() };
         self.add_properties(tree, &own(&dd), &cp);
         self.add_properties(tree, &own(&hw), &cp);
         // interfaces: Interfaces\{guid}[#ref], HKR of their install section below \Device
         for (_, y, s) in &ifs {
             let strings = y.strings();
             for l in y.directives(s, "AddInterface") {
-                let g = l.fields.first().map(|v| subst(v, &strings).trim().to_ascii_lowercase()).unwrap_or_default();
-                let r = l.fields.get(1).map(|v| subst(v, &strings).trim().to_string()).unwrap_or_default();
+                let g = l.fields.first().map(|v| subst(v, strings).trim().to_ascii_lowercase()).unwrap_or_default();
+                let r = l.fields.get(1).map(|v| subst(v, strings).trim().to_string()).unwrap_or_default();
                 let ip = if r.is_empty() { format!("{cp}\\Interfaces\\{g}") } else { format!("{cp}\\Interfaces\\{g}#{r}") };
                 tree.key(&ip);
                 if let Some(isec) = l.fields.get(2).filter(|v| !v.trim().is_empty()) {
@@ -612,10 +612,10 @@ impl Gen<'_> {
         for (_, y, s) in &flt {
             let strings = y.strings();
             for l in y.directives(s, "AddFilter") {
-                let name = l.fields.first().map(|v| subst(v, &strings).trim().to_string()).unwrap_or_default();
+                let name = l.fields.first().map(|v| subst(v, strings).trim().to_string()).unwrap_or_default();
                 let Some(fsec) = l.fields.get(2).map(|v| v.trim().to_string()) else { continue };
-                let lv = y.directives(&fsec, "FilterLevel").next().and_then(|x| x.fields.first()).map(|v| subst(v, &strings).trim().to_string());
-                let pos = y.directives(&fsec, "FilterPosition").next().and_then(|x| x.fields.first()).map(|v| subst(v, &strings).trim().to_string());
+                let lv = y.directives(&fsec, "FilterLevel").next().and_then(|x| x.fields.first()).map(|v| subst(v, strings).trim().to_string());
+                let pos = y.directives(&fsec, "FilterPosition").next().and_then(|x| x.fields.first()).map(|v| subst(v, strings).trim().to_string());
                 if let Some(level) = lv.or(pos.map(|p| format!("*{p}"))) {
                     tree.set(&format!("{cp}\\Filters\\{level}"), &name, RegData { kind: 0, data: Vec::new() });
                 }
@@ -624,13 +624,13 @@ impl Gen<'_> {
         // UMDF
         for (_, y, s) in &wdf {
             let strings = y.strings();
-            let get = |k: &str| y.directives(s, k).next().and_then(|l| l.fields.first()).map(|v| subst(v, &strings));
+            let get = |k: &str| y.directives(s, k).next().and_then(|l| l.fields.first()).map(|v| subst(v, strings));
             let wp = format!("{cp}\\Device\\WUDF");
             if y.section(s).unwrap_or_default().iter().any(|l| l.key.as_deref().is_some_and(|k| k.to_ascii_lowercase().starts_with("umdf"))) {
                 tree.set(&format!("{cp}\\Device"), "WUDF", RegData { kind: 0x10_0000, data: Vec::new() });
             }
             if get("UmdfServiceOrder").is_some() {
-                let list: Vec<String> = y.directives(s, "UmdfServiceOrder").flat_map(|l| l.fields.iter().map(|v| subst(v, &strings).trim().to_string())).collect();
+                let list: Vec<String> = y.directives(s, "UmdfServiceOrder").flat_map(|l| l.fields.iter().map(|v| subst(v, strings).trim().to_string())).collect();
                 tree.set(&wp, "DriverList", multi(&list));
             }
             for (k, n, map) in [
@@ -690,7 +690,7 @@ impl Gen<'_> {
         let single = |t: &str| t.len() > 2 && t.starts_with('%') && t.ends_with('%') && !t[1..t.len() - 1].contains('%');
         let tok = |t: &str| -> String {
             let t = t.trim();
-            if single(t) { t.to_ascii_lowercase() } else { subst(t, &strings) }
+            if single(t) { t.to_ascii_lowercase() } else { subst(t, strings) }
         };
         let add_string = |ix: &mut Index, t: &str| {
             let t = t.trim();
@@ -709,7 +709,7 @@ impl Gen<'_> {
                 .directives(&cfg, "FeatureScore")
                 .next()
                 .and_then(|l| l.fields.first())
-                .and_then(|v| u8::from_str_radix(subst(v, &strings).trim().trim_start_matches("0x").trim_start_matches("0X"), 16).ok())
+                .and_then(|v| u8::from_str_radix(subst(v, strings).trim().trim_start_matches("0x").trim_start_matches("0X"), 16).ok())
                 .unwrap_or(0xff);
             if m.ids.iter().any(|i| !i.is_empty()) {
                 add_string(&mut ix, &m.manufacturer);
@@ -733,7 +733,7 @@ impl Gen<'_> {
             }
         }
         if let Some(g) = self.inf.version_value("ClassGuid") {
-            ix.device_ids.push((subst(g, &strings).trim().to_ascii_lowercase(), Vec::new()));
+            ix.device_ids.push((subst(g, strings).trim().to_ascii_lowercase(), Vec::new()));
         }
         ix
     }

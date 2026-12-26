@@ -20,6 +20,8 @@ pub struct Inf {
     /// SetupAPI does).
     pub sections: Vec<(String, Vec<InfLine>)>,
     index: HashMap<String, usize>,
+    /// `[Strings]`, built on first use (the driver database generator looks it up per section: HL-313)
+    strings: std::sync::OnceLock<HashMap<String, String>>,
 }
 
 /// Decodes INF bytes: UTF-16LE (with or without BOM), UTF-8 with BOM, else Windows-1252-ish
@@ -97,8 +99,8 @@ impl Inf {
     }
 
     /// The `[Strings]` table (keys lowercased); `[Strings.<lcid hex>]` sections are separate.
-    pub fn strings(&self) -> HashMap<String, String> {
-        self.string_section("Strings")
+    pub fn strings(&self) -> &HashMap<String, String> {
+        self.strings.get_or_init(|| self.string_section("Strings"))
     }
 
     pub fn string_section(&self, name: &str) -> HashMap<String, String> {
@@ -247,21 +249,39 @@ fn unquote(s: &str) -> (String, bool) {
 
 /// An install section with its `Include=`/`Needs=` expansion: `(inf name, section name)` pairs in
 /// processing order (the section itself first, then each needed section of the included INFs).
-pub fn needed_sections(inf_name: &str, inf: &Inf, section: &str, load: &dyn Fn(&str) -> Option<Inf>) -> Vec<(String, String)> {
+pub fn needed_sections<R: std::ops::Deref<Target = Inf>>(inf_name: &str, inf: &Inf, section: &str, load: &dyn Fn(&str) -> Option<R>) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     expand_needs(inf_name, inf, section, load, 0, &mut seen, &mut out);
     out
 }
 
+/// An INF handed out by a loader: borrowed (the INF being generated) or shared from a cache, so
+/// expanding `Include=`/`Needs=` never copies a parsed INF.
+#[derive(Clone)]
+pub enum InfRef<'a> {
+    Borrowed(&'a Inf),
+    Shared(std::rc::Rc<Inf>),
+}
+
+impl std::ops::Deref for InfRef<'_> {
+    type Target = Inf;
+    fn deref(&self) -> &Inf {
+        match self {
+            InfRef::Borrowed(i) => i,
+            InfRef::Shared(i) => i,
+        }
+    }
+}
+
 /// Deepest `Needs=` chain followed; real INFs use one level, a cycle (A needs B needs A) must not recurse forever.
 const MAX_NEEDS_DEPTH: usize = 8;
 
-fn expand_needs(
+fn expand_needs<R: std::ops::Deref<Target = Inf>>(
     inf_name: &str,
     inf: &Inf,
     section: &str,
-    load: &dyn Fn(&str) -> Option<Inf>,
+    load: &dyn Fn(&str) -> Option<R>,
     depth: usize,
     seen: &mut std::collections::HashSet<(String, String)>,
     out: &mut Vec<(String, String)>,
@@ -280,7 +300,7 @@ fn expand_needs(
     if needs.is_empty() {
         return;
     }
-    let loaded: Vec<(String, Inf)> = includes.iter().filter_map(|n| load(n).map(|i| (n.clone(), i))).collect();
+    let loaded: Vec<(String, R)> = includes.iter().filter_map(|n| load(n).map(|i| (n.clone(), i))).collect();
     for need in needs {
         // a needed section comes from the first included INF that has it (or this INF)
         if let Some((n, i)) = loaded.iter().find(|(_, i)| i.section(&need).is_some()) {
@@ -298,7 +318,7 @@ mod tests {
     #[test]
     fn needs_cycle_terminates() {
         let inf = Inf::parse("[A]\nNeeds=B\n[B]\nNeeds=A,B\nX=1\n");
-        let v = needed_sections("x.inf", &inf, "A", &|_| None);
+        let v = needed_sections::<std::rc::Rc<Inf>>("x.inf", &inf, "A", &|_| None);
         assert_eq!(v, vec![("x.inf".to_string(), "A".to_string()), ("x.inf".to_string(), "B".to_string())]);
     }
 
@@ -315,7 +335,7 @@ mod tests {
         assert_eq!(s[1].fields[2], "Quoted, comma");
         assert_eq!(s[2].fields, vec!["HKR", "", "Multi", "0x10000", "a", "b"]);
         let st = inf.strings();
-        assert_eq!(subst(&s[0].fields[1], &st), "SYSTEM\\CurrentControlSet\\Control\\MediaCategories\\{00DFF077-96E3-11d2-AC4C-00C04F8EFB68}");
-        assert_eq!(subst("100%%", &st), "100%");
+        assert_eq!(subst(&s[0].fields[1], st), "SYSTEM\\CurrentControlSet\\Control\\MediaCategories\\{00DFF077-96E3-11d2-AC4C-00C04F8EFB68}");
+        assert_eq!(subst("100%%", st), "100%");
     }
 }

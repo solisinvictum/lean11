@@ -177,6 +177,8 @@ struct App {
     options: Vec<(&'static CleanupOption, bool)>,
     opt_state: ListState,
     compression: Compression,
+    /// (from a loaded recipe or template; no field of its own)
+    compress_level: Option<u32>,
     local_account: bool,
     compact: bool,
     no_prompt: bool,
@@ -286,6 +288,7 @@ impl App {
             options: catalog::OPTIONS.iter().map(|o| (o, false)).collect(),
             opt_state: ListState::default().with_selected(Some(0)),
             compression: Compression::Recovery,
+            compress_level: None,
             local_account: true,
             answers: SetupAnswers::default(),
             compact: true,
@@ -398,6 +401,7 @@ impl App {
         r.options = self.options.iter().filter(|(_, on)| *on).map(|(o, _)| o.id.to_string()).collect();
         r.edition = self.ed_state.selected().and_then(|i| self.editions.get(i)).map(|e| e.index.to_string());
         r.compression = self.compression;
+        r.compress_level = self.compress_level;
         r.local_account = self.local_account;
         r.setup_answers = self.answers.clone();
         r.compact = self.compact;
@@ -672,6 +676,7 @@ impl App {
             *on = r.options.iter().any(|id| id == o.id);
         }
         self.compression = r.compression;
+        self.compress_level = r.compress_level;
         self.local_account = r.local_account;
         self.answers = r.setup_answers.clone();
         self.compact = r.compact;
@@ -713,6 +718,7 @@ impl App {
         self.privacy = r.privacy;
         self.software = r.software.clone();
         self.compression = r.compression;
+        self.compress_level = r.compress_level;
         self.local_account = r.local_account;
         self.answers = r.setup_answers.clone();
         self.compact = r.compact;

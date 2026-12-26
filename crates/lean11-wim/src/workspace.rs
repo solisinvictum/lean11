@@ -149,6 +149,48 @@ impl Workspace {
         remove_dir(&self.dir, log)
     }
 
+    /// Writes the changes into the WIM like `commit`, then keeps the directory as a workspace of the
+    /// committed image instead of extracting it again for the next edit (HL-313).
+    pub fn commit_keep(mut self, log: Log) -> Result<Workspace> {
+        if !self.writable {
+            bail!("the workspace of {} is read-only", self.wim.display());
+        }
+        if file_id(&self.wim)? != self.source_id {
+            bail!("{} changed after this workspace was extracted; the commit is refused", self.wim.display());
+        }
+        let state = self.state.take().ok_or_else(|| anyhow!("workspace already closed"))?;
+        let raw = commit_image(&self.wim, self.index, &self.dir, &state, &self.security, &self.security_sddl, self.spbuild, log)?;
+        drop(state);
+        let source_id = file_id(&self.wim)?;
+        // (on failure self drops with no state: the directory goes as after a commit)
+        let state = match crate::native::adopt(raw, &self.dir) {
+            Ok(s) => s,
+            Err(e) => {
+                remove_dir(&self.dir, log)?;
+                return Err(e);
+            }
+        };
+        log(&format!("keeping {} for the next edit", self.dir.display()));
+        Ok(Workspace {
+            dir: std::mem::take(&mut self.dir),
+            wim: std::mem::take(&mut self.wim),
+            index: self.index,
+            state: Some(state),
+            writable: true,
+            source_id,
+            security: HashMap::new(),
+            security_sddl: HashMap::new(),
+            // (an explicit revision applies to one commit; set it again before the next)
+            spbuild: None,
+        })
+    }
+
+    /// Whether this is a writable workspace of image `index` of `wim` and nothing wrote that WIM since
+    /// its extraction or last commit.
+    pub fn is_current(&self, wim: &Path, index: u32) -> bool {
+        self.writable && self.state.is_some() && self.index == index && self.wim == wim && file_id(wim).is_ok_and(|id| id == self.source_id)
+    }
+
     pub fn discard(mut self, log: Log) -> Result<()> {
         self.state = None;
         remove_dir(&self.dir, log)
@@ -441,7 +483,8 @@ pub fn commit_image(
     sddl_plan: &HashMap<String, (String, String)>,
     spbuild: Option<u32>,
     log: Log,
-) -> Result<()> {
+) -> Result<Vec<u8>> {
+    let mut t = std::time::Instant::now();
     let src = Wim::open(wim_path)?;
     let meta = Metadata::parse(&state.metadata).map_err(pe)?;
     let om = OwnedMetadata::from_metadata(&meta).map_err(pe)?;
@@ -450,6 +493,7 @@ pub fn commit_image(
     let mut w = Walk { state, om, n0, todo: Vec::new(), ino: HashMap::new(), new_nodes: 0, deleted: 0, root: dir, plan, sd_ids, explicit: HashSet::new() };
     w.dir(0, dir)?;
     log(&format!("Commit: {} changed or new files, {} new entries, {} entries removed", w.todo.len(), w.new_nodes, w.deleted));
+    crate::timing(&mut t, "commit: walk");
 
     // hash changed and new files in parallel
     let next = AtomicUsize::new(0);
@@ -668,9 +712,53 @@ pub fn commit_image(
         }
     }
 
+    crate::timing(&mut t, "commit: hash, metadata");
+    let codec = codec_of(&src);
+    // an uncompressed archive (lean11's working image) is appended to: rewriting it copied all of
+    // its ~18 GiB and needed that much space again (HL-313). Compressed archives are rewritten, so
+    // the media's own WIMs keep the compact layout without unreferenced data.
+    let append = codec.kind == wim_format::Compression::None
+        && !codec.solid
+        && src.header().total_parts == 1
+        && src.lookup().resources.iter().all(|r| !r.solid && r.header.flags & 4 == 0);
+    if append {
+        log(&format!("Writing {} ({} new blobs, appended)", wim_path.display(), new_blobs.len()));
+        let old_len = std::fs::metadata(wim_path)?.len();
+        let mut old_header = [0u8; wim_format::HEADER_SIZE];
+        {
+            use crate::platform::ReadExactAt as _;
+            File::open(wim_path)?.read_exact_at(&mut old_header, 0)?;
+        }
+        let sources = [&src];
+        let r = (|| {
+            let mut wr = WimWriter::append_to(wim_path, codec, &sources)?;
+            let (mut keep, new): (Vec<Blob>, Vec<Blob>) = blobs.into_iter().partition(|b| matches!(b.src, BlobSrc::Wim(0)));
+            // (the blob list comes from a hash map: a stable blob table order)
+            keep.sort_unstable_by_key(|b| b.hash);
+            for b in &keep {
+                wr.keep_blob(b)?;
+            }
+            wr.write_blobs(new, log)?;
+            for raw in &raws {
+                wr.add_metadata(raw)?;
+            }
+            wr.finish(xml, src.header().boot_index, false)
+        })();
+        if let Err(e) = r {
+            // appending never touches the old archive's bytes, only its header: put that back (a
+            // failed header write may have changed part of it) and drop what was appended
+            use std::io::{Seek as _, Write as _};
+            if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(wim_path) {
+                let _ = f.seek(std::io::SeekFrom::Start(0)).and_then(|_| f.write_all(&old_header));
+                let _ = f.set_len(old_len);
+                let _ = f.sync_all();
+            }
+            return Err(e);
+        }
+        return Ok(new_raw);
+    }
     let tmp = commit_tmp(wim_path);
     let _ = std::fs::remove_file(&tmp);
-    let codec = codec_of(&src);
     log(&format!("Writing {} ({} new blobs, {:?})", wim_path.display(), new_blobs.len(), codec.kind));
     let sources = [&src];
     let r = (|| {
@@ -687,5 +775,5 @@ pub fn commit_image(
     }
     drop(src);
     std::fs::rename(&tmp, wim_path).with_context(|| format!("cannot replace {}", wim_path.display()))?;
-    Ok(())
+    Ok(new_raw)
 }

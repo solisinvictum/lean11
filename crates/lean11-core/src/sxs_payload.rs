@@ -31,12 +31,46 @@ pub fn sxs_delta(b: &[u8]) -> Result<&[u8]> {
 
 /// Family key of a WinSxS directory name (`arch_name_token_lang`, version and hash dropped).
 pub fn component_family(dir: &str) -> Option<(String, String)> {
+    // at least 6 '_'-separated parts, the last three are version, culture and hash:
+    // family "<name parts>_<culture>" (lower case) and the version
+    if dir.bytes().filter(|&b| b == b'_').count() < 5 {
+        return None;
+    }
+    let mut it = dir.rsplitn(4, '_');
+    let (_, culture, version, rest) = (it.next()?, it.next()?, it.next()?, it.next()?);
+    let mut fam = String::with_capacity(rest.len() + 1 + culture.len());
+    fam.push_str(rest);
+    fam.push('_');
+    fam.push_str(culture);
+    fam.make_ascii_lowercase();
+    Some((fam, version.to_string()))
+}
+
+#[cfg(test)]
+fn component_family_reference(dir: &str) -> Option<(String, String)> {
     let parts: Vec<&str> = dir.split('_').collect();
     if parts.len() < 6 {
         return None;
     }
     let n = parts.len();
     Some((format!("{}_{}", parts[..n - 3].join("_"), parts[n - 2]).to_ascii_lowercase(), parts[n - 3].to_string()))
+}
+
+#[cfg(test)]
+#[test]
+fn component_family_matches_reference() {
+    for d in [
+        "amd64_microsoft-windows-shell32_31bf3856ad364e35_10.0.26100.1_none_0123456789abcdef",
+        "wow64_Microsoft-Windows-A_B_31bf3856ad364e35_10.0.1.2_de-DE_abc",
+        "a_b_c_d_e_f",
+        "a_b_c_d_e",
+        "a__b___",
+        "______",
+        "",
+        "x86_ÄÖ_tok_1.0_neutral_h",
+    ] {
+        assert_eq!(component_family(d), component_family_reference(d), "{d}");
+    }
 }
 
 /// An update package (MSU/CAB) with its file index: a PSFX package (PSF payload plus metadata WIM,
@@ -305,7 +339,7 @@ pub struct Hydrator<'a> {
     pub winpe: bool,
     /// Installed files (WinSxS path) that were DCS01-compressed and served as a delta base: CBS
     /// stores them plain afterwards.
-    pub decompressed: std::cell::RefCell<Vec<String>>,
+    pub decompressed: std::sync::Mutex<Vec<String>>,
     pub update: &'a UpdatePackage,
     pub checkpoint: Option<&'a UpdatePackage>,
     pub store: &'a ImageStore,
@@ -316,8 +350,29 @@ pub struct Hydrator<'a> {
     cp_f: HashMap<(String, String), Vec<usize>>,
     /// component (lower case) -> indexes into checkpoint.index.files
     cp_by_component: HashMap<String, Vec<usize>>,
-    /// major.minor of the component being hydrated (link candidates of its version line first)
-    current_line: std::cell::RefCell<Option<String>>,
+    /// major.minor of the component hydrated last (link candidates of its version line first)
+    current_line: std::sync::Mutex<Option<String>>,
+}
+
+/// State one hydration call works with: the version line for link candidates and the DCS01 bases it
+/// decompressed. The serial calls take it from the `Hydrator` and hand it back; `prefetch` keeps it
+/// apart, so components can be hydrated on other threads and adopted in order (HL-313).
+#[derive(Default)]
+struct Cx {
+    line: Option<String>,
+    decomp: Vec<String>,
+}
+
+/// Components whose files add up to at least this many bytes hydrate on `SPLIT_THREADS` threads.
+pub const SPLIT_BYTES: u64 = 16 << 20;
+const SPLIT_THREADS: usize = 8;
+
+/// A component hydrated ahead of the serial loop (`Hydrator::prefetch`), taken over with `adopt`.
+pub struct Prefetched {
+    files: Result<Vec<PayloadFile>>,
+    decomp: Vec<String>,
+    /// the version line the hydration set (None: nothing was hydrated, the line stays)
+    line: Option<Option<String>>,
 }
 
 /// `<component>\<kind>\<file>` with kind f/r/n, or `<component>\<file>` (kind "") for a file the
@@ -330,6 +385,13 @@ fn split_entry(name: &str) -> Option<(String, &str, String)> {
         Some(file) if matches!(second, "f" | "r" | "n") => Some((comp, second, file.to_string())),
         Some(file) => Some((comp, "", format!("{second}\\{file}"))),
         None => Some((comp, "", second.to_string())),
+    }
+}
+
+impl Prefetched {
+    /// Bytes the hydrated files hold (with their reverse deltas).
+    pub fn bytes(&self) -> usize {
+        self.files.as_ref().map_or(0, |f| f.iter().map(|p| p.data.len() + p.reverse.as_ref().map_or(0, Vec::len)).sum())
     }
 }
 
@@ -368,6 +430,47 @@ impl<'a> Hydrator<'a> {
     /// version): CBS takes them, with their `r\` delta, from the installed version whose file has the
     /// manifest's hash (Identity transform) or else from the newest installed version that has it.
     pub fn complete_from_manifest(&self, component: &str, manifest_xml: &str, out: &mut Vec<PayloadFile>) -> Result<usize> {
+        self.with_cx(|cx| self.complete_from_manifest_cx(component, manifest_xml, out, cx))
+    }
+
+    /// Runs `f` with the shared state and stores what it changed.
+    fn with_cx<R>(&self, f: impl FnOnce(&mut Cx) -> R) -> R {
+        let mut cx = Cx { line: self.current_line.lock().unwrap().clone(), decomp: Vec::new() };
+        let r = f(&mut cx);
+        *self.current_line.lock().unwrap() = cx.line;
+        self.decompressed.lock().unwrap().extend(cx.decomp);
+        r
+    }
+
+    /// Hydrates a component (from the checkpoint with `checkpoint`) without touching the shared
+    /// state, for another thread; `adopt` takes the result over in the loop's order.
+    pub fn prefetch(&self, component: &str, checkpoint: bool) -> Prefetched {
+        let comp = component.to_ascii_lowercase();
+        let mut cx = Cx::default();
+        let (pkg, entries) = if checkpoint {
+            (self.checkpoint, self.cp_by_component.get(&comp))
+        } else {
+            (Some(self.update), self.by_component.get(&comp))
+        };
+        match (pkg, entries) {
+            (Some(pkg), Some(entries)) => {
+                let files = self.component_from(pkg, &comp, entries, &mut cx);
+                Prefetched { files, decomp: cx.decomp, line: Some(cx.line) }
+            }
+            _ => Prefetched { files: Ok(Vec::new()), decomp: Vec::new(), line: None },
+        }
+    }
+
+    /// Takes over a prefetched component as if `component` / `checkpoint_component` had run now.
+    pub fn adopt(&self, p: Prefetched) -> Result<Vec<PayloadFile>> {
+        if let Some(line) = p.line {
+            *self.current_line.lock().unwrap() = line;
+        }
+        self.decompressed.lock().unwrap().extend(p.decomp);
+        p.files
+    }
+
+    fn complete_from_manifest_cx(&self, component: &str, manifest_xml: &str, out: &mut Vec<PayloadFile>, cx: &mut Cx) -> Result<usize> {
         let comp = component.to_ascii_lowercase();
         let fam = component_family(&comp).map(|f| f.0).unwrap_or_default();
         let mut have: HashMap<String, usize> =
@@ -414,9 +517,9 @@ impl<'a> Hydrator<'a> {
                     let r = if full {
                         msdelta::pa30::apply(&[], sxs_delta(&cd)?)
                             .map_err(|e| anyhow!("checkpoint n: {e:?}"))
-                            .and_then(|data| self.link_if_installed(&fam, &key, data, None))
+                            .and_then(|data| self.link_if_installed(&fam, &key, data, None, cx))
                     } else {
-                        self.forward(&fam, &key, sxs_delta(&cd)?)
+                        self.forward(&fam, &key, sxs_delta(&cd)?, cx)
                     };
                     let Ok((data, reverse, link)) = r else { continue };
                     let ok = hash.as_ref().is_none_or(|h| {
@@ -451,19 +554,31 @@ impl<'a> Hydrator<'a> {
     /// whole files; CBS writes no r\\ deltas for the SSU.
     pub fn ssu_files(&self, component: &str, files: Vec<PayloadFile>) -> Result<Vec<PayloadFile>> {
         let fam = component_family(&component.to_ascii_lowercase()).map(|f| f.0).unwrap_or_default();
-        files
-            .into_iter()
-            .map(|f| {
-                let file_l = f.name.to_ascii_lowercase().replace('\\', "/");
-                let (data, _, link) = self.link_if_installed(&fam, &file_l, f.data, None)?;
-                Ok(PayloadFile { data, reverse: None, link, ..f })
-            })
-            .collect()
+        self.with_cx(|cx| {
+            files
+                .into_iter()
+                .map(|f| {
+                    let file_l = f.name.to_ascii_lowercase().replace('\\', "/");
+                    let (data, _, link) = self.link_if_installed(&fam, &file_l, f.data, None, cx)?;
+                    Ok(PayloadFile { data, reverse: None, link, ..f })
+                })
+                .collect()
+        })
     }
 
     /// Whether the update carries payload for this component.
     pub fn has_payload(&self, component: &str) -> bool {
         self.by_component.contains_key(&component.to_ascii_lowercase())
+    }
+
+    /// Bytes of the files `prefetch` hydrates for this component (an estimate of its cost).
+    pub fn payload_bytes(&self, component: &str, checkpoint: bool) -> u64 {
+        let comp = component.to_ascii_lowercase();
+        let (pkg, entries) = if checkpoint { (self.checkpoint, self.cp_by_component.get(&comp)) } else { (Some(self.update), self.by_component.get(&comp)) };
+        match (pkg, entries) {
+            (Some(pkg), Some(entries)) => entries.iter().map(|&i| pkg.index.files[i].length).sum(),
+            _ => 0,
+        }
     }
 
     /// Whether the checkpoint update (combined session) carries payload for this component.
@@ -475,7 +590,7 @@ impl<'a> Hydrator<'a> {
     pub fn component(&self, component: &str) -> Result<Vec<PayloadFile>> {
         let comp = component.to_ascii_lowercase();
         match self.by_component.get(&comp) {
-            Some(entries) => self.component_from(self.update, &comp, entries),
+            Some(entries) => self.with_cx(|cx| self.component_from(self.update, &comp, entries, cx)),
             None => Ok(Vec::new()),
         }
     }
@@ -485,44 +600,83 @@ impl<'a> Hydrator<'a> {
     pub fn checkpoint_component(&self, component: &str) -> Result<Vec<PayloadFile>> {
         let comp = component.to_ascii_lowercase();
         match (self.checkpoint, self.cp_by_component.get(&comp)) {
-            (Some(cp), Some(entries)) => self.component_from(cp, &comp, entries),
+            (Some(cp), Some(entries)) => self.with_cx(|cx| self.component_from(cp, &comp, entries, cx)),
             _ => Ok(Vec::new()),
         }
     }
 
-    fn component_from(&self, pkg: &UpdatePackage, comp: &str, entries: &[usize]) -> Result<Vec<PayloadFile>> {
+    fn component_from(&self, pkg: &UpdatePackage, comp: &str, entries: &[usize], cx: &mut Cx) -> Result<Vec<PayloadFile>> {
         let comp = comp.to_string();
         let fam = component_family(&comp).map(|f| f.0).unwrap_or_default();
-        *self.current_line.borrow_mut() = component_family(&comp).map(|(_, v)| v.split('.').take(2).collect::<Vec<_>>().join("."));
-        let mut reverse: HashMap<String, Vec<u8>> = HashMap::new();
-        let mut out: Vec<PayloadFile> = Vec::new();
-        for &i in entries {
+        cx.line = component_family(&comp).map(|(_, v)| v.split('.').take(2).collect::<Vec<_>>().join("."));
+        // one entry: a reverse delta of the package or a hydrated file, with the decompressed store files
+        enum One {
+            Reverse(String, Vec<u8>),
+            File(PayloadFile),
+            Skip,
+        }
+        let line = cx.line.clone();
+        type Hydrated = Result<(One, Vec<String>)>;
+        let one = |i: usize| -> Hydrated {
+            let mut cx = Cx { line: line.clone(), decomp: Vec::new() };
             let f = &pkg.index.files[i];
-            let Some((_, kind, file)) = split_entry(&f.name) else { continue };
-            match kind {
-                "r" => {
-                    reverse.insert(file.to_ascii_lowercase(), pkg.content(f)?);
-                }
+            let Some((_, kind, file)) = split_entry(&f.name) else { return Ok((One::Skip, cx.decomp)) };
+            let r = match kind {
+                "r" => One::Reverse(file.to_ascii_lowercase(), pkg.content(f)?),
                 "n" => {
                     let d = pkg.content(f)?;
                     let data = msdelta::pa30::apply(&[], sxs_delta(&d)?).map_err(|e| anyhow!("{}: {e:?}", f.name))?;
                     // a full file equal to an installed version's file is hard-linked as well
                     let file_l = file.to_ascii_lowercase().replace('\\', "/");
-                    let (data, reverse, link) = self.link_if_installed(&fam, &file_l, data, None)?;
-                    out.push(PayloadFile { name: file, data, reverse, link, time: f.time, attr: f.attr, source: "n" });
+                    let (data, reverse, link) = self.link_if_installed(&fam, &file_l, data, None, &cx)?;
+                    One::File(PayloadFile { name: file, data, reverse, link, time: f.time, attr: f.attr, source: "n" })
                 }
                 "" => {
                     let data = pkg.content(f)?;
                     let file_l = file.to_ascii_lowercase().replace('\\', "/");
-                    let (data, reverse, link) = self.link_if_installed(&fam, &file_l, data, None)?;
-                    out.push(PayloadFile { name: file, data, reverse, link, time: f.time, attr: f.attr, source: "whole" });
+                    let (data, reverse, link) = self.link_if_installed(&fam, &file_l, data, None, &cx)?;
+                    One::File(PayloadFile { name: file, data, reverse, link, time: f.time, attr: f.attr, source: "whole" })
                 }
                 "f" => {
                     let d = pkg.content(f)?;
-                    let (data, reverse, link) = self.forward(&fam, &file, sxs_delta(&d)?).with_context(|| f.name.clone())?;
-                    out.push(PayloadFile { name: file, data, reverse, link, time: f.time, attr: f.attr, source: "f" });
+                    let (data, reverse, link) = self.forward(&fam, &file, sxs_delta(&d)?, &mut cx).with_context(|| f.name.clone())?;
+                    One::File(PayloadFile { name: file, data, reverse, link, time: f.time, attr: f.attr, source: "f" })
                 }
-                _ => {}
+                _ => One::Skip,
+            };
+            Ok((r, cx.decomp))
+        };
+        // a large component (Edge WebView, Defender signatures: 10-30 s on one thread) hydrates its
+        // files on several threads; the results are merged in entry order, so nothing depends on timing
+        let bytes: u64 = entries.iter().map(|&i| pkg.index.files[i].length).sum();
+        let results: Vec<Hydrated> = if entries.len() >= 4 && bytes >= SPLIT_BYTES {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let slots: Vec<std::sync::Mutex<Option<Hydrated>>> = entries.iter().map(|_| std::sync::Mutex::new(None)).collect();
+            let workers = SPLIT_THREADS.min(entries.len());
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    s.spawn(|| loop {
+                        let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&i) = entries.get(k) else { break };
+                        *slots[k].lock().unwrap() = Some(one(i));
+                    });
+                }
+            });
+            slots.into_iter().map(|m| m.into_inner().unwrap().expect("every entry was hydrated")).collect()
+        } else {
+            entries.iter().map(|&i| one(i)).collect()
+        };
+        let mut reverse: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut out: Vec<PayloadFile> = Vec::new();
+        for r in results {
+            let (r, decomp) = r?;
+            cx.decomp.extend(decomp);
+            match r {
+                One::Reverse(name, d) => {
+                    reverse.insert(name, d);
+                }
+                One::File(p) => out.push(p),
+                One::Skip => {}
             }
         }
         for p in &mut out {
@@ -543,7 +697,7 @@ impl<'a> Hydrator<'a> {
 
     /// Applies a forward delta against the bases the image has for this file; with the reverse delta
     /// CBS stores as `r\<file>` (ApplyDeltaGetReverseB against the base that matched, CRC32 prefix).
-    fn forward(&self, fam: &str, file: &str, delta: &[u8]) -> Result<Forwarded> {
+    fn forward(&self, fam: &str, file: &str, delta: &[u8], cx: &mut Cx) -> Result<Forwarded> {
         let apply = |base: &[u8]| -> std::result::Result<Applied, String> {
             let out = msdelta::pa30::apply(base, delta).map_err(|e| format!("{e:?}"))?;
             if !self.reverse {
@@ -555,13 +709,13 @@ impl<'a> Hydrator<'a> {
             stored.extend_from_slice(&r);
             Ok((out, Some(stored)))
         };
-        self.forward_with(fam, file, delta, &apply)
+        self.forward_with(fam, file, delta, &apply, cx)
     }
 
     /// The new file may equal the file of another installed version (e.g. the RTM one): CBS then
     /// hard-links that file and its `r\` delta (none for an RTM file) instead of the created delta.
-    fn link_if_installed(&self, fam: &str, file_l: &str, out: Vec<u8>, r: Option<Vec<u8>>) -> Result<Forwarded> {
-        for dir in self.link_candidates(fam) {
+    fn link_if_installed(&self, fam: &str, file_l: &str, out: Vec<u8>, r: Option<Vec<u8>>, cx: &Cx) -> Result<Forwarded> {
+        for dir in self.link_candidates(fam, cx.line.as_deref()) {
             let Some(stored) = self.store.read(&format!("{dir}/{file_l}"))? else { continue };
             if lean11_cab::sxs::plain(&stored)?.as_ref() == out.as_slice() {
                 let old_r = if self.reverse { self.store.read(&format!("{dir}/r/{file_l}"))? } else { None };
@@ -574,11 +728,11 @@ impl<'a> Hydrator<'a> {
     /// Installed versions of a family as hard link candidates: the version line (major.minor) of the
     /// update's component first (mscorlib 4.0.15928.130 links normidna.nlp to 4.0.15920.121, not to the
     /// CLR 2 line 10.0.27000.370), then the image's order.
-    fn link_candidates(&self, fam: &str) -> Vec<&String> {
+    fn link_candidates(&self, fam: &str, line: Option<&str>) -> Vec<&String> {
         let mut dirs: Vec<&String> = self.store.installed.get(fam).into_iter().flatten().collect();
-        if let Some(line) = self.current_line.borrow().clone() {
+        if let Some(line) = line {
             let of = |d: &str| component_family(d).map(|(_, v)| v.split('.').take(2).collect::<Vec<_>>().join("."));
-            dirs.sort_by_key(|d| of(d).as_deref() != Some(line.as_str()));
+            dirs.sort_by_key(|d| of(d).as_deref() != Some(line));
         }
         dirs
     }
@@ -589,6 +743,7 @@ impl<'a> Hydrator<'a> {
         file: &str,
         delta: &[u8],
         apply: &dyn Fn(&[u8]) -> std::result::Result<Applied, String>,
+        cx: &mut Cx,
     ) -> Result<Forwarded> {
         let file_l = file.to_ascii_lowercase().replace('\\', "/");
         let mut last: Option<String> = None;
@@ -620,9 +775,9 @@ impl<'a> Hydrator<'a> {
                     Ok((out, r)) => {
                         // a DCS01-compressed installed file used as the base is stored plain afterwards
                         if stored.starts_with(b"DCS\x01") {
-                            self.decompressed.borrow_mut().push(format!("{dir}/{file_l}"));
+                            cx.decomp.push(format!("{dir}/{file_l}"));
                         }
-                        return self.link_if_installed(fam, &file_l, out, r);
+                        return self.link_if_installed(fam, &file_l, out, r, cx);
                     }
                     Err(e) => last = Some(format!("{dir}: {e}")),
                 }
@@ -648,7 +803,7 @@ impl<'a> Hydrator<'a> {
                         }
                     };
                     match apply(&mid) {
-                        Ok((o, r)) => return self.link_if_installed(fam, &file_l, o, r),
+                        Ok((o, r)) => return self.link_if_installed(fam, &file_l, o, r, cx),
                         Err(e) => last = Some(format!("after checkpoint: {e}")),
                     }
                 }

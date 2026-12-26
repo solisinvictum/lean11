@@ -18,6 +18,15 @@ pub mod split;
 pub mod workspace;
 pub mod write;
 
+/// Logs the time since `start` for profiling (HL-313), like lean11-core's timing module: target
+/// `lean11_timing` at debug level.
+pub(crate) fn timing(start: &mut std::time::Instant, label: &str) {
+    let t = std::thread::current();
+    let who = t.name().filter(|n| *n != "main").map(|n| format!("[{n}] ")).unwrap_or_default();
+    log::debug!(target: "lean11_timing", "time {:>8.1} s  {who}wim: {label}", start.elapsed().as_secs_f64());
+    *start = std::time::Instant::now();
+}
+
 pub const TOOL: &str = "wimlib-imagex";
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -66,6 +75,9 @@ pub enum Compression {
     Fast,
     /// LZX default effort (working images)
     Lzx,
+    /// Uncompressed (working image between Export and Compress: no LZX encode at commit, no decode
+    /// when mounting or compressing; HL-313)
+    Stored,
 }
 
 impl Compression {
@@ -81,6 +93,7 @@ impl Compression {
             Compression::Maximum => vec!["--compress=maximum"],
             Compression::Fast => vec!["--compress=fast"],
             Compression::Lzx => vec!["--compress=LZX"],
+            Compression::Stored => vec!["--compress=none"],
         }
     }
     pub fn file_name(self) -> &'static str {
@@ -106,7 +119,8 @@ pub fn threads_for(c: Compression) -> usize {
         0.15
     };
     let by_mem = ((avail_gib * 0.5) / per).floor() as usize;
-    cpus.min(by_mem).clamp(1, 16)
+    // (no fixed cap: every core helps the compressors, memory is the limit; HL-313)
+    cpus.min(by_mem).max(1)
 }
 
 /// Progress/output line callback.
@@ -311,12 +325,32 @@ pub fn parse_xml(xml: &str) -> Vec<ImageInfo> {
 
 /// Exports one image into a new WIM (the native writer refuses an existing `dest`).
 pub fn export(src: &Path, index: u32, dest: &Path, compression: Compression, log: Log) -> Result<()> {
+    export_level(src, index, dest, compression, None, log)
+}
+
+/// `export` with another compression level than the codec's default (1-100; lower is faster and larger).
+pub fn export_level(src: &Path, index: u32, dest: &Path, compression: Compression, level: Option<u32>, log: Log) -> Result<()> {
     if native() {
-        return write::export(src, index, dest, compression, log);
+        return write::export_images_level(src, &[index], dest, compression, level, log);
     }
     let idx = index.to_string();
     let mut args = os!["export", src.as_os_str(), &idx, dest.as_os_str()].to_vec();
-    let comp = compression.args();
+    let mut comp = compression.args();
+    if let Some(l) = level {
+        if !(1..=100).contains(&l) {
+            bail!("compression level {l} is not in 1-100");
+        }
+        // wimlib-imagex takes --compress=TYPE:LEVEL
+        let kind = match compression {
+            Compression::Recovery => "LZMS",
+            Compression::Maximum | Compression::Lzx => "LZX",
+            Compression::Fast => "XPRESS",
+            Compression::Stored => "none",
+        };
+        for a in comp.iter_mut().filter(|a| a.starts_with("--compress=")) {
+            *a = format!("--compress={kind}:{l}");
+        }
+    }
     args.extend(comp.iter().map(std::ffi::OsStr::new));
     args.push(std::ffi::OsStr::new("--check"));
     run(&args, log).map(|_| ())
@@ -475,6 +509,25 @@ impl Mount {
         }
     }
 
+    /// Writes the changes into the WIM like `commit` and keeps the directory as a mount of the committed
+    /// image for the next edit (native workspace; the FUSE fallback commits and returns None).
+    pub fn commit_keep(self, log: Log) -> Result<Option<Mount>> {
+        let Mount { dir, inner } = self;
+        match inner {
+            MountKind::Native(w) => Ok(Some(Mount { dir, inner: MountKind::Native(w.commit_keep(log)?) })),
+            MountKind::Fuse(m) => m.commit(log).map(|()| None),
+        }
+    }
+
+    /// Whether this is a writable mount of image `index` of `wim` that nothing changed behind its back
+    /// (native workspace only).
+    pub fn is_current(&self, wim: &Path, index: u32) -> bool {
+        match &self.inner {
+            MountKind::Native(w) => w.is_current(wim, index),
+            MountKind::Fuse(_) => false,
+        }
+    }
+
     pub fn discard(self, log: Log) -> Result<()> {
         match self.inner {
             MountKind::Native(w) => w.discard(log),
@@ -545,6 +598,60 @@ pub fn resolve_ci(root: &Path, rel: &str) -> Option<PathBuf> {
         cur = step_ci(&cur, part).ok()??;
     }
     Some(cur)
+}
+
+/// `resolve_ci` for many lookups in a tree that does not change meanwhile: each folder is listed
+/// once (a name that is not there as written is found in the listing, the first match in folder
+/// order like `step_ci`; links are not followed).
+#[derive(Default)]
+pub struct CiCache {
+    dirs: std::cell::RefCell<std::collections::HashMap<PathBuf, Option<CiListing>>>,
+}
+
+/// A folder's entries: lower-cased name -> (path, is a link; None when its type is unreadable).
+type CiListing = std::collections::HashMap<String, (PathBuf, Option<bool>)>;
+
+impl CiCache {
+    pub fn resolve(&self, root: &Path, rel: &str) -> Option<PathBuf> {
+        let mut cur = root.to_path_buf();
+        for part in rel.split(['/', '\\']).filter(|p| !p.is_empty() && *p != ".") {
+            cur = self.step(&cur, part)?;
+        }
+        Some(cur)
+    }
+
+    fn step(&self, dir: &Path, part: &str) -> Option<PathBuf> {
+        if part == ".." {
+            return None;
+        }
+        let direct = dir.join(part);
+        match direct.symlink_metadata() {
+            Ok(m) => return (!m.file_type().is_symlink()).then_some(direct),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+        let mut dirs = self.dirs.borrow_mut();
+        let listing = dirs.entry(dir.to_path_buf()).or_insert_with(|| {
+            let mut m: CiListing = std::collections::HashMap::new();
+            // (an unreadable entry hides only itself, not the whole folder)
+            for e in std::fs::read_dir(dir).ok()?.flatten() {
+                let link = e.file_type().ok().map(|t| t.is_symlink());
+                // (a readable entry replaces an unreadable one of the same name)
+                match m.entry(e.file_name().to_string_lossy().to_ascii_lowercase()) {
+                    std::collections::hash_map::Entry::Occupied(mut o) if o.get().1.is_none() && link.is_some() => {
+                        o.insert((e.path(), link));
+                    }
+                    std::collections::hash_map::Entry::Occupied(_) => {}
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        v.insert((e.path(), link));
+                    }
+                }
+            }
+            Some(m)
+        });
+        let (p, link) = listing.as_ref()?.get(&part.to_ascii_lowercase())?;
+        (*link == Some(false)).then(|| p.clone())
+    }
 }
 
 /// Like `resolve_ci` for a folder the user gave (a media folder as source), where links are the

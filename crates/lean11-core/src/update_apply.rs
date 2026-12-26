@@ -11,6 +11,7 @@ use anyhow::{Context, Result};
 
 pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &std::path::Path, out: &std::path::Path, checkpoint: Option<&std::path::Path>) -> Result<()> {
     use crate::sxs_payload::{Hydrator, ImageStore, UpdatePackage};
+    let mut ph = crate::timing::Phase::new("payload: setup");
     let work = out.join(".work");
     let update = UpdatePackage::open(pkg, &work)?;
     let cp = checkpoint.map(|c| UpdatePackage::open(c, &work)).transpose()?;
@@ -33,7 +34,10 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
         let tmp = work.join("ssu.cab");
         update.package.extract(&e.name, &tmp)?;
         ssu_entry = Some(e.name.rsplit(['/', '\\']).next().unwrap_or(&e.name).to_string());
-        let cab = lean11_cab::Package::open(&tmp)?;
+        ph.next("payload: setup: servicing stack");
+        let mut cab = lean11_cab::Package::open(&tmp)?;
+        // (its components, manifests and the package files are read from it one by one: HL-313)
+        cab.preload()?;
         ssu = crate::sxs_payload::ssu_components(&cab)?;
         // its manifests name the files (case) like the LCU's decoded ones
         let base = crate::cbs::manifest_base(root)?;
@@ -44,6 +48,7 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
             }
         }
         ssu_cab = Some(cab);
+        ph.next("payload: setup: plan and image");
     }
     // output in image layout
     let sxs_out = out.join("Windows/WinSxS");
@@ -256,7 +261,78 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
             && projected.contains(c)
             && crate::sxs_payload::component_family(c).is_some_and(|(f, _)| fam_dirs.contains_key(&f))
     };
-    for c in &comps {
+    ph.next("payload: component loop");
+    // (HL-313: where the loop's time goes)
+    let (mut t_hydrate, mut t_complete) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+    let (mut t_project, mut t_write) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+    // (inside write: file system writes, link_to/modified_in_image comparisons, store reads)
+    let (t_fs, t_cmp, t_store) = (std::cell::Cell::new(std::time::Duration::ZERO), std::cell::Cell::new(std::time::Duration::ZERO), std::cell::Cell::new(std::time::Duration::ZERO));
+    let timed = |t: &std::cell::Cell<std::time::Duration>, t0: std::time::Instant| t.set(t.get() + t0.elapsed());
+    // the payload files are written in the background (HL-313: 50 s of the LCU loop)
+    // (LEAN11_WRITERS overrides the writer threads, for measurements)
+    let bg = crate::prefetch::BgWriter::new(std::env::var("LEAN11_WRITERS").ok().and_then(|v| v.parse().ok()).filter(|&n: &usize| n > 0).unwrap_or(4));
+    // (the writer creates the payload files' folders, which block for long while it writes; the
+    // loop notes them here, so its folder checks see the tree as if they existed already)
+    // (lower case: the image's paths are case-insensitive, the loop looks them up in lower case)
+    let made_dirs: std::cell::RefCell<std::collections::HashSet<String>> = Default::default();
+    let t_dirs = std::cell::Cell::new(std::time::Duration::ZERO);
+    let mkdir = |d: &std::path::Path| -> Result<()> {
+        let t0 = std::time::Instant::now();
+        let mut made = made_dirs.borrow_mut();
+        for a in d.ancestors().take_while(|a| a.starts_with(out) && *a != out) {
+            if !made.insert(a.to_string_lossy().to_ascii_lowercase()) {
+                break;
+            }
+        }
+        timed(&t_dirs, t0);
+        Ok(())
+    };
+    // the components the loop hydrates from the update or the checkpoint (Some(from the checkpoint)):
+    // hydrated ahead on worker threads, taken over in order (HL-313); an enable session decides per
+    // installed component with the image (staged_new) in the loop, so those with payload are hydrated
+    // ahead on speculation (a prefetch is free of side effects until adopted; NetFx3: 117 s serial)
+    let prefetch_plan: Vec<Option<bool>> = comps
+        .iter()
+        .map(|c| {
+            if h.installed(c) && !(enable_session && h.has_payload(c)) {
+                None
+            } else if h.has_payload(c) {
+                Some(false)
+            } else if from_cp(c) {
+                Some(true)
+            } else {
+                None
+            }
+        })
+        .collect();
+    // components with much payload start early (the window alone brought the largest ones in too late)
+    let heavy: Vec<usize> = (0..comps.len())
+        .filter(|&i| prefetch_plan[i].is_some_and(|cp| h.payload_bytes(&comps[i], cp) >= crate::sxs_payload::SPLIT_BYTES))
+        .collect();
+    let prefetch = crate::prefetch::Ordered::new(comps.len(), crate::prefetch::window(), crate::prefetch::budget()).with_early(heavy, 8 * crate::prefetch::window());
+    // newest projected version per family and version line (major.minor), for superseded_here: it was
+    // a scan of every projected component for every file (HL-313)
+    let version_line = |v: &str| v.split('.').take(2).collect::<Vec<_>>().join(".");
+    let mut newest_projected: std::collections::HashMap<(String, String), (u32, u32, u32, u32)> = std::collections::HashMap::new();
+    for p in &projected {
+        if let Some((f, v)) = crate::sxs_payload::component_family(p) {
+            let k = crate::sxs_payload::version_key(p);
+            let e = newest_projected.entry((f, version_line(&v))).or_insert(k);
+            if k > *e {
+                *e = k;
+            }
+        }
+    }
+    std::thread::scope(|sc| -> Result<()> {
+    if prefetch_plan.iter().any(Option::is_some) {
+        for _ in 0..crate::prefetch::threads() {
+            sc.spawn(|| {
+                prefetch.work(|i| prefetch_plan[i].map(|cp| h.prefetch(&comps[i], cp)), |p| p.as_ref().map_or(0, |p| p.bytes()))
+            });
+        }
+    }
+    let _stop = crate::prefetch::StopOnDrop(&prefetch);
+    for (ci, c) in comps.iter().enumerate() {
         if std::env::var("LEAN11_TRACE_COMP").is_ok_and(|t| c.contains(&t)) {
             log::info!("trace {c}: payload={} cp={} from_cp={} from_installed={} projected={} installed={}", h.has_payload(c), h.has_checkpoint_payload(c), from_cp(c), from_installed(c), projected.contains(c), h.installed(c));
         }
@@ -373,7 +449,7 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
                 for d in owned {
                     let d = d.trim_matches('/').to_string();
                     let parent = d.rsplit_once('/').map(|x| x.0.to_ascii_lowercase()).unwrap_or_default();
-                    let parent_ok = parent.is_empty() || made.contains(&parent) || image_path(&mut dir_cache, root, &parent, true).is_some() || out.join(&parent).is_dir();
+                    let parent_ok = parent.is_empty() || made.contains(&parent) || image_path(&mut dir_cache, root, &parent, true).is_some() || out.join(&parent).is_dir() || made_dirs.borrow().contains(&out.join(&parent).to_string_lossy().to_ascii_lowercase());
                     if parent_ok && let Some(p) = image_path(&mut dir_cache, root, &d, false) {
                         std::fs::create_dir_all(out.join(&p))?;
                         made.push(d.to_ascii_lowercase());
@@ -390,13 +466,8 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
         // (not when a newer version of its family and version line is installed with it: the staged
         // WCF 26100.1 stays compressed under the .NET rollup's 27000.396, only the winner is projected)
         let superseded_here = || {
-            let line = |v: &str| v.split('.').take(2).collect::<Vec<_>>().join(".");
             crate::sxs_payload::component_family(c).is_some_and(|(fam, ver)| {
-                projected.iter().any(|p| {
-                    crate::sxs_payload::component_family(p).is_some_and(|(f, v)| {
-                        f == fam && line(&v) == line(&ver) && crate::sxs_payload::version_key(p) > crate::sxs_payload::version_key(c)
-                    })
-                })
+                newest_projected.get(&(fam, version_line(&ver))).is_some_and(|v| *v > crate::sxs_payload::version_key(c))
             })
         };
         let staged_new = enable_session
@@ -432,8 +503,12 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
             }
             continue;
         }
-        let before = h.decompressed.borrow().len();
-        let res = if h.has_payload(c) {
+        let before = h.decompressed.lock().unwrap().len();
+        let t0 = std::time::Instant::now();
+        let ahead = if prefetch_plan[ci].is_some() { prefetch.take(ci).flatten() } else { None };
+        let res = if let Some(p) = ahead {
+            h.adopt(p)
+        } else if h.has_payload(c) {
             h.component(c)
         } else if from_cp(c) {
             h.checkpoint_component(c)
@@ -442,8 +517,9 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
         } else {
             h.ssu_files(c, ssu.remove(c).unwrap_or_default())
         };
+        t_hydrate += t0.elapsed();
         // a compressed installed base is stored plain only for an installed (projected) component
-        let pending_decomp: Vec<String> = h.decompressed.borrow_mut().drain(before..).collect();
+        let pending_decomp: Vec<String> = h.decompressed.lock().unwrap().drain(before..).collect();
         // (only bases of the component's own family: abbreviated folder names collide, and not a
         // version an installed deployment dropped)
         let pending_decomp: Vec<String> = if pending_decomp.is_empty() {
@@ -472,6 +548,7 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
                 })
                 .collect()
         };
+        let t1 = std::time::Instant::now();
         let res = res.and_then(|mut files| {
             let key = format!("{c}.manifest");
             let xml = match manifests.get(&key) {
@@ -519,7 +596,9 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
             // 26100.9818; none without it, also not in families that have backups)
             let boot_critical = xml.as_deref().is_some_and(|x| x.contains("typeName=\"BootRecovery\""));
             if let Some(xml) = xml {
+                let t0 = std::time::Instant::now();
                 n_completed += h.complete_from_manifest(c, &xml, &mut files)?;
+                t_complete += t0.elapsed();
                 if projected.contains(c) {
                     let (mut map, unknown) = crate::sxs_payload::manifest_projection(&xml)?;
                     // a driver package component projects files outside the driver store only
@@ -773,6 +852,8 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
             }
             Ok((files, proj, inf_names, boot_critical, copied, declared_dirs, own_name, prev_proj))
         });
+        t_project += t1.elapsed();
+        let t1 = std::time::Instant::now();
         match res {
             Ok((files, proj, inf_names, boot_critical, copied, declared_dirs, own_name, prev_proj)) => {
                 if std::env::var("LEAN11_TRACE_COMP").is_ok_and(|t| c.contains(&t)) {
@@ -804,7 +885,9 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
                 n_comp += 1;
                 let store_dir = proj.values().filter_map(|d| store_folder(d)).min();
                 let links = crate::sxs_payload::projection_links(&proj);
-                for f in files {
+                for mut f in files {
+                    // (shared by every path the file is written to: no copy per write)
+                    let fdata = std::sync::Arc::new(std::mem::take(&mut f.data));
                     let rel = f.name.replace('\\', "/");
                     // projection of an installed component: the file at its destination (existing
                     // directories keep their case); driver components (`_dual_`) only update files
@@ -856,7 +939,10 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
                         lean11_wim::resolve_ci(root, dest).and_then(|p| std::fs::read(p).ok()).is_some_and(|cur| &cur != prev)
                     };
                     for dest in dests {
-                        if modified_in_image(&dest) {
+                        let t0 = std::time::Instant::now();
+                        let modified = modified_in_image(&dest);
+                        timed(&t_cmp, t0);
+                        if modified {
                             projected_paths.insert(dest.to_ascii_lowercase());
                             continue;
                         }
@@ -865,16 +951,18 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
                             links_tsv.push_str(&format!("{dest}\tWindows/WinSxS/{c}/{rel}\n"));
                         }
                         let p = out.join(dest);
-                        std::fs::create_dir_all(p.parent().unwrap())?;
-                        std::fs::write(&p, &f.data)?;
+                        mkdir(p.parent().unwrap())?;
+                        { let t0 = std::time::Instant::now(); bg.write(p, fdata.clone())?; timed(&t_fs, t0); }
                         n_proj += 1;
                     }
                     let dest = sxs_out.join(c).join(&rel);
-                    std::fs::create_dir_all(dest.parent().unwrap())?;
+                    mkdir(dest.parent().unwrap())?;
                     // a hard link to an installed file keeps its stored form (e.g. DCS01-compressed);
                     // an installed (projected) component gets a new plain file instead of a link to a
                     // compressed one
+                    let t0 = std::time::Instant::now();
                     let raw = f.link.as_deref().map(|l| store.read(l)).transpose()?.flatten();
+                    timed(&t_store, t0);
                     let mut stored_dcs = false;
                     // the installed file the new one becomes a hard link of: the newest version of
                     // the family holding the same stored bytes (DISM: TerminalServices.sch of
@@ -883,7 +971,7 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
                     // (also for files with a writeableType; the stored bytes count: dssec.dat of 9818
                     // links to .1's, 9278's was still DCS-compressed; abbreviated folder names can
                     // stand for several components: s..riencehost.appxmain)
-                    let link_to = |bytes: &[u8], dc: &mut DirCache| -> Option<String> {
+                    let link_to_inner = |bytes: &[u8], dc: &mut DirCache| -> Option<String> {
                         let (fam, _) = crate::sxs_payload::component_family(c)?;
                         let mut dirs: Vec<&String> = fam_dirs.get(&fam)?.iter().filter(|d| !d.eq_ignore_ascii_case(c)).collect();
                         dirs.sort_by_key(|d| std::cmp::Reverse(crate::sxs_payload::version_key(d)));
@@ -902,6 +990,12 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
                             Some(format!("{d}/{rel}"))
                         })
                     };
+                    let link_to = |bytes: &[u8], dc: &mut DirCache| -> Option<String> {
+                        let t0 = std::time::Instant::now();
+                        let r = link_to_inner(bytes, dc);
+                        timed(&t_cmp, t0);
+                        r
+                    };
                     // (a version a newer one of its line supersedes in the same session is not
                     // projected in the end: it keeps the compressed bytes, NetFx3 mscorlib 26100.1
                     // *.nlp next to the installed 27000.370, f! 0x21, CF 0x200)
@@ -919,18 +1013,18 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
                                     links_tsv.push_str(&format!("Windows/WinSxS/{c}/r/{rel}\tWindows/WinSxS/{d}/r/{file}\n"));
                                 }
                             }
-                            std::fs::write(&dest, raw)?;
+                            { let t0 = std::time::Instant::now(); bg.write(dest.clone(), raw)?; timed(&t_fs, t0); }
                         }
                         // linked to a compressed file from an installed component: CBS decompresses
                         // the installed file in place and links it
                         Some(_) => {
                             decompressed.push(f.link.clone().unwrap());
-                            std::fs::write(&dest, &f.data)?;
-                            if let Some(t) = link_to(&f.data, &mut dir_cache) {
+                            { let t0 = std::time::Instant::now(); bg.write(dest.clone(), fdata.clone())?; timed(&t_fs, t0); }
+                            if let Some(t) = link_to(&fdata, &mut dir_cache) {
                                 links_tsv.push_str(&format!("Windows/WinSxS/{c}/{rel}\tWindows/WinSxS/{t}\n"));
                             }
                         }
-                        None => std::fs::write(&dest, &f.data)?,
+                        None => { let t0 = std::time::Instant::now(); bg.write(dest.clone(), fdata.clone())?; timed(&t_fs, t0); }
                     }
                     // f! flags: a linked file inherits the old entry's flags without 0x40/0x20, else
                     // 0x1 (| 0x200 for a full-file entry); | 0x100 with an r\ delta, | 0x20 when stored DCS01
@@ -961,13 +1055,13 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
                         let shown: String = leaf.to_ascii_lowercase().chars().filter(|ch| !matches!(ch, '{' | '}' | '@')).collect();
                         let name = format!("{c}_{shown}_{:08x}", crate::cbs::lblob_hash(leaf) as u32);
                         let p = sxs_out.join("Backup").join(name);
-                        std::fs::create_dir_all(p.parent().unwrap())?;
-                        std::fs::write(&p, &f.data)?;
+                        mkdir(p.parent().unwrap())?;
+                        { let t0 = std::time::Instant::now(); bg.write(p, fdata.clone())?; timed(&t_fs, t0); }
                     }
                     if let Some(r) = &f.reverse {
                         let rd = sxs_out.join(c).join("r").join(&rel);
-                        std::fs::create_dir_all(rd.parent().unwrap())?;
-                        std::fs::write(rd, r)?;
+                        mkdir(rd.parent().unwrap())?;
+                        { let t0 = std::time::Instant::now(); bg.write(rd, r.clone())?; timed(&t_fs, t0); }
                         n_rev += 1;
                     }
                 }
@@ -979,10 +1073,20 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
                 }
             }
         }
+        t_write += t1.elapsed();
     }
+    // (every payload file is on disk before the steps after the loop read the tree)
+    let t0 = std::time::Instant::now();
+    bg.finish()?;
+    timed(&t_fs, t0);
+    Ok(())
+    })?;
     let mut unknown: Vec<_> = unknown_dest.into_iter().collect();
     unknown.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     log::info!("{n_proj} projected files ({n_unprojected} components stay unprojected like their previous version); destinations not mapped: {unknown:?}");
+    log::debug!(target: "lean11_timing", "component loop: hydrate (waiting for the prefetch) {:.1} s, complete from manifest {:.1} s, project {:.1} s, write {:.1} s (files {:.1} s, folders {:.1} s, compare {:.1} s, store {:.1} s)", t_hydrate.as_secs_f64(), t_complete.as_secs_f64(), t_project.saturating_sub(t_complete).as_secs_f64(), t_write.as_secs_f64(), t_fs.get().as_secs_f64(), t_dirs.get().as_secs_f64(), t_cmp.get().as_secs_f64(), t_store.get().as_secs_f64());
+    log::debug!(target: "lean11_timing", "component loop prefetch: {}", prefetch.report(|i| comps[i].split('_').nth(1).unwrap_or(&comps[i]).to_string()));
+    ph.next("payload: replaced packages");
     // components the update removes: every owner package is replaced by a new version that no longer
     // references them -> their projection goes (files no updated component projects now, driver
     // store folder)
@@ -1287,6 +1391,7 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
         }
     }
     log::info!("{n_removed} components removed with their replaced packages ({n_res} resource files), {n_demoted} staged ones lose their projection, {n_staged_base} unchanged ones of staged packages too");
+    ph.next("payload: owners");
     // a file another updated component projects now stays
     // (a folder stays when the update writes into it)
     let projected_dirs: std::collections::HashSet<String> =
@@ -1328,8 +1433,11 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
     // every compressed file of the installed version is stored plain (f! loses 0x20; smartcardplugins
     // 8115 msclmd.dll, powershell.common PSDiagnostics.psm1)
     if let Some(bco) = &base_co {
-        for c in &really {
-            let Some((fam, ver)) = crate::sxs_payload::component_family(c) else { continue };
+        // (the previous version of each component, found in parallel: it decodes base manifests;
+        // taken in the set's order: HL-313)
+        let really_list: Vec<&String> = really.iter().collect();
+        let olds: Vec<Option<&String>> = crate::prefetch::par_map(&really_list, |&c| {
+            let (fam, ver) = crate::sxs_payload::component_family(c)?;
             // (the previous version of the same major.minor line when there is one: mscorlib 4.0
             // does not touch the CLR 2 line 10.0)
             let line = |v: &str| v.split('.').take(2).collect::<Vec<_>>().join(".");
@@ -1356,7 +1464,9 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
                 !matches!((&new_name, &old_name), (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b))
             };
             let pool = if same.is_empty() { others } else { same };
-            let Some(old) = pool.into_iter().filter(|d| eligible(d)).max_by_key(|d| crate::sxs_payload::version_key(d)) else { continue };
+            pool.into_iter().filter(|d| eligible(d)).max_by_key(|d| crate::sxs_payload::version_key(d))
+        });
+        for old in olds.into_iter().flatten() {
             let op = format!("DerivedData\\Components\\{old}");
             if !bco.get(&op, "CF")?.and_then(|d| d.as_dword()).is_some_and(|v| v & 0x200 != 0) {
                 continue;
@@ -1384,7 +1494,9 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
             std::fs::write(dest, lean11_cab::sxs::plain(&raw)?)?;
         }
     }
+    ph.next("payload: owners: update metadata");
     let store_files = write_update_metadata(root, out, plan, &comps, &unprojected, &update, ssu_cab.as_ref(), proj_deleted)?;
+    ph.next("payload: owners: packages");
     // deployments a package update names itself (`<update><component>` of the planned packages)
     let mut owned: std::collections::HashSet<(String, String, String, String)> = std::collections::HashSet::new();
     let meta_mums: std::collections::HashMap<String, std::path::PathBuf> = std::fs::read_dir(out.join(".work/meta"))
@@ -1556,6 +1668,7 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
         }
     }
     log::info!("{} owner packages", owner_pkgs.len());
+    ph.next("payload: COMPONENTS hive");
     // updates of image packages the session turns on (`package.update`, lower case)
     let turned_on: std::collections::HashSet<String> = std::fs::read_to_string(plan.join(TURNED_ON))
         .unwrap_or_default()
@@ -1564,6 +1677,7 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
         .collect();
     let hive_report = write_components_hive(root, out, &comps, &deployments, &comp_files, &manifests, &ssu_manifests, &h, &backup_comps, &backup_losers, &owned, &decompressed, &really, &owner_pkgs, &gone, &turned_on, enable_session.then_some(&base_installed))?;
     log::info!("COMPONENTS: {hive_report}");
+    ph.next("payload: SOFTWARE hive");
     // a component uninstalled without successor loses its settings manifest (DISM 24H2: x86
     // microsoft.grouppolicy.interop 26100.1 -> (null), its amd64 sibling moves to 26100.9818)
     {
@@ -1614,16 +1728,32 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
     });
     let sw_report = write_software_hive(root, out, &manifests, &ssu_manifests, &owner_pkgs, &gone, &lcu_name, cp_name.as_deref(), ssu_name.as_deref(), express_cab.as_deref(), update.is_raw(), enable_session)?;
     log::info!("SOFTWARE: {sw_report}");
+    ph.next("payload: registry, settings, counters, firewall");
+    // (the writers below read the same base manifests: each is decoded once)
+    let old_cache: std::sync::Mutex<std::collections::HashMap<String, Option<std::sync::Arc<String>>>> = Default::default();
     let old_xml = |c: &str| -> Option<String> {
-        let raw = std::fs::read(man_dir.as_ref()?.join(format!("{c}.manifest"))).ok()?;
-        crate::cbs::decode_manifest(&man_base, &raw).ok()
+        // (keyed by the name as given: the file is read with that spelling, and on a case-sensitive
+        // file system another spelling may not exist, so its None must not shadow this one)
+        let key = c.to_string();
+        if let Some(x) = old_cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            return x.as_deref().cloned();
+        }
+        let x = (|| {
+            let raw = std::fs::read(man_dir.as_ref()?.join(format!("{c}.manifest"))).ok()?;
+            crate::cbs::decode_manifest(&man_base, &raw).ok().map(std::sync::Arc::new)
+        })();
+        old_cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, x.clone());
+        x.as_deref().cloned()
     };
     let (csi_pos, csi_names) = csi_family_positions(root, plan, &meta_mums, &manifests, &ssu_manifests, &old_xml)?;
+    ph.next("payload: advanced installer queue");
     let aiq = advanced_installer_queue(root, out, &manifests, &ssu_manifests, &old_xml, &csi_pos)?;
     let n_hosts = query_installer_hosts(out, &ssu_manifests, &aiq)?;
     log::info!("versioned index: {n_hosts} advanced installer hosts queried");
+    ph.next("payload: registry values");
     let (reg_report, reg_removed, reg_declared) = write_manifest_registry(root, out, &manifests, &ssu_manifests, &old_xml, &csi_pos, &aiq)?;
     log::info!("registry: {reg_report}");
+    ph.next("payload: settings, counters, firewall");
     let set_report = write_setting_defaults(root, out, &manifests, &ssu_manifests, &old_xml)?;
     log::info!("settings: {set_report}");
     let trustee_report = write_trustee_capabilities(root, out, &manifests, &ssu_manifests)?;
@@ -1639,6 +1769,7 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
     log::info!("firewall rules: {fw_report}");
     let http_report = write_http_urlacls(root, out, &manifests, &ssu_manifests, &old_xml)?;
     log::info!("HTTP URL ACLs: {http_report}");
+    ph.next("payload: driver database");
     // (the generic commands DISM leaves to the first boot, NetFx3: their effect, no pending.xml)
     if enable_session {
         let gc_report = crate::netfx_gc::write_generic_command_effects(root, out, &comps)?;
@@ -1685,8 +1816,10 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
             driver_names.insert(key, (prod.map(|p| p.to_ascii_lowercase()), spelled));
         }
     }
+    ph.next("payload: driver database (write)");
     let drv_report = write_driver_database(root, out, &driver_names)?;
     log::info!("driver database: {drv_report}");
+    ph.next("payload: drivers, tasks, appx, wmi, mirrors");
     // driver updates in the order CBS queues them: the packages depth-first (owner_pkgs order),
     // each .mum's updates and <driver> entries in document order
     // (only the driver versions that are installed: the checkpoint's 26100.1150 driver updates the
@@ -1733,12 +1866,14 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
     }
     let cfg_report = write_driver_config(root, out, &driver_order, &reg_removed, &reg_declared)?;
     log::info!("driver config: {cfg_report}");
+    ph.next("payload: tasks, events, gac");
     let task_report = write_tasks(root, out, &manifests, &ssu_manifests, &old_xml)?;
     log::info!("tasks: {task_report}");
     let ev_report = write_events(root, out, &manifests, &ssu_manifests, &old_xml)?;
     log::info!("events: {ev_report}");
     let gac_report = write_gac(root, out, &manifests, &ssu_manifests, &old_xml, &csi_pos, &unprojected, &gac_gone, enable_session)?;
     log::info!("gac: {gac_report}");
+    ph.next("payload: appx .. time zones");
     let appx_report = write_appx_updated(root, out)?;
     log::info!("appx: {appx_report}");
     let print_report = write_print_packages(root, out)?;
@@ -1749,6 +1884,7 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
     log::info!("migration.xml: {mig_report}");
     let tz_report = write_timezones(root, out)?;
     log::info!("time zones: {tz_report}");
+    ph.next("payload: wmi, mirrors");
     let mof_report = write_autorecover_mofs(root, out, &manifests, &ssu_manifests, &old_xml, &aiq)?;
     log::info!("wmi: {mof_report}");
     let ie_report = write_ie_optional(root, out)?;
@@ -1757,6 +1893,7 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
     log::info!("secure boot: {sb_report}");
     let mirror_report = write_mirror_copies(root, out)?;
     log::info!("mirrors: {mirror_report}");
+    ph.next("payload: smi, sysprep, deletions");
     // (an enable session also installs components without payload: NetFx-mscorsvw's schema)
     let smi_installed: std::collections::HashSet<String> = if enable_session {
         component_changes(root, out)?.0.into_iter().map(|c| c.to_ascii_lowercase()).collect()
@@ -1785,13 +1922,17 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
             Default::default()
         }
     };
+    // (old_xml is not used below: free the decoded base manifests)
+    old_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
     let sysprep_report = write_sysprep_actions(root, out, &comps, &projected, &manifests, &ssu_manifests, &csi_pos, &ssu_pos)?;
     log::info!("sysprep: {sysprep_report}");
     let emptied_report = write_emptied_dirs(root, out)?;
     log::info!("deletions: {emptied_report}");
+    ph.next("payload: filemaps, sessions");
     let fm_really: std::collections::HashSet<String> = really.union(&fm_dir_only).cloned().collect();
     let fm_report = write_filemaps(root, out, &fm_changes, &fm_really, &fm_no_payload, &csi_pos, &csi_names, enable_session)?;
     log::info!("filemaps: {fm_report}");
+    ph.next("payload: sessions");
     let dtc_report = write_dtc_install_log(root, out)?;
     log::info!("dtc: {dtc_report}");
     let shortcut_report = write_shortcut_names(root, out, &comps, &really, &manifests)?;
@@ -1802,6 +1943,7 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
         write_sessions(root, out, plan, &meta_mums, &owner_pkgs, ssu_cab.as_ref())?
     };
     log::info!("sessions: {ses_report}");
+    ph.next("payload: file and key security");
     // (the provenance first: the file security plan reads it)
     std::fs::write(out.join("PROVENANCE.tsv"), &prov)?;
     // (optional: without a plan the new entries inherit from their folders)
@@ -1816,18 +1958,21 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
     {
         let mut with_keys: Vec<(String, String)> = Vec::new();
         let mut previous: Vec<(String, String)> = Vec::new();
-        for c in &comps {
+        // (read and decoded in parallel, taken in order: HL-313)
+        type Keyed = Result<Option<((String, String), Option<(String, String)>)>>;
+        let keyed: Vec<Keyed> = crate::prefetch::par_map(&comps, |c| -> Keyed {
             let key = format!("{c}.manifest");
             let (name, xml) = match manifests.get(&key.to_ascii_lowercase()) {
                 Some(p) => (p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(key.clone()), std::fs::read_to_string(p)?),
                 None => match ssu_manifests.get(&key) {
                     Some(x) => (key.clone(), x.clone()),
-                    None => continue,
+                    None => return Ok(None),
                 },
             };
             if !xml.contains("<registryKey") {
-                continue;
+                return Ok(None);
             }
+            let mut prev = None;
             // the previous version's manifest (its SDDLs decide whether an existing key changes)
             if xml.contains("securityDescriptorDefinition")
                 && let Some((fam, _)) = crate::sxs_payload::component_family(c)
@@ -1839,23 +1984,52 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
                     && let Some(raw) = man_dir.as_ref().and_then(|d| std::fs::read(d.join(format!("{old}.manifest"))).ok())
                     && let Ok(oxml) = crate::cbs::decode_manifest(&man_base, &raw)
                 {
-                    previous.push((name.clone(), oxml));
+                    prev = Some((name.clone(), oxml));
                 }
             }
-            with_keys.push((name, xml));
+            Ok(Some(((name, xml), prev)))
+        });
+        for k in keyed {
+            if let Some((wk, prev)) = k? {
+                previous.extend(prev);
+                with_keys.push(wk);
+            }
         }
-        let mut parts = Vec::new();
-        for h in ["SOFTWARE", "SYSTEM", "COMPONENTS"] {
+        // (the three hives are independent: in parallel, reported in this order, HL-313)
+        // (committed only up to the first failing hive, as the serial loop did)
+        let one = |h: &str| -> Result<Option<(lean11_hive::Hive, String)>> {
             let dst = out.join("Windows/System32/config").join(h);
-            let Some(src) = lean11_wim::resolve_ci(root, &format!("Windows/System32/config/{h}")) else { continue };
+            let Some(src) = lean11_wim::resolve_ci(root, &format!("Windows/System32/config/{h}")) else { return Ok(None) };
             if !dst.is_file() {
-                continue;
+                return Ok(None);
             }
             let base = lean11_hive::Hive::open(&src, false)?;
             let mut hive = lean11_hive::Hive::open(&dst, true)?;
             let st = crate::regsd::apply_key_security(h, &base, &mut hive, &with_keys, &previous).with_context(|| format!("key security of {h}"))?;
-            hive.commit()?;
-            parts.push(format!("{h} {}", st.set));
+            Ok(Some((hive, format!("{h} {}", st.set))))
+        };
+        let mut done = Vec::new();
+        let mut failed = None;
+        for r in crate::prefetch::par_map(&["SOFTWARE", "SYSTEM", "COMPONENTS"], |h| one(h)) {
+            match r {
+                Ok(x) => done.extend(x),
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
+        }
+        let parts: Vec<String> = done.iter().map(|(_, p)| p.clone()).collect();
+        // (the error of the key security goes first; the hives before it are committed one after the
+        // other, stopping at the first that fails, as the serial loop did)
+        if let Some(e) = failed {
+            for (mut h, _) in done {
+                h.commit()?;
+            }
+            return Err(e);
+        }
+        for (h, _) in &mut done {
+            h.commit()?;
         }
         log::info!("key security: {} keys set ({} manifests with keys, {} previous versions)", parts.join(", "), with_keys.len(), previous.len());
     }
@@ -1866,12 +2040,32 @@ pub fn update_payload_cmd(root: &std::path::Path, pkg: &std::path::Path, plan: &
         }
     }
     std::fs::write(out.join("LINKS.tsv"), &links_tsv)?;
-    let _ = std::fs::remove_dir_all(&work);
+    remove_tree_parallel(&work);
     log::info!("{n_comp} components, {n_files} files ({n_completed} from installed versions), {n_rev} reverse deltas, {failed} components failed, {n_skipped} already installed; {store_files}");
     if failed != 0 {
         anyhow::bail!("{failed} components failed");
     }
     Ok(())
+}
+
+/// Removes a folder (best effort), its top-level entries on several threads: the update's work
+/// folder holds gigabytes of expanded payload.
+fn remove_tree_parallel(dir: &std::path::Path) {
+    let entries: Vec<std::path::PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..entries.len().min(crate::prefetch::threads()) {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(p) = entries.get(i) else { break };
+                    let is_dir = p.symlink_metadata().is_ok_and(|m| m.is_dir());
+                    let _ = if is_dir { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) };
+                }
+            });
+        }
+    });
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// UTC time in the session record format `yyyy/mm/dd/hh:mm:ss` (`secs` after the Unix epoch).
@@ -3043,7 +3237,7 @@ pub fn write_manifest_registry(
     out: &std::path::Path,
     manifests: &std::collections::HashMap<String, std::path::PathBuf>,
     ssu_manifests: &std::collections::HashMap<String, String>,
-    old_xml: &dyn Fn(&str) -> Option<String>,
+    old_xml: &(dyn Fn(&str) -> Option<String> + Sync),
     csi_pos: &std::collections::HashMap<u64, usize>,
     aiq: &AiQueueOrder,
 ) -> Result<(String, Vec<RemovedReg>, Vec<DeclaredReg>)> {
@@ -3140,12 +3334,19 @@ pub fn write_manifest_registry(
     }
     // (the new driver packages' own registry, for DeclaredReg)
     let mut driver_writes: Vec<crate::sxs_payload::RegistryKeyWrite> = Vec::new();
-    for c in new_list {
-        if let Some(x) = new_xml(c) {
-            if x.contains("dualModeDriver") {
-                driver_writes.extend(crate::sxs_payload::manifest_registry_with(&x, true)?);
-            }
-            let mut ws = crate::sxs_payload::manifest_registry(&x)?;
+    // (the manifests are read and parsed in parallel, consumed in order: HL-313)
+    type ParsedReg = Result<(Vec<crate::sxs_payload::RegistryKeyWrite>, Vec<crate::sxs_payload::RegistryKeyWrite>, Vec<(String, String, bool)>, usize)>;
+    let parsed_new: Vec<Option<ParsedReg>> = crate::prefetch::par_map(&new_list, |c| {
+        let x = new_xml(c)?;
+        Some((|| {
+            let dw = if x.contains("dualModeDriver") { crate::sxs_payload::manifest_registry_with(&x, true)? } else { Vec::new() };
+            Ok((dw, crate::sxs_payload::manifest_registry(&x)?, crate::sxs_payload::svchost_groups(&x)?, csi_position(csi_pos, &x)))
+        })())
+    });
+    for (c, parsed) in new_list.into_iter().zip(parsed_new) {
+        if let Some(parsed) = parsed {
+            let (dw, mut ws, groups, pos) = parsed?;
+            driver_writes.extend(dw);
             // a lower version line of a family whose higher version stays installed does not take
             // over the service the higher one declares (NetFx3: netfx-wcf-tcpportsharing 3.0 next
             // to 4.0, DISM keeps NetTcpPortSharing's v4.0.30319 ImagePath and gives the Winners
@@ -3156,8 +3357,8 @@ pub fn write_manifest_registry(
             write_fam.extend(std::iter::repeat_n(family_of(c), ws.len()));
             writes.extend(ws);
             let p = svc_path(c);
-            let at = (aiq.position(crate::aiqueue::SVCHOST, c), csi_position(csi_pos, &x));
-            for (g, s, f) in crate::sxs_payload::svchost_groups(&x)? {
+            let at = (aiq.position(crate::aiqueue::SVCHOST, c), pos);
+            for (g, s, f) in groups {
                 svc_add.push((p.clone(), g, s, f));
                 svc_at.push(at);
                 svc_add_fam.push(family_of(c));
@@ -3170,13 +3371,15 @@ pub fn write_manifest_registry(
         Some(n) => base_co.children(n).into_iter().map(|(k, _)| (k.to_ascii_lowercase(), k)).collect(),
         None => Default::default(),
     };
-    for l in &before {
-        if after.contains_key(l) {
-            continue;
-        }
-        let c = base_names.get(l).cloned().unwrap_or_else(|| l.clone());
-        if let Some(x) = old_xml(&c).or_else(|| new_xml(&c)) {
-            let ws = crate::sxs_payload::manifest_registry(&x)?;
+    // (HashSet order as before; parsed in parallel, consumed in that order)
+    let gone_list: Vec<String> = before.iter().filter(|l| !after.contains_key(*l)).map(|l| base_names.get(l).cloned().unwrap_or_else(|| l.clone())).collect();
+    let parsed_gone: Vec<Option<Result<(Vec<crate::sxs_payload::RegistryKeyWrite>, Vec<(String, String, bool)>)>>> = crate::prefetch::par_map(&gone_list, |c| {
+        let x = old_xml(c).or_else(|| new_xml(c))?;
+        Some((|| Ok((crate::sxs_payload::manifest_registry(&x)?, crate::sxs_payload::svchost_groups(&x)?)))())
+    });
+    for (c, parsed) in gone_list.into_iter().zip(parsed_gone) {
+        if let Some(parsed) = parsed {
+            let (ws, groups) = parsed?;
             let fam = family_of(&c);
             // (a value one manifest declares twice, differently, e.g. under two spellings of the key:
             // the image holds the last declaration and a new version declaring any of them leaves it
@@ -3223,7 +3426,7 @@ pub fn write_manifest_registry(
             }
             removes.extend(ws);
             let p = svc_path(&c);
-            for (g, s, f) in crate::sxs_payload::svchost_groups(&x)? {
+            for (g, s, f) in groups {
                 svc_del.push((p.clone(), g, s, f));
                 svc_del_fam.push(fam.clone());
             }
@@ -4069,20 +4272,30 @@ pub fn csi_identity(xml: &str) -> Option<crate::csi::Identity> {
     Some(crate::csi::Identity::from_pairs(pairs.iter().map(String::as_str)))
 }
 
-/// `<dependency><dependentAssembly><assemblyIdentity>` children of a manifest, in document order
-/// (no filter by dependency type: CCompositionalClosure::Drain follows all of them).
-pub fn csi_dependencies(xml: &str) -> Vec<crate::csi::Identity> {
-    let Ok(doc) = roxmltree::Document::parse(xml) else { return Vec::new() };
+/// `(csi_identity(xml), csi_dependencies(xml))` from one parse.
+pub fn csi_identity_and_dependencies(xml: &str) -> (Option<crate::csi::Identity>, Vec<crate::csi::Identity>) {
+    let Ok(doc) = roxmltree::Document::parse(xml) else { return (None, Vec::new()) };
+    let ident = |aid: roxmltree::Node| {
+        let pairs: Vec<String> = aid.attributes().map(|a| format!("{}={}", a.name(), a.value())).collect();
+        crate::csi::Identity::from_pairs(pairs.iter().map(String::as_str))
+    };
+    let id = doc.root_element().children().find(|c| c.is_element() && c.tag_name().name() == "assemblyIdentity").map(ident);
     let mut v = Vec::new();
     for d in doc.root_element().children().filter(|c| c.is_element() && c.tag_name().name() == "dependency") {
         for da in d.children().filter(|c| c.is_element() && c.tag_name().name() == "dependentAssembly") {
             if let Some(aid) = da.children().find(|c| c.is_element() && c.tag_name().name() == "assemblyIdentity") {
-                let pairs: Vec<String> = aid.attributes().map(|a| format!("{}={}", a.name(), a.value())).collect();
-                v.push(crate::csi::Identity::from_pairs(pairs.iter().map(String::as_str)));
+                v.push(ident(aid));
             }
         }
     }
-    v
+    (id, v)
+}
+
+/// `<dependency><dependentAssembly><assemblyIdentity>` children of a manifest, in document order
+/// (no filter by dependency type: CCompositionalClosure::Drain follows all of them).
+pub fn csi_dependencies(xml: &str) -> Vec<crate::csi::Identity> {
+    // (one traversal for both: the closure and this function cannot drift apart)
+    csi_identity_and_dependencies(xml).1
 }
 
 /// WinSxS key of an identity without its hash (`arch_shortname_token_version_culture`), lower case:
@@ -4186,7 +4399,7 @@ pub fn csi_family_positions(
     meta_mums: &std::collections::HashMap<String, std::path::PathBuf>,
     manifests: &std::collections::HashMap<String, std::path::PathBuf>,
     ssu_manifests: &std::collections::HashMap<String, String>,
-    old_xml: &dyn Fn(&str) -> Option<String>,
+    old_xml: &(dyn Fn(&str) -> Option<String> + Sync),
 ) -> Result<(std::collections::HashMap<u64, usize>, std::collections::HashMap<String, String>)> {
     use crate::csi::{self, OpKind};
     use std::collections::HashMap;
@@ -4198,15 +4411,26 @@ pub fn csi_family_positions(
     // is in both; uninstall lines take the image's components, install lines the update's)
     type Tlc = HashMap<(String, String), Vec<csi::Identity>>;
     let (mut old_tlc, mut new_tlc): (Tlc, Tlc) = (HashMap::new(), HashMap::new());
-    let add = |key: String, text: &str, dst: &mut HashMap<String, csi::PkgNode>, tlc: &mut Tlc| -> Result<()> {
+    // one package manifest: its key (`stem`, or for the update's metadata its own identity), node
+    // and top-level components per update (pure: parsed in parallel, inserted in order, HL-313)
+    type Mum = (String, std::result::Result<csi::PkgNode, String>, Vec<((String, String), csi::Identity)>);
+    let parse_mum = |stem: &str, text: &str, own_identity: bool| -> Mum {
         let text = text.trim_start_matches('\u{feff}');
-        let node = match csi::parse_pkg_mum(text) {
-            Ok((_, n)) => n,
-            Err(e) => {
-                log::warn!("{key}.mum: {e:#}");
-                return Ok(());
-            }
+        let parsed = csi::parse_pkg_mum(text);
+        // (the package's own identity: an express CAB names its .mum files in lower case, update.mum
+        // references them as Package_7_for_KB5137006~...)
+        let key = if !own_identity {
+            stem.to_string()
+        } else if stem.eq_ignore_ascii_case("update") {
+            "update".to_string()
+        } else {
+            parsed.as_ref().map(|(id, _)| id.clone()).unwrap_or_else(|_| stem.to_string())
         };
+        let node = match parsed {
+            Ok((_, n)) => n,
+            Err(e) => return (key, Err(format!("{e:#}")), Vec::new()),
+        };
+        let mut tlc = Vec::new();
         if let Ok(doc) = roxmltree::Document::parse(text)
             && let Some(pk) = doc.root_element().children().find(|c| c.is_element() && c.tag_name().name() == "package")
         {
@@ -4214,36 +4438,50 @@ pub fn csi_family_positions(
                 for c in u.children().filter(|c| c.is_element() && matches!(c.tag_name().name(), "component" | "driver")) {
                     if let Some(aid) = c.children().find(|x| x.is_element() && x.tag_name().name() == "assemblyIdentity") {
                         let pairs: Vec<String> = aid.attributes().map(|a| format!("{}={}", a.name(), a.value())).collect();
-                        tlc.entry((key.clone(), u.attribute("name").unwrap_or_default().to_string()))
-                            .or_default()
-                            .push(csi::Identity::from_pairs(pairs.iter().map(String::as_str)));
+                        tlc.push(((key.clone(), u.attribute("name").unwrap_or_default().to_string()), csi::Identity::from_pairs(pairs.iter().map(String::as_str))));
                     }
                 }
             }
         }
-        dst.insert(key, node);
-        Ok(())
+        (key, Ok(node), tlc)
+    };
+    let add = |m: Mum, dst: &mut HashMap<String, csi::PkgNode>, tlc: &mut Tlc| {
+        let (key, node, entries) = m;
+        match node {
+            Ok(node) => {
+                for (k, id) in entries {
+                    tlc.entry(k).or_default().push(id);
+                }
+                dst.insert(key, node);
+            }
+            Err(e) => log::warn!("{key}.mum: {e}"),
+        }
+    };
+    let read_all = |files: Vec<(String, std::path::PathBuf)>, own_identity: bool| -> Result<Vec<Mum>> {
+        crate::prefetch::par_map(&files, |(stem, p)| -> Result<Mum> { Ok(parse_mum(stem, &std::fs::read_to_string(p)?, own_identity)) }).into_iter().collect()
     };
     if let Some(dir) = lean11_wim::resolve_ci(root, "Windows/servicing/Packages") {
+        let mut files = Vec::new();
         for e in std::fs::read_dir(dir)?.flatten() {
             let n = e.file_name().to_string_lossy().into_owned();
             if let Some(stem) = n.strip_suffix(".mum") {
-                add(stem.to_string(), &std::fs::read_to_string(e.path())?, &mut old, &mut old_tlc)?;
+                files.push((stem.to_string(), e.path()));
             }
         }
+        for m in read_all(files, false)? {
+            add(m, &mut old, &mut old_tlc);
+        }
     }
-    for p in meta_mums.values() {
-        let n = p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-        let Some(stem) = n.strip_suffix(".mum") else { continue };
-        let text = std::fs::read_to_string(p)?;
-        // (the package's own identity: an express CAB names its .mum files in lower case, update.mum
-        // references them as Package_7_for_KB5137006~...)
-        let key = if stem.eq_ignore_ascii_case("update") {
-            "update".to_string()
-        } else {
-            csi::parse_pkg_mum(text.trim_start_matches('\u{feff}')).map(|(id, _)| id).unwrap_or_else(|_| stem.to_string())
-        };
-        add(key, &text, &mut new, &mut new_tlc)?;
+    {
+        let mut files = Vec::new();
+        for p in meta_mums.values() {
+            let n = p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+            let Some(stem) = n.strip_suffix(".mum") else { continue };
+            files.push((stem.to_string(), p.clone()));
+        }
+        for m in read_all(files, true)? {
+            add(m, &mut new, &mut new_tlc);
+        }
     }
     anyhow::ensure!(new.contains_key("update"), "update metadata without update.mum");
     // a combined session (checkpoint staged with the update): CBS runs the checkpoint's root first,
@@ -4327,8 +4565,24 @@ pub fn csi_family_positions(
     for v in idx.values_mut() {
         v.sort();
     }
-    let xml_cache: std::cell::RefCell<HashMap<(u8, String), Option<std::rc::Rc<String>>>> = Default::default();
-    let xml_of = |src: u8, stem: &str| -> Option<std::rc::Rc<String>> {
+    // (each manifest parsed once: its identity and dependencies)
+    type Parsed = (Option<csi::Identity>, Vec<csi::Identity>);
+    let xml_cache: std::cell::RefCell<HashMap<(u8, String), Option<std::rc::Rc<Parsed>>>> = Default::default();
+    // (the update's and the servicing stack's manifests are parsed ahead in parallel; the image's
+    // only when reached: HL-313)
+    {
+        let ahead: Vec<(u8, &String)> = manifests.keys().map(|k| (1u8, k)).chain(ssu_manifests.keys().map(|k| (2u8, k))).filter(|(_, k)| k.ends_with(".manifest")).collect();
+        let parsed = crate::prefetch::par_map(&ahead, |(src, file)| {
+            let x = if *src == 1 { manifests.get(*file).and_then(|p| std::fs::read_to_string(p).ok()) } else { ssu_manifests.get(*file).cloned() };
+            x.map(|x| csi_identity_and_dependencies(&x))
+        });
+        let mut cache = xml_cache.borrow_mut();
+        for ((src, file), p) in ahead.into_iter().zip(parsed) {
+            let stem = file.strip_suffix(".manifest").unwrap_or(file);
+            cache.insert((src, stem.to_string()), p.map(std::rc::Rc::new));
+        }
+    }
+    let xml_of = |src: u8, stem: &str| -> Option<std::rc::Rc<Parsed>> {
         let k = (src, stem.to_string());
         if let Some(x) = xml_cache.borrow().get(&k) {
             return x.clone();
@@ -4339,7 +4593,7 @@ pub fn csi_family_positions(
             1 => manifests.get(&file).and_then(|p| std::fs::read_to_string(p).ok()),
             _ => ssu_manifests.get(&file).cloned(),
         }
-        .map(std::rc::Rc::new);
+        .map(|x| std::rc::Rc::new(csi_identity_and_dependencies(&x)));
         xml_cache.borrow_mut().insert(k, x.clone());
         x
     };
@@ -4353,29 +4607,24 @@ pub fn csi_family_positions(
                 return Some(of[0].clone());
             }
             for c in of {
-                if xml_of(c.0, &c.1).and_then(|x| csi_identity(&x)).is_some_and(|i| i.name.eq_ignore_ascii_case(&id.name)) {
+                if xml_of(c.0, &c.1).and_then(|x| x.0.clone()).is_some_and(|i| i.name.eq_ignore_ascii_case(&id.name)) {
                     return Some(c.clone());
                 }
             }
         }
         None
     };
-    let dep_cache: std::cell::RefCell<HashMap<(u8, String), std::rc::Rc<Vec<csi::Identity>>>> = Default::default();
+    // (xml_cache already holds the parsed dependencies per manifest)
     let deps = |id: &csi::Identity, kind: OpKind| -> Option<Vec<csi::Identity>> {
         let m = resolve(id, kind)?;
-        if let Some(d) = dep_cache.borrow().get(&m) {
-            return Some(d.as_ref().clone());
-        }
-        let d = std::rc::Rc::new(xml_of(m.0, &m.1).map(|x| csi_dependencies(&x)).unwrap_or_default());
-        dep_cache.borrow_mut().insert(m, d.clone());
-        Some(d.as_ref().clone())
+        Some(xml_of(m.0, &m.1).map(|x| x.1.clone()).unwrap_or_default())
     };
     // closure roots: the full identity of the op's manifest
     let mut unresolved = 0usize;
     let roots: Vec<(OpKind, csi::Identity)> = ops
         .into_iter()
         .map(|(k, id)| {
-            let full = resolve(&id, k).and_then(|m| xml_of(m.0, &m.1)).and_then(|x| csi_identity(&x));
+            let full = resolve(&id, k).and_then(|m| xml_of(m.0, &m.1)).and_then(|x| x.0.clone());
             if full.is_none() {
                 unresolved += 1;
             }
@@ -4652,7 +4901,7 @@ pub fn write_gac(
     out: &std::path::Path,
     manifests: &std::collections::HashMap<String, std::path::PathBuf>,
     ssu_manifests: &std::collections::HashMap<String, String>,
-    old_xml: &dyn Fn(&str) -> Option<String>,
+    old_xml: &(dyn Fn(&str) -> Option<String> + Sync),
     csi_pos: &std::collections::HashMap<u64, usize>,
     unprojected: &std::collections::HashSet<String>,
     gac_gone: &std::collections::HashSet<String>,
@@ -5047,7 +5296,7 @@ pub fn write_events(
     out: &std::path::Path,
     manifests: &std::collections::HashMap<String, std::path::PathBuf>,
     ssu_manifests: &std::collections::HashMap<String, String>,
-    old_xml: &dyn Fn(&str) -> Option<String>,
+    old_xml: &(dyn Fn(&str) -> Option<String> + Sync),
 ) -> Result<String> {
     use lean11_hive::RegData;
     const WE: &str = "Microsoft\\Windows\\CurrentVersion\\WINEVT";
@@ -5187,7 +5436,7 @@ pub fn write_tasks(
     out: &std::path::Path,
     manifests: &std::collections::HashMap<String, std::path::PathBuf>,
     ssu_manifests: &std::collections::HashMap<String, String>,
-    old_xml: &dyn Fn(&str) -> Option<String>,
+    old_xml: &(dyn Fn(&str) -> Option<String> + Sync),
 ) -> Result<String> {
     use lean11_hive::RegData;
     use sha2::Digest;
@@ -5363,7 +5612,7 @@ pub fn write_setting_defaults(
     out: &std::path::Path,
     manifests: &std::collections::HashMap<String, std::path::PathBuf>,
     ssu_manifests: &std::collections::HashMap<String, String>,
-    old_xml: &dyn Fn(&str) -> Option<String>,
+    old_xml: &(dyn Fn(&str) -> Option<String> + Sync),
 ) -> Result<String> {
     let (added, removed) = component_changes(root, out)?;
     let new_xml = |c: &str| -> Option<String> {
@@ -5568,7 +5817,7 @@ pub fn write_firewall_rules(
     out: &std::path::Path,
     manifests: &std::collections::HashMap<String, std::path::PathBuf>,
     ssu_manifests: &std::collections::HashMap<String, String>,
-    old_xml: &dyn Fn(&str) -> Option<String>,
+    old_xml: &(dyn Fn(&str) -> Option<String> + Sync),
 ) -> Result<String> {
     use lean11_hive::RegData;
     let (added, removed) = component_changes(root, out)?;
@@ -5671,7 +5920,7 @@ pub fn write_http_urlacls(
     out: &std::path::Path,
     manifests: &std::collections::HashMap<String, std::path::PathBuf>,
     ssu_manifests: &std::collections::HashMap<String, String>,
-    old_xml: &dyn Fn(&str) -> Option<String>,
+    old_xml: &(dyn Fn(&str) -> Option<String> + Sync),
 ) -> Result<String> {
     use lean11_hive::RegData;
     let (added, removed) = component_changes(root, out)?;
@@ -5903,7 +6152,7 @@ pub fn write_perf_counters(
     out: &std::path::Path,
     manifests: &std::collections::HashMap<String, std::path::PathBuf>,
     ssu_manifests: &std::collections::HashMap<String, String>,
-    old_xml: &dyn Fn(&str) -> Option<String>,
+    old_xml: &(dyn Fn(&str) -> Option<String> + Sync),
     csi_pos: &std::collections::HashMap<u64, usize>,
     aiq: &AiQueueOrder,
 ) -> Result<String> {
@@ -6786,10 +7035,14 @@ pub fn write_filemaps(
     // directories a new version declares with owner="true" get a map even when the image has them
     // without one (DISM 24H2: SystemApps\Shared of UserExperience-Shared 26100.9818, six of six; the
     // owner-less security\templates, database, logs of the configuration engine client stay unmapped)
+    // (every manifest parsed once, in parallel: HL-313)
+    type Entries = Option<(Vec<(Option<String>, String, String)>, Vec<(String, String, u32)>)>;
+    let parsed: Vec<(Entries, Entries)> = crate::prefetch::par_map(changes, |(_, x, o)| (filemap_entries(x), o.as_deref().and_then(filemap_entries)));
     let declared_owned: std::collections::HashSet<String> = changes
         .iter()
-        .filter(|(c, _, _)| really.contains(c))
-        .filter_map(|(_, x, _)| filemap_entries(x))
+        .zip(&parsed)
+        .filter(|((c, _, _), _)| really.contains(c))
+        .filter_map(|(_, (e, _))| e.clone())
         .flat_map(|(_, e)| e.into_iter().filter(|(_, n, f)| n == "." && f & 0x100 != 0).map(|(d, _, _)| d.to_ascii_lowercase()))
         .collect();
     let no_map = |dir: &str| {
@@ -6814,16 +7067,16 @@ pub fn write_filemaps(
     };
     // owned directories the image does not have yet are created (empty if nothing goes there)
     let mut n_dirs = 0usize;
-    for (c, new_xml, old_xml) in changes {
+    for ((c, _, old_xml), (new_fe, _)) in changes.iter().zip(&parsed) {
         // (a component without payload creates no folders)
         if !really.contains(c) || no_payload.contains(c) {
             continue;
         }
-        let Some((_, entries)) = filemap_entries(new_xml) else { continue };
+        let Some((_, entries)) = new_fe else { continue };
         // (not the ones the previous version declared already: DISM does not recreate prefetch)
         let had: std::collections::HashSet<String> =
             old_xml.as_deref().map(crate::sxs_payload::manifest_directories).unwrap_or_default().iter().map(|d| d.to_ascii_lowercase()).collect();
-        for (dir, name, fl) in &entries {
+        for (dir, name, fl) in entries.iter() {
             if name == "." && fl & 0x100 != 0 && !had.contains(&dir.to_ascii_lowercase()) && lean11_wim::resolve_ci(root, dir).is_none() && !out.join(dir).is_dir() {
                 std::fs::create_dir_all(out.join(dir))?;
                 n_dirs += 1;
@@ -6835,9 +7088,23 @@ pub fn write_filemaps(
     let family = |id: &[(Option<String>, String, String)]| -> Vec<(Option<String>, String, String)> {
         id.iter().filter(|a| a.1 != "Version").map(|a| (a.0.clone(), a.1.clone(), a.2.to_ascii_lowercase())).collect()
     };
+    // `family(id) == fam` without building the family (fam comes from `family`, values lowercase)
+    let in_family = |id: &[(Option<String>, String, String)], fam: &[(Option<String>, String, String)]| -> bool {
+        let mut it = id.iter().filter(|a| a.1 != "Version");
+        for b in fam {
+            match it.next() {
+                Some(a) if a.0 == b.0 && a.1 == b.1 && a.2.len() == b.2.len() && a.2.bytes().zip(b.2.bytes()).all(|(x, y)| x.to_ascii_lowercase() == y) => {}
+                _ => return false,
+            }
+        }
+        it.next().is_none()
+    };
     let mut by_family: std::collections::HashMap<Vec<(Option<String>, String, String)>, Vec<String>> = Default::default();
-    for (f, p) in &existing {
-        let Ok(m) = std::fs::read(p).map_err(anyhow::Error::from).and_then(|d| crate::filemaps::parse(&d)) else { continue };
+    // (the maps read and parsed in parallel, taken in the map's order: HL-313)
+    let existing_list: Vec<(&String, &std::path::PathBuf)> = existing.iter().collect();
+    let existing_maps = crate::prefetch::par_map(&existing_list, |(_, p)| std::fs::read(p).map_err(anyhow::Error::from).and_then(|d| crate::filemaps::parse(&d)).ok());
+    for ((f, _), m) in existing_list.into_iter().zip(existing_maps) {
+        let Some(m) = m else { continue };
         let mut fams: Vec<Vec<(Option<String>, String, String)>> = m.files.iter().map(|r| family(&r.identity)).collect();
         fams.sort();
         fams.dedup();
@@ -6870,13 +7137,13 @@ pub fn write_filemaps(
     // (new versions of the update) and, per map, the owner candidates (change-list position, identity)
     let mut processed: std::collections::HashMap<(String, String, String), String> = Default::default();
     let mut candidates: std::collections::HashMap<String, Vec<(usize, Vec<(Option<String>, String, String)>)>> = Default::default();
-    for (c, new_xml, old_xml) in changes {
+    for ((c, new_xml, _), (new_fe, old_fe)) in changes.iter().zip(parsed) {
         // (driver packages' files are not mapped)
         let own_id = new_xml.find("<assemblyIdentity").and_then(|i| new_xml[i..].find('>').map(|j| &new_xml[i..i + j])).unwrap_or("");
         if !really.contains(c) || c.contains("_dual_") || own_id.contains("\"dualModeDriver\"") {
             continue;
         }
-        let Some((new_id, new_entries)) = filemap_entries(new_xml) else { continue };
+        let Some((new_id, new_entries)) = new_fe else { continue };
         let new_family = family(&new_id);
         {
             let fam = dot_family(&new_id);
@@ -6889,7 +7156,7 @@ pub fn write_filemaps(
             }
         }
         let csi_rank = csi_position(csi_pos, new_xml);
-        let old = old_xml.as_deref().and_then(filemap_entries);
+        let old = old_fe;
         // per map: the new version's entries
         let mut per_map: std::collections::BTreeMap<String, Vec<(String, u32)>> = Default::default();
         for f in by_family.get(&new_family).into_iter().flatten() {
@@ -6932,10 +7199,11 @@ pub fn write_filemaps(
             // identity strings are interned case-insensitively: a value the map already has keeps
             // its spelling (en-US, BrokerFileDialog of the old record), the family's own records first
             // (WinRE boot\efi\en-us: BootManager-EFI.Resources keeps "en-us" next to MemoryDiagnostic's "en-US")
+            let own_ids: Vec<&(Option<String>, String, String)> = map.files.iter().filter(|r| in_family(&r.identity, &new_family)).flat_map(|r| r.identity.iter()).collect();
             let new_id: Vec<(Option<String>, String, String)> = new_id
                 .iter()
                 .map(|(ns, k, v)| {
-                    let own = map.files.iter().filter(|r| family(&r.identity) == new_family).flat_map(|r| r.identity.iter()).find(|a| a.2.eq_ignore_ascii_case(v));
+                    let own = own_ids.iter().copied().find(|a| a.2.eq_ignore_ascii_case(v));
                     let known = own.or_else(|| map.files.iter().flat_map(|r| r.identity.iter()).find(|a| a.2.eq_ignore_ascii_case(v))).map(|a| a.2.clone());
                     // (a value the map does not have: the session's spelling of the name)
                     let session = || match k.as_str() {
@@ -6954,7 +7222,7 @@ pub fn write_filemaps(
             {
                 let mut kept = Vec::with_capacity(map.files.len());
                 for r in std::mem::take(&mut map.files) {
-                    let same_family = family(&r.identity) == new_family;
+                    let same_family = in_family(&r.identity, &new_family);
                     if same_family && r.identity != new_id && r.name != "." {
                         let is_pred = old_id.as_ref() == Some(&r.identity);
                         if let Some((n, fl)) = entries.iter().find(|(n, _)| n.eq_ignore_ascii_case(&r.name)) {
@@ -7006,8 +7274,9 @@ pub fn write_filemaps(
             .map(|(c, x, _)| (no_payload.contains(c) && std::env::var("LEAN11_PATHCASE_NOPAYLOAD_LAST").is_ok(), csi_position(csi_pos, x), c, x))
             .collect();
         order.sort();
-        let mut t: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-        for (_, _, c, xml) in order {
+        // (each component's directory spellings in parallel, interned in order below: HL-313)
+        let spelled: Vec<Vec<(bool, String)>> = crate::prefetch::par_map(&order, |&(_, _, c, xml)| {
+            let mut list = Vec::new();
             let l = c.to_ascii_lowercase();
             let wow = l.starts_with("wow64") || l.starts_with("x86");
             let expand = |dp: &str| -> String {
@@ -7060,7 +7329,15 @@ pub fn write_filemaps(
                 // (a path below the Windows folder mentions the Windows folder itself: its map $$ is
                 // rewritten too, KB5137006 touches nothing in it)
                 let first_var = var_re.captures(&dp).map(|c| c[1].to_ascii_lowercase()).unwrap_or_default();
-                if !matches!(first_var.as_str(), "" | "programfiles" | "commonfiles" | "programdata" | "userprofile" | "public" | "startmenu" | "startup" | "bootdrive" | "systemdrive") {
+                let mentions_windows = !matches!(first_var.as_str(), "" | "programfiles" | "commonfiles" | "programdata" | "userprofile" | "public" | "startmenu" | "startup" | "bootdrive" | "systemdrive");
+                list.push((mentions_windows, e));
+            }
+            list
+        });
+        let mut t: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        for list in spelled {
+            for (mentions_windows, e) in list {
+                if mentions_windows {
                     t.entry(String::new()).or_default();
                 }
                 let (mut canon, mut low) = (String::new(), String::new());
@@ -7110,23 +7387,25 @@ pub fn write_filemaps(
             let base_names: std::collections::HashMap<String, String> =
                 installed_components(&base_co)?.into_iter().map(|(k, identity)| (k.to_ascii_lowercase(), id_name(&identity))).collect();
             let mut by_comp: std::collections::HashMap<String, Option<std::rc::Rc<Fallback>>> = Default::default();
+            // (family, lower-cased identity name) of the update's changes with payload
+            let changed_fams: std::collections::HashSet<(String, String)> = changes
+                .iter()
+                .filter(|(c, _, _)| really.contains(c) && !no_payload.contains(c))
+                .filter_map(|(c, xml, _)| Some((crate::sxs_payload::component_family(c)?.0, crate::sxs_payload::manifest_identity(xml).ok()?.name.to_ascii_lowercase())))
+                .collect();
+            let man_index = std::cell::OnceCell::new();
             for r in &removed {
                 let Some((fam, _)) = crate::sxs_payload::component_family(r) else { continue };
                 let Some(name) = base_names.get(r) else { continue };
                 let Some(best) = after_by_fam.get(&(fam.clone(), name.clone())).and_then(|v| v.iter().max_by_key(|c| crate::sxs_payload::version_key(c))) else { continue };
                 // (a family the update brings a new version of is decided by the change list)
-                if changes.iter().any(|(c, xml, _)| {
-                    really.contains(c)
-                        && !no_payload.contains(c)
-                        && crate::sxs_payload::component_family(c).is_some_and(|f| f.0 == fam)
-                        && crate::sxs_payload::manifest_identity(xml).is_ok_and(|i| i.name.eq_ignore_ascii_case(name))
-                }) {
+                if changed_fams.contains(&(fam.clone(), name.clone())) {
                     continue;
                 }
                 let fb = by_comp
                     .entry(best.to_ascii_lowercase())
                     .or_insert_with(|| {
-                        let xml = crate::cbs::manifest_text(root, best).ok()?;
+                        let xml = man_index.get_or_init(|| crate::cbs::ManifestIndex::open(root)).as_ref().ok()?.text(best).ok()?;
                         let (id, entries) = filemap_entries(&xml)?;
                         let mut per_map: std::collections::HashMap<String, Vec<(String, u32)>> = Default::default();
                         for (dir, name, fl) in entries {
@@ -7149,14 +7428,25 @@ pub fn write_filemaps(
         let mut key_cache: std::collections::HashMap<Vec<(Option<String>, String, String)>, Option<String>> = Default::default();
         for (f, (map, _)) in maps.iter_mut() {
             let before = map.files.len();
-            let before_ids: Vec<Vec<(Option<String>, String, String)>> = map.files.iter().map(|r| r.identity.clone()).collect();
-            for r in map.files.iter_mut() {
-                if r.name == "." {
+            // (the identities before the first change: taken when a record is first rewritten)
+            let mut before_ids: Option<Vec<Vec<(Option<String>, String, String)>>> = None;
+            for i in 0..map.files.len() {
+                if map.files[i].name == "." {
                     continue;
                 }
-                let k = key_cache.entry(r.identity.clone()).or_insert_with(|| identity_key(&r.identity)).clone();
+                let k = match key_cache.get(&map.files[i].identity) {
+                    Some(k) => k.clone(),
+                    None => {
+                        let k = identity_key(&map.files[i].identity);
+                        key_cache.insert(map.files[i].identity.clone(), k.clone());
+                        k
+                    }
+                };
                 let Some(fb) = k.as_ref().and_then(|k| fallback.get(k)).and_then(|x| x.clone()) else { continue };
-                if let Some((n, fl)) = fb.1.get(f).and_then(|v| v.iter().find(|(n, _)| n.eq_ignore_ascii_case(&r.name))) {
+                if let Some((n, fl)) = fb.1.get(f).and_then(|v| v.iter().find(|(n, _)| n.eq_ignore_ascii_case(&map.files[i].name))) {
+                    // (the map's identities before the first rewrite)
+                    let before_ids = before_ids.get_or_insert_with(|| map.files.iter().map(|r| r.identity.clone()).collect());
+                    let r = &mut map.files[i];
                     // (identity strings keep the map's spelling)
                     r.identity = fb
                         .0
@@ -7694,7 +7984,7 @@ pub fn write_autorecover_mofs(
     out: &std::path::Path,
     manifests: &std::collections::HashMap<String, std::path::PathBuf>,
     ssu_manifests: &std::collections::HashMap<String, String>,
-    old_xml: &dyn Fn(&str) -> Option<String>,
+    old_xml: &(dyn Fn(&str) -> Option<String> + Sync),
     aiq: &AiQueueOrder,
 ) -> Result<String> {
     let (added, removed) = component_changes(root, out)?;
@@ -8202,15 +8492,15 @@ pub fn write_driver_database(root: &std::path::Path, out: &std::path::Path, name
                 // (an included INF the old side loads but the new side does not would make the
                 // new tree look smaller: then nothing is deleted)
                 let (old_got, new_missed) = (std::cell::RefCell::new(Vec::<String>::new()), std::cell::RefCell::new(Vec::<String>::new()));
-                let load_old = |n: &str| -> Option<crate::inf::Inf> {
-                    let r = inf_dir.as_deref().and_then(|d| find(d, n)).and_then(|p| std::fs::read(p).ok()).map(|b| crate::inf::Inf::from_bytes(&b));
+                let load_old = |n: &str| -> Option<std::rc::Rc<crate::inf::Inf>> {
+                    let r = inf_dir.as_deref().and_then(|d| find(d, n)).and_then(|p| std::fs::read(p).ok()).map(|b| std::rc::Rc::new(crate::inf::Inf::from_bytes(&b)));
                     if r.is_some() {
                         old_got.borrow_mut().push(n.to_ascii_lowercase());
                     }
                     r
                 };
-                let load_new = |n: &str| -> Option<crate::inf::Inf> {
-                    let r = find(&out_inf, n).or_else(|| inf_dir.as_deref().and_then(|d| find(d, n))).and_then(|p| std::fs::read(p).ok()).map(|b| crate::inf::Inf::from_bytes(&b));
+                let load_new = |n: &str| -> Option<std::rc::Rc<crate::inf::Inf>> {
+                    let r = find(&out_inf, n).or_else(|| inf_dir.as_deref().and_then(|d| find(d, n))).and_then(|p| std::fs::read(p).ok()).map(|b| std::rc::Rc::new(crate::inf::Inf::from_bytes(&b)));
                     if r.is_none() {
                         new_missed.borrow_mut().push(n.to_ascii_lowercase());
                     }
@@ -8309,9 +8599,9 @@ pub fn write_driver_database(root: &std::path::Path, out: &std::path::Path, name
         {
             let inf_p = crate::inf::Inf::from_bytes(&raw);
             let out_inf = out.join("Windows/INF");
-            let load = |n: &str| -> Option<crate::inf::Inf> {
+            let load = |n: &str| -> Option<std::rc::Rc<crate::inf::Inf>> {
                 let find = |d: &std::path::Path| std::fs::read_dir(d).ok()?.flatten().find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(n)).map(|e| e.path());
-                find(&out_inf).or_else(|| inf_dir.as_deref().and_then(find)).and_then(|p| std::fs::read(p).ok()).map(|b| crate::inf::Inf::from_bytes(&b))
+                find(&out_inf).or_else(|| inf_dir.as_deref().and_then(find)).and_then(|p| std::fs::read(p).ok()).map(|b| std::rc::Rc::new(crate::inf::Inf::from_bytes(&b)))
             };
             let legacy = old_tail.as_ref().is_some_and(|t| t.iter().any(|b| *b != 0));
             let generator = crate::drvdb::Gen { inf_name: inf.clone(), inf: &inf_p, load: &load, arch: image_arch, legacy };
@@ -8374,7 +8664,7 @@ pub fn write_driver_database(root: &std::path::Path, out: &std::path::Path, name
             // 1284_CID_MS_IPP_PREF, tape.inf SCSI\SequentialIBM_____ULT3580-HHA_____); dropped ids
             // are not removed here (the generator may not see every model of an INF with Needs)
             let inf_p = crate::inf::Inf::from_bytes(&raw);
-            let load = |_: &str| -> Option<crate::inf::Inf> { None };
+            let load = |_: &str| -> Option<std::rc::Rc<crate::inf::Inf>> { None };
             let legacy = old_tail.as_ref().is_some_and(|t| t.iter().any(|b| *b != 0));
             let generator = crate::drvdb::Gen { inf_name: inf.clone(), inf: &inf_p, load: &load, arch: image_arch, legacy };
             let ix = generator.index();
@@ -8450,9 +8740,9 @@ pub fn write_driver_database(root: &std::path::Path, out: &std::path::Path, name
             let inf_p = crate::inf::Inf::from_bytes(&raw);
             let out_inf = out.join("Windows/INF");
             let missed = std::cell::RefCell::new(Vec::<String>::new());
-            let load = |n: &str| -> Option<crate::inf::Inf> {
+            let load = |n: &str| -> Option<std::rc::Rc<crate::inf::Inf>> {
                 let find = |d: &std::path::Path| std::fs::read_dir(d).ok()?.flatten().find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(n)).map(|e| e.path());
-                let r = find(&out_inf).or_else(|| inf_dir.as_deref().and_then(find)).and_then(|p| std::fs::read(p).ok()).map(|b| crate::inf::Inf::from_bytes(&b));
+                let r = find(&out_inf).or_else(|| inf_dir.as_deref().and_then(find)).and_then(|p| std::fs::read(p).ok()).map(|b| std::rc::Rc::new(crate::inf::Inf::from_bytes(&b)));
                 if r.is_none() {
                     missed.borrow_mut().push(n.to_string());
                 }
@@ -8584,7 +8874,7 @@ fn register_new_driver_packages(
         let p = crate::inf::Inf::from_bytes(&raw);
         let strings = p.strings();
         let version = |k: &str| -> Option<String> {
-            p.directives("Version", k).next().and_then(|l| l.fields.first()).map(|v| crate::inf::subst(v, &strings).trim().to_string())
+            p.directives("Version", k).next().and_then(|l| l.fields.first()).map(|v| crate::inf::subst(v, strings).trim().to_string())
         };
         let class = version("ClassGuid").map(|g| format!("{{{}}}", g.trim_matches(|c| c == '{' || c == '}').to_ascii_lowercase())).unwrap_or_default();
         let in_system = !class.is_empty() && sys.key(&format!("DriverDatabase\\DeviceIds\\{class}"))?.is_some();
@@ -8662,17 +8952,17 @@ fn register_new_driver_packages(
         // configuration of the critical reflect
         // (Include/Needs INFs: the updated ones in the payload, else the image's)
         let inf_dirs = [Some(out.join("Windows/INF")), lean11_wim::resolve_ci(root, "Windows/INF")];
-        let load = |n: &str| -> Option<crate::inf::Inf> {
+        let load = |n: &str| -> Option<std::rc::Rc<crate::inf::Inf>> {
             inf_dirs.iter().flatten().find_map(|d| {
                 let e = std::fs::read_dir(d).ok()?.flatten().find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(n))?;
-                std::fs::read(e.path()).ok().map(|b| crate::inf::Inf::from_bytes(&b))
+                std::fs::read(e.path()).ok().map(|b| std::rc::Rc::new(crate::inf::Inf::from_bytes(&b)))
             })
         };
         let generator = crate::drvdb::Gen { inf_name: inf_file.clone(), inf: &p, load: &load, arch: image_arch, legacy: false };
         let full = generator.tree();
         let mut ix = generator.index();
         // [ControlFlags] PreConfigureDriver = * | <ids or install sections>: configured offline
-        let pre: Vec<String> = p.directive_values("ControlFlags", "PreConfigureDriver").iter().map(|v| crate::inf::subst(v, &strings).to_ascii_lowercase()).collect();
+        let pre: Vec<String> = p.directive_values("ControlFlags", "PreConfigureDriver").iter().map(|v| crate::inf::subst(v, strings).to_ascii_lowercase()).collect();
         let pre_cfg = |c: &str| -> bool {
             pre.iter().any(|x| x == "*" || x.eq_ignore_ascii_case(c) || ix.descriptors.iter().any(|(id, dc, _, _)| dc.eq_ignore_ascii_case(c) && id.eq_ignore_ascii_case(x)))
         };
@@ -8813,8 +9103,8 @@ pub(crate) fn inf_copied_files(y: &crate::inf::Inf, sec: &str) -> Vec<String> {
     let strings = y.strings();
     let dest = |name: &str| -> Option<String> {
         let line = y.directives("DestinationDirs", name).next().or_else(|| y.directives("DestinationDirs", "DefaultDestDir").next())?;
-        let dirid = inf_num(&crate::inf::subst(line.fields.first()?, &strings));
-        let sub = line.fields.get(1).map(|x| crate::inf::subst(x, &strings).trim().replace('\\', "/")).filter(|x| !x.is_empty());
+        let dirid = inf_num(&crate::inf::subst(line.fields.first()?, strings));
+        let sub = line.fields.get(1).map(|x| crate::inf::subst(x, strings).trim().replace('\\', "/")).filter(|x| !x.is_empty());
         let base = match dirid {
             10 => "%SystemRoot%".to_string(),
             11 => "%SystemRoot%/System32".to_string(),
@@ -8830,14 +9120,14 @@ pub(crate) fn inf_copied_files(y: &crate::inf::Inf, sec: &str) -> Vec<String> {
     for entry in y.directive_values(sec, "CopyFiles") {
         if let Some(f) = entry.strip_prefix('@') {
             if let Some(d) = dest("DefaultDestDir") {
-                out.push(format!("{d}/{}", crate::inf::subst(f.trim(), &strings)));
+                out.push(format!("{d}/{}", crate::inf::subst(f.trim(), strings)));
             }
             continue;
         }
         let Some(d) = dest(&entry) else { continue };
         for line in y.section(&entry).unwrap_or_default() {
             let name = line.key.clone().or_else(|| line.fields.first().cloned()).unwrap_or_default();
-            let name = crate::inf::subst(name.trim(), &strings);
+            let name = crate::inf::subst(name.trim(), strings);
             if !name.is_empty() {
                 out.push(format!("{d}/{name}"));
             }
@@ -8930,8 +9220,8 @@ pub(crate) fn write_inf_service_ex(
         }
         Ok(())
     };
-    let ty = get("ServiceType").map(|v| inf_num(&crate::inf::subst(&v, &strings))).unwrap_or(1);
-    let mut start = get("StartType").map(|v| inf_num(&crate::inf::subst(&v, &strings))).unwrap_or(3);
+    let ty = get("ServiceType").map(|v| inf_num(&crate::inf::subst(&v, strings))).unwrap_or(1);
+    let mut start = get("StartType").map(|v| inf_num(&crate::inf::subst(&v, strings))).unwrap_or(3);
     // a boot-start driver stays one: the reflect's boot-start promotion after the models puts the
     // start type (and the relative image path) back (26H2 pcmcia, bttflt: INF 3, DISM 0)
     if exists && sys.get(&path, "Start")?.and_then(|d| d.as_dword()) == Some(0) {
@@ -8939,14 +9229,14 @@ pub(crate) fn write_inf_service_ex(
     }
     let kernel = ty & 0xf != 0;
     match get("Description") {
-        Some(v) if !exists => sys.set(&path, "Description", &RegData::sz(&inf_loc_text(inf_name, &v, &strings)))?,
+        Some(v) if !exists => sys.set(&path, "Description", &RegData::sz(&inf_loc_text(inf_name, &v, strings)))?,
         None if exists && flags & 0x100 == 0 => drop(sys, "Description")?,
         _ => {}
     }
     if !exists && let Some(v) = get("DisplayName") {
-        sys.set(&path, "DisplayName", &RegData::sz(&inf_loc_text(inf_name, &v, &strings)))?;
+        sys.set(&path, "DisplayName", &RegData::sz(&inf_loc_text(inf_name, &v, strings)))?;
     }
-    let deps: Vec<String> = y.directive_values(isec, "Dependencies").iter().map(|d| crate::inf::subst(d, &strings)).collect();
+    let deps: Vec<String> = y.directive_values(isec, "Dependencies").iter().map(|d| crate::inf::subst(d, strings)).collect();
     if !deps.is_empty() && !(exists && flags & 0x80 != 0) {
         let svc_deps: Vec<String> = deps.iter().filter(|d| !d.starts_with('+')).cloned().collect();
         let grp_deps: Vec<String> = deps.iter().filter_map(|d| d.strip_prefix('+').map(str::to_string)).collect();
@@ -8958,9 +9248,9 @@ pub(crate) fn write_inf_service_ex(
         }
     }
     if !(exists && flags & 0x20 != 0) {
-        sys.set(&path, "ErrorControl", &RegData::dword(get("ErrorControl").map(|v| inf_num(&crate::inf::subst(&v, &strings))).unwrap_or(1)))?;
+        sys.set(&path, "ErrorControl", &RegData::dword(get("ErrorControl").map(|v| inf_num(&crate::inf::subst(&v, strings))).unwrap_or(1)))?;
     }
-    let group = get("LoadOrderGroup").map(|v| crate::inf::subst(&v, &strings).trim().to_string()).filter(|g| !g.is_empty());
+    let group = get("LoadOrderGroup").map(|v| crate::inf::subst(&v, strings).trim().to_string()).filter(|g| !g.is_empty());
     if !(exists && flags & 0x40 != 0) {
         match &group {
             Some(g) => sys.set(&path, "Group", &RegData::sz(g))?,
@@ -8969,7 +9259,7 @@ pub(crate) fn write_inf_service_ex(
         }
     }
     if let Some(bin) = get("ServiceBinary") {
-        let bin = crate::inf::subst(bin.trim(), &strings);
+        let bin = crate::inf::subst(bin.trim(), strings);
         let root = if !kernel { "%SystemRoot%\\" } else if start == 0 { "" } else { "\\SystemRoot\\" };
         let (dirid, rest) = match bin.strip_prefix('%').and_then(|r| r.split_once('%')) {
             Some((d, r)) => (d.parse::<u32>().ok(), r.trim_start_matches('\\').to_string()),
@@ -9021,7 +9311,7 @@ pub(crate) fn write_inf_service_ex(
             } else {
                 l.fields[1] = full;
             }
-            apply_inf_addreg(sys, sw, ccs, &l, &strings, "", &[])?;
+            apply_inf_addreg(sys, sw, ccs, &l, strings, "", &[])?;
         }
     }
     Ok(())
@@ -9032,7 +9322,7 @@ pub(crate) fn write_inf_service_ex(
 fn update_existing_class(sys: &mut lean11_hive::Hive, _sw: &mut lean11_hive::Hive, ccs: &str, inf_name: &str, p: &crate::inf::Inf, arch: &str) -> Result<()> {
     use lean11_hive::RegData;
     let strings = p.strings();
-    let version = |k: &str| -> Option<String> { p.directives("Version", k).next().and_then(|l| l.fields.first()).map(|v| crate::inf::subst(v, &strings).trim().to_string()) };
+    let version = |k: &str| -> Option<String> { p.directives("Version", k).next().and_then(|l| l.fields.first()).map(|v| crate::inf::subst(v, strings).trim().to_string()) };
     let Some(guid) = version("ClassGuid").map(|g| format!("{{{}}}", g.trim_matches(|c| c == '{' || c == '}').to_ascii_lowercase())) else { return Ok(()) };
     let base = [format!("ClassInstall32.NT{arch}"), "ClassInstall32.NT".to_string(), "ClassInstall32".to_string()].into_iter().find(|s| p.section(s).is_some());
     let Some(base) = base else { return Ok(()) };
@@ -9046,10 +9336,10 @@ fn update_existing_class(sys: &mut lean11_hive::Hive, _sw: &mut lean11_hive::Hiv
                 continue;
             }
             let sub = line.fields.get(1).cloned().unwrap_or_default();
-            let name = line.fields.get(2).map(|n| crate::inf::subst(n, &strings)).unwrap_or_default();
+            let name = line.fields.get(2).map(|n| crate::inf::subst(n, strings)).unwrap_or_default();
             if name.is_empty() && sub.trim().is_empty() {
                 if let Some(raw) = line.fields.get(4) {
-                    sys.set(&ck, "ClassDesc", &RegData::sz(&inf_loc_text(inf_name, raw, &strings)))?;
+                    sys.set(&ck, "ClassDesc", &RegData::sz(&inf_loc_text(inf_name, raw, strings)))?;
                 }
                 continue;
             }
@@ -9065,7 +9355,7 @@ fn update_existing_class(sys: &mut lean11_hive::Hive, _sw: &mut lean11_hive::Hiv
             if !line.fields.first().is_some_and(|r| r.trim().eq_ignore_ascii_case("HKR")) {
                 continue;
             }
-            let f = |i: usize| line.fields.get(i).map(|x| crate::inf::subst(x, &strings).trim().to_string()).unwrap_or_default();
+            let f = |i: usize| line.fields.get(i).map(|x| crate::inf::subst(x, strings).trim().to_string()).unwrap_or_default();
             let flags = {
                 let t = f(3);
                 match t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
@@ -9096,7 +9386,7 @@ fn update_existing_class(sys: &mut lean11_hive::Hive, _sw: &mut lean11_hive::Hiv
 pub(crate) fn configure_new_class(sys: &mut lean11_hive::Hive, sw: &mut lean11_hive::Hive, ccs: &str, inf_name: &str, folder: &str, p: &crate::inf::Inf, arch: &str) -> Result<bool> {
     use lean11_hive::RegData;
     let strings = p.strings();
-    let version = |k: &str| -> Option<String> { p.directives("Version", k).next().and_then(|l| l.fields.first()).map(|v| crate::inf::subst(v, &strings).trim().to_string()) };
+    let version = |k: &str| -> Option<String> { p.directives("Version", k).next().and_then(|l| l.fields.first()).map(|v| crate::inf::subst(v, strings).trim().to_string()) };
     let Some(guid) = version("ClassGuid").map(|g| format!("{{{}}}", g.trim_matches(|c| c == '{' || c == '}').to_ascii_lowercase())) else { return Ok(false) };
     let base = [format!("ClassInstall32.NT{arch}"), "ClassInstall32.NT".to_string(), "ClassInstall32".to_string()].into_iter().find(|s| p.section(s).is_some());
     let Some(base) = base else { return Ok(false) };
@@ -9119,11 +9409,11 @@ pub(crate) fn configure_new_class(sys: &mut lean11_hive::Hive, sw: &mut lean11_h
                 continue;
             }
             let sub = line.fields.get(1).cloned().unwrap_or_default();
-            let name = line.fields.get(2).map(|n| crate::inf::subst(n, &strings)).unwrap_or_default();
+            let name = line.fields.get(2).map(|n| crate::inf::subst(n, strings)).unwrap_or_default();
             if name.is_empty() && sub.trim().is_empty() {
                 // the class description
                 if let Some(raw) = line.fields.get(4) {
-                    sys.set(&ck, "ClassDesc", &RegData::sz(&inf_loc_text(inf_name, raw, &strings)))?;
+                    sys.set(&ck, "ClassDesc", &RegData::sz(&inf_loc_text(inf_name, raw, strings)))?;
                 }
                 continue;
             }
@@ -9136,15 +9426,15 @@ pub(crate) fn configure_new_class(sys: &mut lean11_hive::Hive, sw: &mut lean11_h
             }
             l.fields[0] = "HKLM".into();
             l.fields[1] = hkr_path(&sub);
-            apply_inf_addreg(sys, sw, ccs, &l, &strings, "", &[])?;
+            apply_inf_addreg(sys, sw, ccs, &l, strings, "", &[])?;
         }
     }
     // filter levels (DEVPKEY_DeviceClass_UpperFilterLevels ... {52d7010d-b396-40f0-996b-2bb9e88621e6})
     const FL: &str = "{52d7010d-b396-40f0-996b-2bb9e88621e6}";
     for rs in p.directive_values(&format!("{base}.Configuration"), "AddReg") {
         for line in p.section(&rs).unwrap_or_default() {
-            let name = line.fields.get(2).map(|n| crate::inf::subst(n, &strings)).unwrap_or_default();
-            let vals: Vec<String> = line.fields.iter().skip(4).map(|v| crate::inf::subst(v, &strings)).collect();
+            let name = line.fields.get(2).map(|n| crate::inf::subst(n, strings)).unwrap_or_default();
+            let vals: Vec<String> = line.fields.iter().skip(4).map(|v| crate::inf::subst(v, strings)).collect();
             let (pid, list) = match name.to_ascii_lowercase().as_str() {
                 "upperfilterlevels" => (4, true),
                 "lowerfilterlevels" => (5, true),
@@ -9165,14 +9455,14 @@ pub(crate) fn configure_new_class(sys: &mut lean11_hive::Hive, sw: &mut lean11_h
     // the class is configurable (DEVPKEY {6a3433f4-5626-40e8-a9b9-dbd9ecd2884b}, 6: TRUE)
     sys.set(&format!("{ck}\\Properties\\{{6a3433f4-5626-40e8-a9b9-dbd9ecd2884b}}\\0006"), "", &RegData { kind: 0xffff_0011, data: vec![0xff] })?;
     for l in p.directives(&format!("{base}.Filters"), "AddFilter") {
-        let Some(svc) = l.fields.first().map(|x| crate::inf::subst(x, &strings).trim().to_string()).filter(|x| !x.is_empty()) else { continue };
+        let Some(svc) = l.fields.first().map(|x| crate::inf::subst(x, strings).trim().to_string()).filter(|x| !x.is_empty()) else { continue };
         let Some(sec) = l.fields.get(2).map(|x| x.trim().to_string()) else { continue };
-        let Some(level) = p.directives(&sec, "FilterLevel").next().and_then(|x| x.fields.first()).map(|x| crate::inf::subst(x, &strings).trim().to_string()) else { continue };
+        let Some(level) = p.directives(&sec, "FilterLevel").next().and_then(|x| x.fields.first()).map(|x| crate::inf::subst(x, strings).trim().to_string()) else { continue };
         sys.set(&format!("{ck}\\Filters\\{level}"), &svc, &RegData { kind: 0, data: Vec::new() })?;
         add_pnp_owner(sw, &format!("SYSTEM\\CurrentControlSet\\Control\\Class\\{guid}\\Filters\\{level}"), &svc, inf_name)?;
     }
     for l in p.directives(&format!("{base}.Services"), "AddService") {
-        let Some(svc) = l.fields.first().map(|x| crate::inf::subst(x, &strings).trim().to_string()).filter(|x| !x.is_empty()) else { continue };
+        let Some(svc) = l.fields.first().map(|x| crate::inf::subst(x, strings).trim().to_string()).filter(|x| !x.is_empty()) else { continue };
         let Some(isec) = l.fields.get(2).map(|x| x.trim().to_string()).filter(|x| !x.is_empty()) else { continue };
         if sys.key(&format!("{ccs}\\Services\\{svc}"))?.is_none() {
             write_inf_service(sys, sw, ccs, &svc, inf_name, p, &isec, folder, 0)?;
@@ -9262,10 +9552,10 @@ pub fn delete_subtree(h: &mut lean11_hive::Hive, node: lean11_hive::NodeH) -> Re
 pub fn inf_event_provider(inf: &crate::inf::Inf, line: &crate::inf::InfLine, folder: &str) -> Option<crate::events::Provider> {
     use crate::inf::subst;
     let strings = inf.strings();
-    let guid = subst(line.fields.first()?, &strings).trim().to_ascii_lowercase();
+    let guid = subst(line.fields.first()?, strings).trim().to_ascii_lowercase();
     let guid = if guid.starts_with('{') { guid } else { format!("{{{guid}}}") };
     let sec = line.fields.get(1)?;
-    let get = |k: &str| inf.directives(sec, k).next().and_then(|l| l.fields.first()).map(|v| subst(v, &strings));
+    let get = |k: &str| inf.directives(sec, k).next().and_then(|l| l.fields.first()).map(|v| subst(v, strings));
     let sz = |s: &str| -> Vec<u8> { s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect() };
     let dirid13 = format!("%SystemRoot%\\System32\\DriverStore\\FileRepository\\{folder}");
     let path = |v: String| v.replace("%13%", &dirid13);
@@ -9280,7 +9570,7 @@ pub fn inf_event_provider(inf: &crate::inf::Inf, line: &crate::inf::InfLine, fol
     let mut next = 16u32;
     for l in inf.section(sec).unwrap_or_default() {
         let Some(k) = l.key.as_deref() else { continue };
-        let f = |i: usize| l.fields.get(i).map(|v| subst(v, &strings)).unwrap_or_default();
+        let f = |i: usize| l.fields.get(i).map(|v| subst(v, strings)).unwrap_or_default();
         let num = |t: &str| -> u32 {
             let t = t.trim();
             t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).map_or_else(|| t.parse().unwrap_or(0), |h| u32::from_str_radix(h, 16).unwrap_or(0))
@@ -9303,7 +9593,7 @@ pub fn inf_event_provider(inf: &crate::inf::Inf, line: &crate::inf::InfLine, fol
             refs.push((name.clone(), next, 0));
             next += 1;
             let csec = f(2);
-            let cget = |key: &str| inf.directives(&csec, key).next().and_then(|l| l.fields.first()).map(|v| subst(v, &strings));
+            let cget = |key: &str| inf.directives(&csec, key).next().and_then(|l| l.fields.first()).map(|v| subst(v, strings));
             let iso = cget("Isolation").map(|v| num(&v)).unwrap_or(1).saturating_sub(1);
             let enabled = cget("Enabled").map(|v| num(&v)).unwrap_or(0);
             let access = cget("Access").unwrap_or_else(|| (if iso == 1 { crate::events::ACCESS_SYSTEM } else { crate::events::ACCESS_APPLICATION }).to_string());
@@ -9625,7 +9915,7 @@ pub fn drvdb_check(root: &std::path::Path, filter: Option<&str>, examples: usize
     let find_ci = |dir: &std::path::Path, name: &str| -> Option<std::path::PathBuf> {
         std::fs::read_dir(dir).ok()?.flatten().find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(name)).map(|e| e.path())
     };
-    let load = |name: &str| -> Option<Inf> { inf_dir.as_ref().and_then(|d| find_ci(d, name)).and_then(|p| std::fs::read(p).ok()).map(|b| Inf::from_bytes(&b)) };
+    let load = |name: &str| -> Option<std::rc::Rc<Inf>> { inf_dir.as_ref().and_then(|d| find_ci(d, name)).and_then(|p| std::fs::read(p).ok()).map(|b| std::rc::Rc::new(Inf::from_bytes(&b))) };
     let mut cats: std::collections::BTreeMap<String, (usize, Vec<String>)> = Default::default();
     let (mut n_pkg, mut n_ok) = (0usize, 0usize);
     let show = |d: &RegData| -> String {
@@ -10270,7 +10560,7 @@ pub fn write_driver_config(root: &std::path::Path, out: &std::path::Path, order:
         let ordered = model_order(&p, configs, image_arch);
         let mut added: std::collections::HashSet<String> = std::collections::HashSet::new();
         for c in &ordered {
-            let loader = |n: &str| load(n).map(|rc| (*rc).clone());
+            let loader = |n: &str| load(n);
             // global registry of the install section (HKLM AddReg, also of Include/Needs sections)
             if p.section(c).is_some() {
                 for (yinf, ysec) in inf::needed_sections(pinf, &p, c, &loader) {
@@ -10278,7 +10568,7 @@ pub fn write_driver_config(root: &std::path::Path, out: &std::path::Path, order:
                     let ystrings = y.strings();
                     for rs in y.directive_values(&ysec, "AddReg") {
                         for line in y.section(&rs).unwrap_or_default() {
-                            n_reg += apply_inf_addreg(&mut sys, &mut sw, &ccs, line, &ystrings, pinf, removed)?;
+                            n_reg += apply_inf_addreg(&mut sys, &mut sw, &ccs, line, ystrings, pinf, removed)?;
                         }
                     }
                 }
@@ -10326,10 +10616,10 @@ pub fn write_driver_config(root: &std::path::Path, out: &std::path::Path, order:
             // UMDF services of the configuration (<cfg>.Wdf UmdfService = name, section):
             // WUDF\Services\<name> with the binary in the package folder and the UMDF version
             for l in p.directives(&format!("{c}.Wdf"), "UmdfService") {
-                let (Some(name), Some(us)) = (l.fields.first().map(|x| inf::subst(x, &pstrings).trim().to_string()), l.fields.get(1).map(|x| x.trim().to_string())) else { continue };
+                let (Some(name), Some(us)) = (l.fields.first().map(|x| inf::subst(x, pstrings).trim().to_string()), l.fields.get(1).map(|x| x.trim().to_string())) else { continue };
                 let folder = updated.get(pinf).cloned().or_else(|| active_pkg.get(pinf).cloned()).unwrap_or_default();
                 let k = format!("Microsoft\\Windows NT\\CurrentVersion\\WUDF\\Services\\{name}");
-                if let Some(bin) = p.directives(&us, "ServiceBinary").next().and_then(|x| x.fields.first()).map(|x| inf::subst(x.trim(), &pstrings)) {
+                if let Some(bin) = p.directives(&us, "ServiceBinary").next().and_then(|x| x.fields.first()).map(|x| inf::subst(x.trim(), pstrings)) {
                     let img = match bin.strip_prefix("%13%") {
                         // (no package folder known: no DriverStore path to point at, the value stays)
                         Some(_) if folder.is_empty() => {
@@ -10358,7 +10648,7 @@ pub fn write_driver_config(root: &std::path::Path, out: &std::path::Path, order:
             n_cfg += 1;
             for (yinf, ysec) in inf::needed_sections(pinf, &p, &sec, &loader) {
                 let Some(y) = (if yinf == *pinf { Some(p.clone()) } else { load(&yinf) }) else { continue };
-                let ystrings = if yinf == *pinf { pstrings.clone() } else { y.strings() };
+                let ystrings = if yinf == *pinf { pstrings.clone() } else { y.strings().clone() };
                 let yloc = if yinf == *pinf { Default::default() } else { loc(&yinf) };
                 for line in y.directives(&ysec, "AddService") {
                     let Some(svc) = line.fields.first().filter(|s| !s.is_empty()) else { continue };
@@ -11152,6 +11442,19 @@ pub fn image_path(cache: &mut DirCache, root: &std::path::Path, rel: &str, exist
     Some(out.join("/"))
 }
 
+/// Enters the folders of `rel` (image spelling, `/` separators, just created) into the cached
+/// listings of their parents, so a new folder does not cost a fresh listing of a large parent
+/// (WinSxS, HL-313).
+fn dir_cache_add(cache: &mut DirCache, root: &std::path::Path, rel: &str) {
+    let mut cur = root.to_path_buf();
+    for part in rel.split('/').filter(|p| !p.is_empty()) {
+        if let Some(listing) = cache.get_mut(&cur) {
+            listing.entry(part.to_ascii_lowercase()).or_insert_with(|| part.to_string());
+        }
+        cur.push(part);
+    }
+}
+
 /// COMPONENTS hive of the updated image (#13 M4), written to `out/Windows/System32/config/COMPONENTS`:
 /// a key per new component (identity, S256H = SHA-256 of the decoded manifest, f! per file) and the
 /// `c!<deployment>` links of the new deployments to their install dependencies.
@@ -11278,6 +11581,8 @@ pub fn write_components_hive(
             }
         }
     }
+    // the image's component keys per family (built when first needed)
+    let image_by_fam = std::cell::OnceCell::new();
     // installed versions per family
     let mut fam_dirs: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
     for n in names_in(root, "Windows/WinSxS") {
@@ -11285,16 +11590,37 @@ pub fn write_components_hive(
             fam_dirs.entry(fam).or_default().push(n);
         }
     }
+    // the new components' manifests, read and parsed in parallel (HL-313): identity, S256H,
+    // writeable files, named files, install dependencies (as component keys)
+    struct NewComp {
+        id: Result<crate::servicing::Identity>,
+        s256: Vec<u8>,
+        writeable: bool,
+        names_files: bool,
+        deps: std::result::Result<Vec<Option<String>>, String>,
+    }
+    let new_list: Vec<&String> = comps.iter().filter(|c| !h.installed(c)).collect();
+    let parsed: Vec<Option<NewComp>> = crate::prefetch::par_map(&new_list, |c| {
+        let xml = xml_of(c)?;
+        Some(NewComp {
+            id: crate::sxs_payload::manifest_identity(&xml),
+            s256: sha2::Sha256::digest(xml.as_bytes()).to_vec(),
+            writeable: xml.contains("writeableType"),
+            names_files: manifest_names_files(&xml),
+            deps: crate::servicing::install_dependencies(&xml).map(|v| v.iter().map(|d| d.component_key()).collect()).map_err(|e| format!("{e:#}")),
+        })
+    });
+    let parsed: std::collections::HashMap<&String, NewComp> = new_list.into_iter().zip(parsed).filter_map(|(c, p)| p.map(|p| (c, p))).collect();
     for c in comps {
         if h.installed(c) {
             continue;
         }
-        let Some(xml) = xml_of(c) else { continue };
-        let id = crate::sxs_payload::manifest_identity(&xml)?;
+        let Some(nc) = parsed.get(c) else { continue };
+        let id = nc.id.as_ref().map_err(|e| anyhow::anyhow!("{e:#}"))?;
         let path = format!("DerivedData\\Components\\{c}");
         co.create_key(&path)?;
         co.set(&path, "identity", &bin(id.identity_value().into_bytes()))?;
-        co.set(&path, "S256H", &bin(sha2::Sha256::digest(xml.as_bytes()).to_vec()))?;
+        co.set(&path, "S256H", &bin(nc.s256.clone()))?;
         let mut any_dcs = false;
         for (k, flags) in comp_files.get(c).into_iter().flatten() {
             co.set(&path, &format!("f!{k}"), &lean11_hive::RegData::dword(*flags))?;
@@ -11314,7 +11640,7 @@ pub fn write_components_hive(
                 })
             })
         });
-        let decomp = really.contains(c) && !superseded && writeable(c);
+        let decomp = really.contains(c) && !superseded && nc.writeable;
         // (the previous version of the same major.minor line when there is one: System.Data 4.0
         // follows 4.0.15920, not the CLR 2 line 10.0.27000)
         let line = |v: &str| v.split('.').take(2).collect::<Vec<_>>().join(".");
@@ -11347,7 +11673,16 @@ pub fn write_components_hive(
             && let Some((fam, _)) = crate::sxs_payload::component_family(c)
         {
             // (also versions without a payload folder: the component keys of the image)
-            for old in image_comps.iter().filter(|k| crate::sxs_payload::component_family(k).is_some_and(|(f, _)| f == fam)) {
+            for old in image_by_fam.get_or_init(|| {
+                // (in the set's iteration order, like a filter over it)
+                let mut m: std::collections::HashMap<String, Vec<&String>> = std::collections::HashMap::new();
+                for k in &image_comps {
+                    if let Some((f, _)) = crate::sxs_payload::component_family(k) {
+                        m.entry(f).or_default().push(k);
+                    }
+                }
+                m
+            }).get(&fam).into_iter().flatten() {
                 let op = format!("DerivedData\\Components\\{old}");
                 if let Some(v) = co.get(&op, "CF")?.and_then(|d| d.as_dword())
                     && v & 0x100 != 0
@@ -11362,7 +11697,7 @@ pub fn write_components_hive(
         }
         // 0x40: the manifest names files but the store holds no payload for it (staged checkpoint
         // versions of a combined session; without it DISM /ScanHealth reports "CSI Payload Corrupt")
-        let payload_absent = manifest_names_files(&xml) && comp_files.get(c).is_none_or(|v| v.is_empty());
+        let payload_absent = nc.names_files && comp_files.get(c).is_none_or(|v| v.is_empty());
         let cf = component_cf(deployments.contains(c), payload_absent, backup_comps.contains(c), any_dcs, decomp);
         if cf != 0 {
             co.set(&path, "CF", &lean11_hive::RegData::dword(cf))?;
@@ -11389,12 +11724,14 @@ pub fn write_components_hive(
             _ => None,
         })
     };
+    // install dependencies of components outside the new ones (the image's own), decoded once
+    let mut other_deps: std::collections::HashMap<String, Option<Vec<Option<String>>>> = Default::default();
     for d in comps {
         if h.installed(d) {
             continue;
         }
-        let Some(xml) = xml_of(d) else { continue };
-        let id = crate::sxs_payload::manifest_identity(&xml)?;
+        let Some(nc) = parsed.get(d) else { continue };
+        let id = nc.id.as_ref().map_err(|e| anyhow::anyhow!("{e:#}"))?;
         let Some(canon) = id.canonical_key() else { continue };
         let named = deployments.contains(d) || owned.contains(&(id.name.to_ascii_lowercase(), id.version.clone(), id.arch.to_ascii_lowercase(), id.lang.to_ascii_lowercase()));
         if !named {
@@ -11411,11 +11748,25 @@ pub fn write_components_hive(
                 co.set(&path, &format!("c!{canon}"), &bin(Vec::new()))?;
                 n_links += 1;
             }
-            let Some(x) = xml_any(&k) else { continue };
-            for dep in crate::servicing::install_dependencies(&x)? {
-                if let Some(key) = dep.component_key()
-                    && let Some(key) = resolve(&co, key)?
-                {
+            // (as xml_any: a new component's manifest first, else the image's)
+            let deps: Vec<Option<String>> = match parsed.get(&k) {
+                Some(nc) => nc.deps.clone().map_err(|e| anyhow::anyhow!(e))?,
+                None => {
+                    if !other_deps.contains_key(&k) {
+                        let v = match xml_any(&k) {
+                            Some(x) => Some(crate::servicing::install_dependencies(&x)?.iter().map(|d| d.component_key()).collect()),
+                            None => None,
+                        };
+                        other_deps.insert(k.clone(), v);
+                    }
+                    match &other_deps[&k] {
+                        Some(v) => v.clone(),
+                        None => continue,
+                    }
+                }
+            };
+            for key in deps.into_iter().flatten() {
+                if let Some(key) = resolve(&co, key)? {
                     stack.push(key);
                 }
             }
@@ -12382,12 +12733,24 @@ pub fn write_update_metadata(
         })
         .collect();
     let is_settings = |xml: &str| xml.contains("<xsd:schema") || xml.contains("<overridable") || xml.contains(":overridable");
+    // (read in order; compressed, written and checked for settings in parallel: HL-313)
+    let mut todo: Vec<(&String, String, Vec<u8>)> = Vec::new();
     for c in comps {
         let name = format!("{c}.manifest");
         if have.contains(&name) {
             continue;
         }
         let (file, data) = from(&name)?.ok_or_else(|| anyhow::anyhow!("no manifest for {c}"))?;
+        todo.push((c, file, data));
+    }
+    // (the base manifest only when a manifest needs it)
+    let base_needed = todo.iter().any(|(c, _, d)| !msdelta::dcm::is_dcm(d) || installed_new.contains(&c.to_ascii_lowercase()));
+    if base_needed {
+        man_base = Some(crate::cbs::manifest_base(root).ok());
+    }
+    let base = man_base.as_ref().and_then(|b| b.as_ref());
+    let done = crate::prefetch::par_map(&todo, |(c, file, data)| -> Result<Option<String>> {
+        let name = format!("{c}.manifest");
         // the store keeps manifests DCM-compressed (the servicing stack CAB carries them plain):
         // wcp.dll DeltaCompressBuffer = UpdateCompression CreateDeltaB against the base manifest
         // (win32 and win32-policy assemblies stay plain for the side-by-side loader: all 754 of the image)
@@ -12397,19 +12760,40 @@ pub fn write_update_metadata(
                 .and_then(|i| head[i..].find('>').map(|j| head[i..i + j].to_string()))
                 .is_some_and(|tag| tag.contains("type=\"win32\"") || tag.contains("type=\"win32-policy\""))
         };
-        let data = if msdelta::dcm::is_dcm(&data) || win32() {
+        let compressed;
+        let data: &[u8] = if msdelta::dcm::is_dcm(data) || win32() {
             data
         } else {
-            let base = man_base.get_or_insert_with(|| crate::cbs::manifest_base(root).ok());
             match base {
-                Some(b) => msdelta::dcm_encode::compress_manifest(b, &data).map_err(|e| anyhow::anyhow!("compress {name}: {e}"))?,
+                Some(b) => {
+                    compressed = msdelta::dcm_encode::compress_manifest(b, data).map_err(|e| anyhow::anyhow!("compress {name}: {e}"))?;
+                    &compressed
+                }
                 None => data,
             }
         };
-        write(sxs.join("Manifests").join(&file), &data)?;
-        n_man += 1;
+        write(sxs.join("Manifests").join(file), data)?;
         // (installed and projected: a component that stays unprojected like its previous version,
         // browserservice 26100.9818, gets none)
+        if crate::sxs_payload::component_family(c).is_some()
+            && installed_new.contains(&c.to_ascii_lowercase())
+            && !unprojected.contains(&c.to_ascii_lowercase())
+        {
+            let plain = if msdelta::dcm::is_dcm(data) {
+                base.and_then(|b| crate::cbs::decode_manifest(b, data).ok())
+            } else {
+                Some(String::from_utf8_lossy(data).into_owned())
+            };
+            if plain.as_deref().is_some_and(is_settings) {
+                write(sxs.join("SettingsManifests").join(file), data)?;
+                return Ok(Some(file.clone()));
+            }
+        }
+        Ok(None)
+    });
+    for ((c, _, _), r) in todo.iter().zip(done) {
+        let set_file = r?;
+        n_man += 1;
         if let Some((fam, _)) = crate::sxs_payload::component_family(c)
             && installed_new.contains(&c.to_ascii_lowercase())
             && !unprojected.contains(&c.to_ascii_lowercase())
@@ -12417,13 +12801,7 @@ pub fn write_update_metadata(
             if let Some(old) = settings.remove(&fam) {
                 deleted.extend(old.iter().map(|o| format!("Windows/WinSxS/SettingsManifests/{o}")));
             }
-            let plain = if msdelta::dcm::is_dcm(&data) {
-                man_base.get_or_insert_with(|| crate::cbs::manifest_base(root).ok()).as_ref().and_then(|b| crate::cbs::decode_manifest(b, &data).ok())
-            } else {
-                Some(String::from_utf8_lossy(&data).into_owned())
-            };
-            if plain.as_deref().is_some_and(is_settings) {
-                write(sxs.join("SettingsManifests").join(&file), &data)?;
+            if let Some(file) = set_file {
                 add_link(out, &sxs.join("SettingsManifests").join(&file), &sxs.join("Manifests").join(&file))?;
                 n_set += 1;
             }
@@ -12548,25 +12926,165 @@ pub fn write_update_metadata(
 // ---------------------------------------------------------------------------------------------
 // build integration: plan + payload for an image directory, overlay merge
 
+/// Manifest directories decoded by `install_update` in this process, keyed by a hash of the
+/// manifest base and the metadata's names and sizes, with the counts (HL-313: boot.wim, WinRE and
+/// install.wim decode the same ~100k manifests of one cumulative update). They live in the cache
+/// directory `set_decoded_cache` names (the build's job directory, not an image's work directory,
+/// which its image's servicing removes while the others still read it); the work directory's
+/// `lcu-xml` points at them. Without a cache directory every call decodes into its own `lcu-xml`.
+type DecodedSlot = std::sync::Arc<std::sync::Mutex<Option<(std::path::PathBuf, usize, usize)>>>;
+static DECODED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, DecodedSlot>>> = std::sync::OnceLock::new();
+/// The cache directories of the running builds (one per job directory: `<job>/decoded-manifests`).
+static DECODED_DIRS: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Turns the decoded manifest cache on for the build whose work directories lie next to `dir`
+/// (start of the update stage).
+pub fn set_decoded_cache(dir: &std::path::Path) {
+    let mut d = DECODED_DIRS.lock().unwrap_or_else(|e| e.into_inner());
+    if !d.iter().any(|x| x == dir) {
+        d.push(dir.to_path_buf());
+    }
+}
+
+/// Turns the cache of `dir` off and removes the directory (end of the update stage; `keep` leaves it
+/// for kept work directories, whose `lcu-xml` links point there). Other builds' caches stay.
+pub fn clear_decoded_cache(dir: &std::path::Path, keep: bool) {
+    DECODED_DIRS.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| x != dir);
+    if let Some(m) = DECODED.get() {
+        let slots: Vec<DecodedSlot> = m.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+        for s in slots {
+            let mut g = s.lock().unwrap_or_else(|e| e.into_inner());
+            if g.as_ref().is_some_and(|(p, _, _)| p.starts_with(dir)) {
+                *g = None;
+            }
+        }
+    }
+    if !keep {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Makes `out` show the decoded manifests of `cache`: a symbolic link (hard links of every file
+/// where there are none). False when neither works.
+fn point_to_decoded(cache: &std::path::Path, out: &std::path::Path) -> bool {
+    if std::fs::symlink_metadata(out).is_ok_and(|m| m.file_type().is_symlink()) {
+        let _ = std::fs::remove_file(out);
+    } else {
+        let _ = std::fs::remove_dir_all(out);
+    }
+    // (an absolute target: a relative one would resolve from the link's folder)
+    let abs = std::path::absolute(cache).unwrap_or_else(|_| cache.to_path_buf());
+    let cache = abs.as_path();
+    #[cfg(unix)]
+    if std::os::unix::fs::symlink(cache, out).is_ok() {
+        return true;
+    }
+    let Ok(rd) = std::fs::read_dir(cache) else { return false };
+    let names: Vec<std::ffi::OsString> = rd.flatten().map(|e| e.file_name()).collect();
+    if std::fs::create_dir_all(out).is_err() {
+        return false;
+    }
+    let linked = crate::prefetch::par_map(&names, |f| std::fs::hard_link(cache.join(f), out.join(f)).is_ok());
+    if linked.iter().all(|x| *x) {
+        return true;
+    }
+    let _ = std::fs::remove_dir_all(out);
+    false
+}
+
 /// Decodes every component manifest of an extracted update metadata directory into `out` (plain XML).
 pub fn decode_manifests(root: &std::path::Path, meta: &std::path::Path, out: &std::path::Path) -> Result<(usize, usize)> {
+    decode_manifests_ext(root, meta, out, false)
+}
+
+/// `decode_manifests`; with `cached` and a cache directory set (`set_decoded_cache`) the decoded
+/// files are kept for further images of the build (see `DECODED`) and `out` becomes a link to them.
+fn decode_manifests_ext(root: &std::path::Path, meta: &std::path::Path, out: &std::path::Path, cached: bool) -> Result<(usize, usize)> {
+    // (the cache of the build whose job directory holds `out`)
+    let cache_root = if cached {
+        DECODED_DIRS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|d| d.parent().is_some_and(|j| out.starts_with(j))).cloned()
+    } else {
+        None
+    };
+    let cached = cache_root.is_some();
+    let t0 = std::time::Instant::now();
     let base = crate::cbs::manifest_base(root)?;
-    std::fs::create_dir_all(out)?;
-    let (mut ok, mut bad) = (0usize, 0usize);
-    for e in std::fs::read_dir(meta)?.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
-        if !name.to_ascii_lowercase().ends_with(".manifest") {
-            continue;
+    let t_base = t0.elapsed();
+    let mut names: Vec<(String, u64)> = std::fs::read_dir(meta)?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().to_ascii_lowercase().ends_with(".manifest"))
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.metadata().map(|m| m.len()).unwrap_or(u64::MAX)))
+        .collect();
+    names.sort();
+    // the same metadata (names and sizes) decoded with the same base gives the same files
+    let key = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        base.hash(&mut h);
+        names.hash(&mut h);
+        cache_root.hash(&mut h);
+        h.finish()
+    };
+    let slot = DECODED.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).entry(key).or_default().clone();
+    let mut done = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((cache, ok, bad)) = done.as_ref()
+        && cached
+        && cache.is_dir()
+        && point_to_decoded(cache, out)
+    {
+        log::debug!(target: "lean11_timing", "decode manifests: {ok} from {} in {:.1} s", cache.display(), t0.elapsed().as_secs_f64());
+        if *bad > 0 {
+            log::warn!("{bad} manifests of {} could not be decoded (named when they were decoded first)", meta.display());
         }
-        match crate::cbs::decode_manifest(&base, &std::fs::read(e.path())?) {
+        return Ok((*ok, *bad));
+    }
+    // decoded into the cache's directory next to the work directory (same file system), else into out
+    let cache = cache_root.map(|d| d.join(format!("{key:016x}")));
+    let target = match &cache {
+        Some(c) => {
+            let _ = std::fs::remove_dir_all(c);
+            c.clone()
+        }
+        None => {
+            if std::fs::symlink_metadata(out).is_ok_and(|m| m.file_type().is_symlink()) {
+                let _ = std::fs::remove_file(out);
+            }
+            out.to_path_buf()
+        }
+    };
+    std::fs::create_dir_all(&target)?;
+    let out_final = out;
+    let out = target.as_path();
+    let names: Vec<String> = names.into_iter().map(|(n, _)| n).collect();
+    // (decoded in parallel, HL-313; a read or write error stops like before)
+    let res = crate::prefetch::par_map(&names, |name| -> Result<bool> {
+        match crate::cbs::decode_manifest(&base, &std::fs::read(meta.join(name))?) {
             Ok(xml) => {
-                std::fs::write(out.join(&name), xml)?;
-                ok += 1;
+                std::fs::write(out.join(name), xml)?;
+                Ok(true)
             }
             Err(err) => {
                 log::warn!("{name}: {err}");
-                bad += 1;
+                Ok(false)
             }
+        }
+    });
+    let (mut ok, mut bad) = (0usize, 0usize);
+    for r in res {
+        if r? {
+            ok += 1;
+        } else {
+            bad += 1;
+        }
+    }
+    log::debug!(target: "lean11_timing", "decode manifests: base {:.1} s, {} manifests in {:.1} s ({} threads)", t_base.as_secs_f64(), names.len(), (t0.elapsed() - t_base).as_secs_f64(), crate::prefetch::threads());
+    if cache.is_some() {
+        if point_to_decoded(out, out_final) {
+            *done = Some((out.to_path_buf(), ok, bad));
+        } else {
+            // (no link possible: the decoded files move into the work directory)
+            let _ = std::fs::remove_dir_all(out_final);
+            std::fs::rename(out, out_final)?;
         }
     }
     Ok((ok, bad))
@@ -12591,11 +13109,16 @@ pub fn write_plan_with(root: &std::path::Path, meta: &std::path::Path, dir: &std
 pub fn write_plan_enable(root: &std::path::Path, meta: &std::path::Path, dir: &std::path::Path, extra_roots: &[(String, crate::servicing::State)], enable: &[String]) -> Result<String> {
     use crate::servicing::{self, State};
     use std::fmt::Write as _;
+    // (HL-313: where the plan's time goes)
+    let t0 = std::time::Instant::now();
     let mut store = crate::cbs::Store::open(root)?;
     store.enable_features.extend(enable.iter().map(|f| f.to_ascii_lowercase()));
     let base = crate::cbs::manifest_base(root)?;
+    let t_store = t0.elapsed();
     let meta = servicing::MetaDir::open(meta)?;
+    let t_meta = t0.elapsed() - t_store;
     let plan = servicing::plan_with(&store, &meta, &base, extra_roots)?;
+    log::debug!(target: "lean11_timing", "plan: image store {:.1} s, update metadata {:.1} s, planning {:.1} s", t_store.as_secs_f64(), t_meta.as_secs_f64(), (t0.elapsed() - t_store - t_meta).as_secs_f64());
     std::fs::create_dir_all(dir)?;
     let mut t = String::new();
     for p in plan.packages.values() {
@@ -12735,6 +13258,8 @@ pub fn install_package_enable(root: &std::path::Path, pkg: &std::path::Path, wor
 
 fn install_inner(root: &std::path::Path, lcu: &std::path::Path, checkpoint: Option<&std::path::Path>, work: &std::path::Path, ssu_only: bool, enable: &[String]) -> Result<String> {
     std::fs::create_dir_all(work)?;
+    let tag = work.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut ph = crate::timing::Phase::new(format!("{tag}: open + metadata"));
     let tmp = work.join("tmp");
     let update = crate::sxs_payload::UpdatePackage::open(lcu, &tmp)?;
     let meta = work.join("lcu");
@@ -12786,10 +13311,12 @@ fn install_inner(root: &std::path::Path, lcu: &std::path::Path, checkpoint: Opti
         }
         _ => None,
     };
-    let (n_dec, n_bad) = decode_manifests(root, &meta, &work.join("lcu-xml"))?;
+    ph.next(format!("{tag}: decode manifests"));
+    let (n_dec, n_bad) = decode_manifests_ext(root, &meta, &work.join("lcu-xml"), true)?;
     if n_bad > 0 {
         anyhow::bail!("{n_bad} update manifests could not be decoded");
     }
+    ph.next(format!("{tag}: plan: servicing stack"));
     // the servicing stack CAB inside the MSU gets its own plan (plan-ssu next to the plan)
     if let Some(e) = update.package.entries().iter().find(|e| {
         let n = e.name.to_ascii_lowercase();
@@ -12809,6 +13336,7 @@ fn install_inner(root: &std::path::Path, lcu: &std::path::Path, checkpoint: Opti
     for m in [CHECKPOINT_STAGED, CHECKPOINT_PACKAGES] {
         let _ = std::fs::remove_file(work.join("plan").join(m));
     }
+    ph.next(format!("{tag}: plan"));
     let planned = if ssu_only && work.join("plan-ssu").is_dir() {
         Err(anyhow::anyhow!("servicing stack only (no matching parent in WinPE)"))
     } else {
@@ -12834,9 +13362,12 @@ fn install_inner(root: &std::path::Path, lcu: &std::path::Path, checkpoint: Opti
     drop(update);
     let out = work.join("out");
     let _ = std::fs::remove_dir_all(&out);
+    ph.next(format!("{tag}: payload"));
     update_payload_cmd(root, lcu, &work.join("plan"), &out, checkpoint)?;
+    ph.next(format!("{tag}: merge overlay"));
     let merged = merge_overlay(root, &out)?;
     let _ = std::fs::remove_dir_all(&tmp);
+    ph.next(format!("{tag}: prune"));
     let pruned = prune_superseded_winpe(root)?.map(|s| format!("; {s}")).unwrap_or_default();
     Ok(format!("{n_dec} manifests, plan: {plan_summary}; {merged}{pruned}"))
 }
@@ -12971,6 +13502,7 @@ const PAYLOAD_REPORTS: [&str; 12] = ["REFLECT-ORDER.tsv", "SECURITY.tsv", "DELET
 /// path of DELETED.txt, copies the overlay files over (existing folder spelling kept), then turns
 /// every projected file of LINKS.tsv into a hard link of its WinSxS payload file.
 pub fn merge_overlay(root: &std::path::Path, out: &std::path::Path) -> Result<String> {
+    let mut ph = crate::timing::Phase::new("merge: deletions");
     let mut dir_cache = DirCache::new();
     let (mut n_del, mut n_files, mut n_links) = (0usize, 0usize, 0usize);
     for line in std::fs::read_to_string(out.join("DELETED.txt")).unwrap_or_default().lines() {
@@ -12984,6 +13516,7 @@ pub fn merge_overlay(root: &std::path::Path, out: &std::path::Path) -> Result<St
             n_del += 1;
         }
     }
+    ph.next("merge: files");
     let mut stack = vec![out.to_path_buf()];
     while let Some(dir) = stack.pop() {
         for e in std::fs::read_dir(&dir)?.flatten() {
@@ -12996,7 +13529,7 @@ pub fn merge_overlay(root: &std::path::Path, out: &std::path::Path) -> Result<St
                 let real = image_path(&mut dir_cache, root, &rel, false).unwrap_or_else(|| rel.clone());
                 if !root.join(&real).is_dir() {
                     std::fs::create_dir_all(root.join(&real))?;
-                    dir_cache.clear();
+                    dir_cache_add(&mut dir_cache, root, &real);
                 }
                 stack.push(p);
                 continue;
@@ -13006,33 +13539,96 @@ pub fn merge_overlay(root: &std::path::Path, out: &std::path::Path) -> Result<St
             let dest = root.join(&real);
             if !dest.parent().unwrap().is_dir() {
                 std::fs::create_dir_all(dest.parent().unwrap())?;
-                // (new folders: the cached listings are stale now)
-                dir_cache.clear();
+                // (new folders: entered into the cached listings)
+                if let Some((parent, _)) = real.rsplit_once('/') {
+                    dir_cache_add(&mut dir_cache, root, parent);
+                }
             }
             if dest.exists() {
                 std::fs::remove_file(&dest)?;
             }
-            std::fs::copy(&p, &dest).with_context(|| format!("copying {rel}"))?;
+            // moved when the overlay is on the image's file system and the file has no other links
+            // (the overlay is work data, only its reports are read later); else copied (HL-313)
+            if !single_link(&e) || std::fs::rename(&p, &dest).is_err() {
+                std::fs::copy(&p, &dest).with_context(|| format!("copying {rel}"))?;
+            }
             n_files += 1;
         }
     }
+    ph.next("merge: hard links");
     let mut dir_cache = DirCache::new();
     // WinSxS files linked to installed ones first, then the projections and GAC copies of them
     let text: String = ["LINKS.tsv", "LINKS-GAC.tsv", "LINKS-EXTRA.tsv"].iter().map(|n| std::fs::read_to_string(out.join(n)).unwrap_or_default()).collect();
     let mut lines: Vec<&str> = text.lines().collect();
     lines.sort_by_key(|l| !l.to_ascii_lowercase().starts_with("windows/winsxs/"));
+    let mut pairs = Vec::with_capacity(lines.len());
     for line in lines {
         let Some((dest, src)) = line.split_once('\t') else { continue };
         let (Some(d), Some(s)) = (image_path(&mut dir_cache, root, dest, true), image_path(&mut dir_cache, root, src, true)) else { continue };
-        let (d, s) = (root.join(d), root.join(s));
-        if std::fs::read(&d).ok() != std::fs::read(&s).ok() {
+        pairs.push((root.join(d), root.join(s)));
+    }
+    // the byte comparisons on several threads (HL-313: ~40 s on one); linking replaces a file only by
+    // one with the same bytes, so the earlier links do not change a later comparison
+    let same: Vec<std::sync::atomic::AtomicBool> = pairs.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|sc| {
+        for _ in 0..crate::prefetch::threads().min(pairs.len()) {
+            sc.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((d, s)) = pairs.get(i) else { return };
+                    same[i].store(same_content(d, s), std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+        }
+    });
+    for ((d, s), same) in pairs.iter().zip(&same) {
+        if !same.load(std::sync::atomic::Ordering::Relaxed) {
             continue;
         }
-        std::fs::remove_file(&d)?;
-        std::fs::hard_link(&s, &d).with_context(|| format!("linking {}", d.display()))?;
+        std::fs::remove_file(d)?;
+        std::fs::hard_link(s, d).with_context(|| format!("linking {}", d.display()))?;
         n_links += 1;
     }
     Ok(format!("{n_del} deleted, {n_files} files, {n_links} hard links"))
+}
+
+/// Whether the directory entry is a file with a single link (Unix; elsewhere unknown, so false).
+fn single_link(e: &std::fs::DirEntry) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        e.metadata().is_ok_and(|m| m.nlink() == 1)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = e;
+        false
+    }
+}
+
+/// Whether two files have the same bytes (both readable); compares lengths first.
+fn same_content(a: &std::path::Path, b: &std::path::Path) -> bool {
+    use std::io::Read as _;
+    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else { return false };
+    if ma.len() != mb.len() {
+        return false;
+    }
+    let (Ok(mut fa), Ok(mut fb)) = (std::fs::File::open(a), std::fs::File::open(b)) else { return false };
+    let (mut ba, mut bb) = (vec![0u8; 1 << 16], vec![0u8; 1 << 16]);
+    loop {
+        let n = match fa.read(&mut ba) {
+            Ok(n) => n,
+            Err(_) => return false,
+        };
+        if n == 0 {
+            // (b has the same length, so it is at its end too)
+            return true;
+        }
+        if fb.read_exact(&mut bb[..n]).is_err() || ba[..n] != bb[..n] {
+            return false;
+        }
+    }
 }
 
 /// Names (lower case, `/` separators) of the files a manifest gives a writeableType.

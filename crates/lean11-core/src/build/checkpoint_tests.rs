@@ -85,7 +85,7 @@ fn serviced(dir: &Path) -> Result<()> {
         Ok(())
     })?;
     b.export_edition()?;
-    b.job.checkpoint.working = Some(file_digest(&b.working_wim())?);
+    b.job.checkpoint.working = Some(checkpoint_digest(&b.working_wim())?);
     // Stand in for a committed, serviced image without needing real Windows hives.
     b.job.stage = Stage::Serviced;
     b.save()
@@ -146,7 +146,7 @@ fn retry(comp: Compression, keep_work: bool, independent: bool) -> Result<()> {
         assert_eq!(job.checkpoint.working, before.checkpoint.working);
     }
     assert_eq!(
-        Some(file_digest(&b.working_wim())?),
+        Some(checkpoint_digest(&b.working_wim())?),
         before.checkpoint.working
     );
     let rel = format!("sources/{}", comp.file_name());
@@ -172,7 +172,7 @@ fn retry(comp: Compression, keep_work: bool, independent: bool) -> Result<()> {
         .context("installation image missing from ISO")?;
     let image = dir.join(comp.file_name());
     reader.copy_file(&entry, &mut fs::File::create(&image)?)?;
-    assert_eq!(done.checkpoint.media[&rel], file_digest(&image)?);
+    assert_eq!(done.checkpoint.media[&rel], checkpoint_digest(&image)?);
     if independent {
         let status = std::process::Command::new(lean11_wim::TOOL)
             .arg("verify")
@@ -319,4 +319,31 @@ fn rollback_reports_unexpected_scratch_files_without_deleting_them() -> Result<(
     assert_eq!(b.job.stage, Stage::Serviced);
     check_failure(&b.job.operations);
     Ok(())
+}
+
+#[test]
+fn checkpoint_digest_pieces_and_old_records() {
+    use sha2::{Digest, Sha256};
+    let dir = std::env::temp_dir().join(format!("lean11-ckdigest-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("w.bin");
+    let data: Vec<u8> = (0..(2 * CHECKPOINT_CHUNK + 4321) as u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 11) as u8).collect();
+    fs::write(&p, &data).unwrap();
+    let mut all = Sha256::new();
+    for c in data.chunks(CHECKPOINT_CHUNK as usize) {
+        all.update(Sha256::digest(c));
+    }
+    let want = (data.len() as u64, format!("t16:{}", hex::encode(all.finalize())));
+    assert_eq!(checkpoint_digest(&p).unwrap(), want);
+    assert!(digest_matches(&p, &want).unwrap());
+    // a plain SHA-256 record of an older job still verifies
+    assert!(digest_matches(&p, &file_digest(&p).unwrap()).unwrap());
+    let mut changed = data.clone();
+    changed[CHECKPOINT_CHUNK as usize + 7] ^= 1;
+    fs::write(&p, &changed).unwrap();
+    assert!(!digest_matches(&p, &want).unwrap());
+    let empty = dir.join("e.bin");
+    fs::write(&empty, b"").unwrap();
+    assert_eq!(checkpoint_digest(&empty).unwrap(), (0, format!("t16:{}", hex::encode(Sha256::new().finalize()))));
+    fs::remove_dir_all(&dir).unwrap();
 }

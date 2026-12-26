@@ -36,6 +36,8 @@ pub struct Template {
     #[serde(default)]
     pub actions: Vec<Action>,
     pub compression: Compression,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compress_level: Option<u32>,
     pub local_account: bool,
     pub compact: bool,
     #[serde(default)]
@@ -101,6 +103,7 @@ impl Template {
             software: r.software.clone(),
             actions: r.actions.clone(),
             compression: r.compression,
+            compress_level: r.compress_level,
             local_account: r.local_account,
             compact: r.compact,
             no_prompt: r.no_prompt,
@@ -180,6 +183,7 @@ impl Template {
         r.actions = self.actions.clone();
         r.adapt_actions = !self.actions.is_empty();
         r.compression = self.compression;
+        r.compress_level = self.compress_level;
         r.local_account = self.local_account;
         r.compact = self.compact;
         r.no_prompt = self.no_prompt;
@@ -213,11 +217,13 @@ impl Template {
     pub fn load(path: &Path, allow: &crate::recipe_paths::Allow) -> Result<Self> {
         let bytes = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
         let v: serde_json::Value = serde_json::from_slice(&bytes).with_context(|| format!("{} is not JSON", path.display()))?;
-        if v.get("lean11_template").is_some() {
-            let mut t: Template = serde_json::from_value(v).with_context(|| format!("{} is not a valid lean11 template", path.display()))?;
-            if t.lean11_template > VERSION {
-                bail!("{} is a template of a newer lean11 (format {}); update lean11", path.display(), t.lean11_template);
+        if let Some(format) = v.get("lean11_template") {
+            // the format is checked before the fields: a newer template may carry fields this build
+            // does not know, and the strict parse would hide the real reason behind a generic error
+            if let Some(n) = format.as_u64().filter(|&n| n > VERSION as u64) {
+                bail!("{} is a template of a newer lean11 (format {n}); update lean11", path.display());
             }
+            let mut t: Template = serde_json::from_value(v).with_context(|| format!("{} is not a valid lean11 template", path.display()))?;
             crate::recipe_paths::resolve(path, t.driver_inputs(), allow)?;
             Ok(t)
         } else if v.get("source").is_some() {
@@ -310,6 +316,22 @@ mod tests {
     }
 
     #[test]
+    fn compress_level_follows_the_template() {
+        let mut r = recipe_for(Mode::Lean, PathBuf::from("x.iso"), PathBuf::from("y.iso"));
+        // (an unset level is left out, so older recipes and their digests stay the same)
+        assert!(!serde_json::to_string(&Template::from_recipe(&r)).unwrap().contains("compress_level"));
+        r.compress_level = Some(20);
+        let t: Template = serde_json::from_str(&serde_json::to_string(&Template::from_recipe(&r)).unwrap()).unwrap();
+        let mut other = recipe_for(Mode::Lean, PathBuf::from("a.iso"), PathBuf::from("b.iso"));
+        t.apply(&mut other);
+        assert_eq!(other.compress_level, Some(20));
+        other.compress_level = Some(0);
+        assert!(other.validate().is_err());
+        other.compress_level = Some(101);
+        assert!(other.validate().is_err());
+    }
+
+    #[test]
     fn label_follows_the_template() {
         let mut r = recipe_for(Mode::Custom, PathBuf::from("x.iso"), PathBuf::from("y.iso"));
         r.label = Some("OLD".into());
@@ -346,6 +368,17 @@ mod tests {
         // a changed installer is refused
         std::fs::write(b.join("tool.msi"), b"other").unwrap();
         assert!(Template::load(&b.join("t.json"), &crate::recipe_paths::Allow::No).unwrap_err().to_string().contains("does not match"));
+    }
+
+    #[test]
+    fn newer_format_names_the_version_not_the_unknown_field() {
+        let dir = std::env::temp_dir().join(format!("lean11-tpl-new-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("t.json");
+        std::fs::write(&p, format!("{{\"lean11_template\": {}, \"future_field\": 1}}", VERSION + 1)).unwrap();
+        let e = Template::load(&p, &crate::recipe_paths::Allow::No).unwrap_err().to_string();
+        assert!(e.contains("update lean11"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

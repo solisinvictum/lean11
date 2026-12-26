@@ -1265,6 +1265,39 @@ pub fn manifest_text(root: &Path, component: &str) -> Result<String> {
     }
 }
 
+/// The image's WinSxS manifest folder listed once: `manifest_text` for many components without
+/// reading the folder each time.
+pub struct ManifestIndex {
+    names: Vec<(String, PathBuf)>,
+    root: PathBuf,
+    // (read at the first single hit, like manifest_text does)
+    base: std::cell::OnceCell<Vec<u8>>,
+}
+
+impl ManifestIndex {
+    pub fn open(root: &Path) -> Result<Self> {
+        let dir = lean11_wim::resolve_ci(root, "Windows/WinSxS/Manifests").ok_or_else(|| anyhow!("image has no WinSxS manifests"))?;
+        let names = fs::read_dir(&dir)?.flatten().map(|e| e.path()).filter_map(|p| Some((p.file_name()?.to_string_lossy().to_ascii_lowercase(), p))).collect();
+        Ok(Self { names, root: root.to_path_buf(), base: std::cell::OnceCell::new() })
+    }
+
+    /// Same result as `manifest_text(root, component)`.
+    pub fn text(&self, component: &str) -> Result<String> {
+        let want = component.to_ascii_lowercase();
+        let hits: Vec<&PathBuf> = self.names.iter().filter(|(n, _)| n.starts_with(&want)).map(|(_, p)| p).collect();
+        match hits.as_slice() {
+            [one] => {
+                if self.base.get().is_none() {
+                    let _ = self.base.set(manifest_base(&self.root)?);
+                }
+                read_manifest(one, self.base.get().expect("set above"))
+            }
+            [] => bail!("no manifest starts with {component}"),
+            many => bail!("{} manifests start with {component}", many.len()),
+        }
+    }
+}
+
 /// Owners of WinSxS components from the COMPONENTS hive: component folder (lower case) -> owner pairs
 /// `<package identity>.<update>` (lower case). A component's `c!<deployment>` values name the deployments that
 /// carry it; a deployment's `p!`/`s!`/`i!` values name the package updates that own it.

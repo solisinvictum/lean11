@@ -50,6 +50,7 @@ impl Codec {
             Compression::Fast => Codec { kind: C::Xpress, chunk: 32768, solid: false, level: lean11_codecs::DEFAULT_LEVEL },
             Compression::Lzx => Codec { kind: C::Lzx, chunk: 32768, solid: false, level: lean11_codecs::DEFAULT_LEVEL },
             Compression::Maximum => Codec { kind: C::Lzx, chunk: 32768, solid: false, level: lean11_codecs::MAXIMUM_LEVEL },
+            Compression::Stored => Codec { kind: C::None, chunk: 32768, solid: false, level: lean11_codecs::DEFAULT_LEVEL },
         }
     }
 
@@ -149,6 +150,8 @@ pub struct WimWriter<'a> {
     sources: &'a [&'a Wim],
     table: Vec<u8>,
     metadata: Vec<(ResourceHeader, [u8; 20])>,
+    /// GUID of the archive appended to (kept, as wimlib does when it modifies a WIM)
+    guid: Option<[u8; 16]>,
 }
 
 impl<'a> WimWriter<'a> {
@@ -157,7 +160,42 @@ impl<'a> WimWriter<'a> {
         let f = File::create_new(path).with_context(|| format!("cannot create {}", path.display()))?;
         let mut out = BufWriter::with_capacity(4 << 20, f);
         out.write_all(&[0u8; HEADER_SIZE])?;
-        Ok(WimWriter { out, path: path.to_path_buf(), pos: HEADER_SIZE as u64, codec, sources, table: Vec::new(), metadata: Vec::new() })
+        Ok(WimWriter { out, path: path.to_path_buf(), pos: HEADER_SIZE as u64, codec, sources, table: Vec::new(), metadata: Vec::new(), guid: None })
+    }
+
+    /// Opens the existing archive `path` to append to it (wimlib's default for a modified WIM): its
+    /// data stays where it is, new resources and tables go after its end, and the header is replaced
+    /// last, so the old archive stays valid until then. `sources[0]` must be this archive (for
+    /// `keep_blob`).
+    pub fn append_to(path: &Path, codec: Codec, sources: &'a [&'a Wim]) -> Result<Self> {
+        let src = sources.first().ok_or_else(|| anyhow!("no source archive"))?;
+        if src.path() != path {
+            bail!("{} is not the archive appended to ({})", src.path().display(), path.display());
+        }
+        let mut f = std::fs::OpenOptions::new().read(true).write(true).open(path).with_context(|| format!("cannot open {}", path.display()))?;
+        let pos = f.seek(SeekFrom::End(0))?;
+        if pos < HEADER_SIZE as u64 {
+            bail!("{} is too short for a WIM", path.display());
+        }
+        let out = BufWriter::with_capacity(4 << 20, f);
+        Ok(WimWriter { out, path: path.to_path_buf(), pos, codec, sources, table: Vec::new(), metadata: Vec::new(), guid: Some(src.header().guid) })
+    }
+
+    /// Keeps a blob of `sources[0]` (an archive opened with `append_to`) where it is: only its blob
+    /// table entry is written. Only for blobs of ordinary (not solid), uncompressed data resources; the
+    /// caller passes each blob once, in a deterministic order.
+    pub fn keep_blob(&mut self, b: &Blob) -> Result<()> {
+        let src = self.sources.first().ok_or_else(|| anyhow!("no source archive"))?;
+        let lb = src.lookup().find(&b.hash).ok_or_else(|| anyhow!("blob {} is not in {}", hex(&b.hash), self.path.display()))?;
+        let r = &src.lookup().resources[lb.resource_index];
+        if r.solid || lb.offset != 0 {
+            bail!("blob {} is in a solid resource and cannot be kept in place", hex(&b.hash));
+        }
+        if r.header.flags & (FLAG_METADATA | FLAG_COMPRESSED) != 0 || b.refs == 0 {
+            bail!("blob {} is not an uncompressed, referenced data resource and cannot be kept in place", hex(&b.hash));
+        }
+        self.entry(r.header, b.refs, b.hash);
+        Ok(())
     }
 
     fn append(&mut self, bytes: &[u8]) -> Result<u64> {
@@ -176,9 +214,16 @@ impl<'a> WimWriter<'a> {
         if blobs.is_empty() {
             return Ok(());
         }
+        let mut t = std::time::Instant::now();
+        let r = self.write_blobs_inner(&mut blobs, log);
+        crate::timing(&mut t, &format!("{} blobs", blobs.len()));
+        r
+    }
+
+    fn write_blobs_inner(&mut self, blobs: &mut [Blob], log: Log) -> Result<()> {
         if self.codec.solid {
             blobs.sort_by(|a, b| a.sort_key.cmp(&b.sort_key).then(a.size.cmp(&b.size)).then(a.hash.cmp(&b.hash)));
-            self.write_solid(&blobs, log)
+            self.write_solid(blobs, log)
         } else {
             // source archive order first (sequential reads), then new files
             let sources = self.sources;
@@ -189,7 +234,7 @@ impl<'a> WimWriter<'a> {
                 }
                 BlobSrc::File(p) => (1, 0, (0, 0), p.to_string_lossy().into_owned()),
             });
-            self.write_ordinary(&blobs, log)
+            self.write_ordinary(blobs, log)
         }
     }
 
@@ -214,6 +259,8 @@ impl<'a> WimWriter<'a> {
         let workers = threads(false).min(groups.len());
         let next = AtomicUsize::new(0);
         let written = AtomicUsize::new(0);
+        // workers compressing right now (a big blob borrows the others' share as helpers)
+        let busy = AtomicUsize::new(0);
         // uncompressed bytes held by workers and the reorder buffer
         let inflight = AtomicU64::new(0);
         let failed = AtomicBool::new(false);
@@ -225,7 +272,7 @@ impl<'a> WimWriter<'a> {
         std::thread::scope(|s| {
             for _ in 0..workers {
                 let tx = tx.clone();
-                let (next, written, failed, inflight, groups) = (&next, &written, &failed, &inflight, &groups);
+                let (next, written, failed, inflight, groups, busy) = (&next, &written, &failed, &inflight, &groups, &busy);
                 s.spawn(move || {
                     let mut views: HashMap<usize, View> = HashMap::new();
                     loop {
@@ -245,7 +292,9 @@ impl<'a> WimWriter<'a> {
                                 return;
                             }
                             inflight.fetch_add(blobs[i].size, Ordering::AcqRel);
-                            let piece = make_piece(&blobs[i], codec, sources, &mut views);
+                            busy.fetch_add(1, Ordering::AcqRel);
+                            let piece = make_piece(&blobs[i], codec, sources, &mut views, || workers.saturating_sub(busy.load(Ordering::Acquire)) + 1);
+                            busy.fetch_sub(1, Ordering::AcqRel);
                             if tx.send((i, piece)).is_err() {
                                 return;
                             }
@@ -329,7 +378,10 @@ impl<'a> WimWriter<'a> {
                         if k >= count || failed.load(Ordering::Relaxed) {
                             return;
                         }
-                        while k > written.load(Ordering::Acquire) + workers && !failed.load(Ordering::Relaxed) {
+                        // chunks may finish out of order: a window of two rounds keeps the other
+                        // workers busy while a slow chunk holds up the writer (HL-313; costs at most
+                        // `workers` extra compressed chunks in `pending`)
+                        while k > written.load(Ordering::Acquire) + 2 * workers && !failed.load(Ordering::Relaxed) {
                             std::thread::sleep(std::time::Duration::from_millis(5));
                         }
                         let r = (|| -> Result<Vec<u8>> {
@@ -408,7 +460,7 @@ impl<'a> WimWriter<'a> {
     /// Adds one image's metadata resource (images in order).
     pub fn add_metadata(&mut self, bytes: &[u8]) -> Result<()> {
         let codec = self.codec;
-        let enc = encode_resource(bytes, codec.kind, codec.chunk, ResourceLayout::Ordinary, |k, c| compress_chunk(k, codec.chunk, codec.level, c)).map_err(pe)?;
+        let enc = encode_ordinary(bytes, codec, threads(false))?;
         let at = self.append(&enc.bytes)?;
         let hash: [u8; 20] = Sha1::digest(bytes).into();
         self.metadata.push((ResourceHeader { offset_in_wim: at, flags: enc.header.flags | FLAG_METADATA, ..enc.header }, hash));
@@ -417,6 +469,7 @@ impl<'a> WimWriter<'a> {
 
     /// Writes blob table, XML and integrity table and the final header.
     pub fn finish(mut self, mut xml: XmlInfo, boot_index: u32, integrity: bool) -> Result<()> {
+        let mut t = std::time::Instant::now();
         let metadata = std::mem::take(&mut self.metadata);
         for (h, hash) in &metadata {
             self.entry(*h, 1, *hash);
@@ -430,13 +483,13 @@ impl<'a> WimWriter<'a> {
         let at = self.append(&x)?;
         let xml_data = ResourceHeader { size_in_wim: x.len() as u64, flags: FLAG_METADATA, offset_in_wim: at, uncompressed_size: x.len() as u64 };
         self.out.flush()?;
+        crate::timing(&mut t, "blob table, XML");
         let mut integrity_table = ResourceHeader::default();
         if integrity {
-            let mut f = File::open(&self.path)?;
-            let t = wim_format::integrity::calculate_file(&mut f, check_end, wim_format::integrity::DEFAULT_CHUNK_SIZE, |_, _| Ok(())).map_err(pe)?;
-            let b = t.encode().map_err(pe)?;
+            let b = integrity_table_parallel(&self.path, check_end, wim_format::integrity::DEFAULT_CHUNK_SIZE)?;
             let at = self.append(&b)?;
             integrity_table = ResourceHeader { size_in_wim: b.len() as u64, flags: 0, offset_in_wim: at, uncompressed_size: b.len() as u64 };
+            crate::timing(&mut t, "integrity table");
         }
         let boot_metadata = if boot_index > 0 {
             metadata.get(boot_index as usize - 1).map(|m| m.0).ok_or_else(|| anyhow!("invalid boot index"))?
@@ -450,7 +503,7 @@ impl<'a> WimWriter<'a> {
             version: if self.codec.kind == C::Lzms || self.codec.solid { 0xe00 } else { 0x10d00 },
             flags: self.codec.header_flags() | rp_fix,
             chunk_size: if self.codec.kind == C::None { 0 } else { self.codec.chunk },
-            guid: *uuid::Uuid::new_v4().as_bytes(),
+            guid: self.guid.unwrap_or_else(|| *uuid::Uuid::new_v4().as_bytes()),
             part_number: 1,
             total_parts: 1,
             image_count: metadata.len() as u32,
@@ -461,12 +514,57 @@ impl<'a> WimWriter<'a> {
             integrity_table,
             reserved: [0; 60],
         };
+        // everything the new header points to is on disk before the header (an archive appended to
+        // stays the old one until then)
+        self.out.flush()?;
+        self.out.get_ref().sync_data()?;
         self.out.seek(SeekFrom::Start(0))?;
         self.out.write_all(&header.encode_canonical())?;
         let f = self.out.into_inner().map_err(|e| anyhow!("cannot write {}: {}", self.path.display(), e.error()))?;
         f.sync_all()?;
+        crate::timing(&mut t, "header, sync");
         Ok(())
     }
+}
+
+/// The encoded integrity table of `path[208..check_end]` (SHA-1 per chunk), its chunks hashed on
+/// several threads: the same bytes as `wim_format::integrity::calculate_file` + `encode`.
+fn integrity_table_parallel(path: &Path, check_end: u64, chunk_size: u32) -> Result<Vec<u8>> {
+    const HEADER: u64 = HEADER_SIZE as u64;
+    let checked = check_end.checked_sub(HEADER).ok_or_else(|| anyhow!("integrity range ends inside the header"))?;
+    let chunk = u64::from(chunk_size);
+    let count = usize::try_from(checked.div_ceil(chunk))?;
+    let f = File::open(path)?;
+    let digests: Vec<std::sync::Mutex<Option<std::io::Result<[u8; 20]>>>> = (0..count).map(|_| std::sync::Mutex::new(None)).collect();
+    let next = AtomicUsize::new(0);
+    let threads = threads(false).min(count.max(1));
+    std::thread::scope(|sc| {
+        for _ in 0..threads {
+            sc.spawn(|| {
+                let mut buf = vec![0u8; chunk_size as usize];
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= count {
+                        break;
+                    }
+                    let start = i as u64 * chunk;
+                    let len = (checked - start).min(chunk) as usize;
+                    let r = f.read_exact_at(&mut buf[..len], HEADER + start).map(|()| Sha1::digest(&buf[..len]).into());
+                    *digests[i].lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(r);
+                }
+            });
+        }
+    });
+    let size = 12 + count * 20;
+    let mut b = Vec::with_capacity(size);
+    b.extend_from_slice(&u32::try_from(size)?.to_le_bytes());
+    b.extend_from_slice(&u32::try_from(count)?.to_le_bytes());
+    b.extend_from_slice(&chunk_size.to_le_bytes());
+    for d in digests {
+        let d = d.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner).ok_or_else(|| anyhow!("integrity chunk not hashed"))?;
+        b.extend_from_slice(&d.with_context(|| format!("reading {}", path.display()))?);
+    }
+    Ok(b)
 }
 
 fn gib(b: u64) -> f64 {
@@ -491,7 +589,8 @@ fn read_file_checked(path: &Path, size: u64, hash: &[u8; 20]) -> Result<Vec<u8>>
     Ok(data)
 }
 
-fn make_piece(b: &Blob, codec: Codec, sources: &[&Wim], views: &mut HashMap<usize, View>) -> Result<Piece> {
+/// `helpers`: threads the blob's chunks may use (its own one included), asked when it is compressed.
+fn make_piece(b: &Blob, codec: Codec, sources: &[&Wim], views: &mut HashMap<usize, View>, helpers: impl Fn() -> usize) -> Result<Piece> {
     let data = match &b.src {
         BlobSrc::Wim(s) => {
             let lb = sources[*s].lookup().find(&b.hash).ok_or_else(|| anyhow!("blob {} is missing", hex(&b.hash)))?;
@@ -515,8 +614,47 @@ fn make_piece(b: &Blob, codec: Codec, sources: &[&Wim], views: &mut HashMap<usiz
         }
         BlobSrc::File(p) => read_file_checked(p, b.size, &b.hash)?,
     };
-    let enc = encode_resource(&data, codec.kind, codec.chunk, ResourceLayout::Ordinary, |k, c| compress_chunk(k, codec.chunk, codec.level, c)).map_err(pe)?;
+    let enc = encode_ordinary(&data, codec, helpers())?;
     Ok(Piece { bytes: enc.bytes, header: enc.header })
+}
+
+/// A compressed chunk (None: stored raw) as `encode_resource` wants it.
+type ChunkResult = Result<Option<Vec<u8>>, ParseError>;
+
+/// Blobs from this size have their chunks compressed on several threads (one big file otherwise
+/// keeps a single worker busy at the end of a commit).
+const SPLIT_BLOB: usize = 4 << 20;
+
+/// `encode_resource` of one blob; a big blob's chunks are compressed ahead in parallel and handed to
+/// it in order (each chunk is compressed on its own, so the bytes are the same).
+fn encode_ordinary(data: &[u8], codec: Codec, helpers: usize) -> Result<wim_format::resource_write::EncodedResource> {
+    let cs = codec.chunk as usize;
+    if data.len() < SPLIT_BLOB || helpers < 2 || codec.kind == C::None || cs == 0 || !codec.chunk.is_power_of_two() {
+        return encode_resource(data, codec.kind, codec.chunk, ResourceLayout::Ordinary, |k, c| compress_chunk(k, codec.chunk, codec.level, c)).map_err(pe);
+    }
+    let n = data.len().div_ceil(cs);
+    let done: Vec<std::sync::Mutex<Option<ChunkResult>>> = (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|sc| {
+        for _ in 0..helpers.min(n / 16).max(1) {
+            sc.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= n {
+                        break;
+                    }
+                    let c = &data[i * cs..((i + 1) * cs).min(data.len())];
+                    let r = compress_chunk(codec.kind, codec.chunk, codec.level, c);
+                    *done[i].lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(r);
+                }
+            });
+        }
+    });
+    let mut ahead = done.into_iter();
+    encode_resource(data, codec.kind, codec.chunk, ResourceLayout::Ordinary, |_, _| {
+        ahead.next().and_then(|m| m.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner)).ok_or(ParseError::InvalidParam)?
+    })
+    .map_err(pe)
 }
 
 fn read_range(b: &Blob, range: std::ops::Range<u64>, sources: &[&Wim], views: &mut HashMap<usize, View>, out: &mut Vec<u8>) -> Result<()> {
@@ -561,6 +699,12 @@ pub fn export(src: &Path, index: u32, dest: &Path, compression: Compression, log
 
 /// Exports the given images (in this order) into a new archive; `&[]` exports all of them.
 pub fn export_images(src: &Path, indices: &[u32], dest: &Path, compression: Compression, log: Log) -> Result<()> {
+    export_images_level(src, indices, dest, compression, None, log)
+}
+
+/// `export_images` with another compression level than the codec's default (wimlib's 1-100 scale;
+/// lower is faster and larger).
+pub fn export_images_level(src: &Path, indices: &[u32], dest: &Path, compression: Compression, level: Option<u32>, log: Log) -> Result<()> {
     let wim = Wim::open(src)?;
     let all: Vec<u32> = (1..=wim.image_count()).collect();
     let indices = if indices.is_empty() { &all[..] } else { indices };
@@ -581,7 +725,13 @@ pub fn export_images(src: &Path, indices: &[u32], dest: &Path, compression: Comp
     }
     let xml = wim.xml()?.select_images(indices).map_err(pe)?;
     let boot = indices.iter().position(|&i| i == wim.header().boot_index).map(|p| p as u32 + 1).unwrap_or(0);
-    let codec = Codec::of(compression);
+    let mut codec = Codec::of(compression);
+    if let Some(l) = level {
+        if !(1..=100).contains(&l) {
+            bail!("compression level {l} is not in 1-100");
+        }
+        codec.level = l;
+    }
     let what = if indices.len() == 1 { format!("image {}", indices[0]) } else { format!("{} images", indices.len()) };
     log(&format!("Exporting {what} of {} to {} ({:?}{})", src.display(), dest.display(), codec.kind, if codec.solid { ", solid" } else { "" }));
     let sources = [&wim];
@@ -610,5 +760,38 @@ impl Wim {
         let mut bytes = vec![0u8; h.size_in_wim as usize];
         File::open(self.path())?.read_exact_at(&mut bytes, h.offset_in_wim)?;
         XmlInfo::parse_utf16le(&bytes).map_err(pe)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn integrity_table_parallel_matches_wim_format() {
+        let dir = std::env::temp_dir().join(format!("lean11-integrity-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("x.bin");
+        let data: Vec<u8> = (0..300_007u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        std::fs::write(&p, &data).unwrap();
+        for (end, chunk) in [(300_007u64, 4096u32), (250_000, 65536), (209, 4096), (300_007, 1 << 20)] {
+            let mut f = std::fs::File::open(&p).unwrap();
+            let want = wim_format::integrity::calculate_file(&mut f, end, chunk, |_, _| Ok(())).unwrap().encode().unwrap();
+            assert_eq!(super::integrity_table_parallel(&p, end, chunk).unwrap(), want, "end {end} chunk {chunk}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn encode_ordinary_parallel_matches_serial() {
+        use wim_format::resource::ResourceLayout;
+        use wim_format::resource_write::encode_resource;
+        // compressible but not trivial, with a short last chunk
+        let data: Vec<u8> = (0..(super::SPLIT_BLOB + 12_345) as u32).map(|i| ((i / 7) ^ (i.wrapping_mul(31) >> 9)) as u8).collect();
+        for kind in [super::C::Lzx, super::C::Xpress] {
+            let codec = super::Codec { kind, chunk: 32768, level: 50, solid: false };
+            let par = super::encode_ordinary(&data, codec, 8).unwrap();
+            let ser = encode_resource(&data, kind, 32768, ResourceLayout::Ordinary, |k, c| super::compress_chunk(k, 32768, 50, c)).unwrap();
+            assert_eq!(par.bytes, ser.bytes);
+            assert_eq!(par.header, ser.header);
+        }
     }
 }

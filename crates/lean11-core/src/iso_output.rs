@@ -5,7 +5,6 @@ use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 pub(super) struct PublishedIso {
@@ -275,10 +274,20 @@ fn validate_iso(file: &mut File, len: u64) -> Result<()> {
     Ok(())
 }
 
+/// SHA-256 of everything `reader` yields (ring's assembly kernels: the ISO is 5-8 GB; HL-313).
 pub(super) fn sha256_reader(reader: &mut impl Read) -> Result<String> {
-    let mut hash = Sha256::new();
-    std::io::copy(reader, &mut hash)?;
-    Ok(hex::encode(hash.finalize()))
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = vec![0u8; 4 << 20];
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
+        hash.update(&buf[..n]);
+    }
+    Ok(hex::encode(hash.finish()))
 }
 
 #[cfg(test)]

@@ -196,20 +196,20 @@ fn copy_items(y: &Inf, sec: &str) -> Result<Vec<CopyItem>> {
     for entry in y.directive_values(sec, "CopyFiles") {
         let entry = entry.trim().to_string();
         if let Some(f) = entry.strip_prefix('@') {
-            let Some((img, lock)) = copy_dest(y, &strings, "DefaultDestDir")? else { continue };
-            let name = inf::subst(f.trim(), &strings);
+            let Some((img, lock)) = copy_dest(y, strings, "DefaultDestDir")? else { continue };
+            let name = inf::subst(f.trim(), strings);
             crate::drivers::check_component(&name)?;
             out.push(CopyItem { image: format!("{img}/{name}"), lock: format!("{lock}/{name}"), source: name });
             continue;
         }
-        let Some((img, lock)) = copy_dest(y, &strings, &entry)? else { continue };
+        let Some((img, lock)) = copy_dest(y, strings, &entry)? else { continue };
         for line in y.section(&entry).unwrap_or_default() {
             let dest = line.key.clone().or_else(|| line.fields.first().cloned()).unwrap_or_default();
-            let dest = inf::subst(dest.trim(), &strings);
+            let dest = inf::subst(dest.trim(), strings);
             if dest.is_empty() {
                 continue;
             }
-            let src = if line.key.is_some() { line.fields.first() } else { line.fields.get(1) }.map(|s| inf::subst(s.trim(), &strings)).filter(|s| !s.is_empty()).unwrap_or_else(|| dest.clone());
+            let src = if line.key.is_some() { line.fields.first() } else { line.fields.get(1) }.map(|s| inf::subst(s.trim(), strings)).filter(|s| !s.is_empty()).unwrap_or_else(|| dest.clone());
             crate::drivers::check_component(&dest)?;
             out.push(CopyItem { image: format!("{img}/{dest}"), lock: format!("{lock}/{dest}"), source: src });
         }
@@ -221,10 +221,10 @@ fn copy_items(y: &Inf, sec: &str) -> Result<Vec<CopyItem>> {
 /// 0x2 copies outside the store, 0x1 both, 0x4 registry outside HKR, 0x8 legacy co-installers,
 /// 0x100 Include/Needs, 0x400 an Include= INF missing from the image, 0x800 a Needs= section not
 /// found in the INF or its included INFs, 0x1000 UMDF service.
-pub fn status_flags(y: &Inf, load: &dyn Fn(&str) -> Option<Inf>) -> u32 {
+pub fn status_flags(y: &Inf, load: &dyn Fn(&str) -> Option<std::rc::Rc<Inf>>) -> u32 {
     let strings = y.strings();
     let mut sf = 0u32;
-    let mut included: Vec<Inf> = Vec::new();
+    let mut included: Vec<std::rc::Rc<Inf>> = Vec::new();
     let key_is = |l: &inf::InfLine, k: &str| l.key.as_deref().is_some_and(|x| x.trim().eq_ignore_ascii_case(k));
     for (_, lines) in &y.sections {
         for l in lines {
@@ -234,7 +234,7 @@ pub fn status_flags(y: &Inf, load: &dyn Fn(&str) -> Option<Inf>) -> u32 {
                     let v = v.trim();
                     let sec = if v.starts_with('@') { "DefaultDestDir" } else { v };
                     let line = y.directives("DestinationDirs", sec).next().or_else(|| y.directives("DestinationDirs", "DefaultDestDir").next());
-                    let dirid = line.and_then(|l| l.fields.first()).map(|d| ua::inf_num(&inf::subst(d, &strings)));
+                    let dirid = line.and_then(|l| l.fields.first()).map(|d| ua::inf_num(&inf::subst(d, strings)));
                     match dirid {
                         Some(13) => sf |= 0x20,
                         Some(_) => sf |= 0x2,
@@ -245,7 +245,7 @@ pub fn status_flags(y: &Inf, load: &dyn Fn(&str) -> Option<Inf>) -> u32 {
             if key_is(l, "AddReg") || key_is(l, "DelReg") {
                 for rs in &l.fields {
                     for r in y.section(rs.trim()).unwrap_or_default() {
-                        if r.fields.first().is_some_and(|x| !inf::subst(x, &strings).trim().eq_ignore_ascii_case("HKR")) {
+                        if r.fields.first().is_some_and(|x| !inf::subst(x, strings).trim().eq_ignore_ascii_case("HKR")) {
                             sf |= 0x4;
                         }
                     }
@@ -313,7 +313,7 @@ pub fn import(root: &Path, snap: &Snapshot, pkgs: &[Package], arch: Arch, opt: &
         Arch::Arm64 => 12,
     };
     // Include= INFs of the image (mf.inf ...)
-    let load = |n: &str| -> Option<Inf> { find_ci(&inf_dir, n).and_then(|p| std::fs::read(p).ok()).map(|b| Inf::from_bytes(&b)) };
+    let load = |n: &str| -> Option<std::rc::Rc<Inf>> { find_ci(&inf_dir, n).and_then(|p| std::fs::read(p).ok()).map(|b| std::rc::Rc::new(Inf::from_bytes(&b))) };
     let mut out = Vec::new();
     for p in order {
         let raw = snap.read_verified(&p.inf)?;
@@ -350,7 +350,7 @@ pub fn import(root: &Path, snap: &Snapshot, pkgs: &[Package], arch: Arch, opt: &
         for sec in ["SourceDisksFiles".to_string(), format!("SourceDisksFiles.{}", arch.name()), format!("SourceDisksFiles.NT{}", arch.name())] {
             for l in y.section(&sec).unwrap_or_default() {
                 if let Some(k) = &l.key {
-                    let k = inf::subst(k, &strings).trim().to_string();
+                    let k = inf::subst(k, strings).trim().to_string();
                     spelled.entry(k.to_lowercase()).or_insert(k);
                 }
             }
@@ -359,7 +359,7 @@ pub fn import(root: &Path, snap: &Snapshot, pkgs: &[Package], arch: Arch, opt: &
         let mut files: Vec<(String, String)> = vec![(inf_file.clone(), p.inf.clone())];
         let cat_name = [format!("CatalogFile.NT{}", arch.name()), "CatalogFile.NT".into(), "CatalogFile".into()]
             .iter()
-            .find_map(|k| y.version_value(k).map(|v| inf::subst(v, &strings).trim().to_string()))
+            .find_map(|k| y.version_value(k).map(|v| inf::subst(v, strings).trim().to_string()))
             .filter(|v| !v.is_empty());
         if let (Some(c), Some(src)) = (&cat_name, &p.catalog) {
             files.push((c.clone(), src.clone()));
@@ -381,7 +381,7 @@ pub fn import(root: &Path, snap: &Snapshot, pkgs: &[Package], arch: Arch, opt: &
         }
 
         // node: boot critical class -> SYSTEM
-        let class = y.version_value("ClassGuid").map(|g| format!("{{{}}}", inf::subst(g, &strings).trim().trim_matches(['{', '}']).to_ascii_lowercase())).unwrap_or_default();
+        let class = y.version_value("ClassGuid").map(|g| format!("{{{}}}", inf::subst(g, strings).trim().trim_matches(['{', '}']).to_ascii_lowercase())).unwrap_or_default();
         let class_new = !class.is_empty() && sys.key(&format!("{ccs}\\Control\\Class\\{class}"))?.is_none();
         let critical = !class.is_empty() && sys.get(&format!("{ccs}\\Control\\Class\\{class}\\Properties\\{CLASS_PROPS}\\0003"), "")?.is_some_and(|d| d.data.first().is_some_and(|b| *b != 0));
         rec.node = if critical || drv.is_none() { "SYSTEM" } else { "DRIVERS" };
@@ -470,7 +470,7 @@ pub fn import(root: &Path, snap: &Snapshot, pkgs: &[Package], arch: Arch, opt: &
             }
             h.set(&to, "CatalogAttributes", &RegData::dword(ca))?;
         }
-        if let Some(g) = y.version_value("ExtensionId").map(|g| inf::subst(g, &strings))
+        if let Some(g) = y.version_value("ExtensionId").map(|g| inf::subst(g, strings))
             && let Ok(u) = ua::uuid_bytes_le(&g)
         {
             h.set(&to, "ExtensionId", &RegData { kind: 3, data: u.to_vec() })?;
@@ -488,7 +488,7 @@ pub fn import(root: &Path, snap: &Snapshot, pkgs: &[Package], arch: Arch, opt: &
         if let Some(floor) = os_version_floor(&y, arch.name(), build) {
             h.set(&to, "OsVersionFloor", &RegData::dword(floor))?;
         }
-        h.set(&to, "Provider", &RegData::sz(&y.version_value("Provider").map(|v| inf::subst(v, &strings).trim().to_string()).unwrap_or_default()))?;
+        h.set(&to, "Provider", &RegData::sz(&y.version_value("Provider").map(|v| inf::subst(v, strings).trim().to_string()).unwrap_or_default()))?;
         match report.and_then(|r| r.signature.as_ref()) {
             Some(s) if signed => {
                 h.set(&to, "SignerName", &RegData::sz(&s.signer))?;
@@ -595,7 +595,7 @@ fn store_hash(data: &[u8]) -> String {
 
 /// The INF's strings with the DIRIDs this importer resolves (`%13%` the store folder).
 fn dirid_strings(y: &Inf, dir: &str) -> HashMap<String, String> {
-    let mut s = y.strings();
+    let mut s = y.strings().clone();
     s.insert("13".into(), format!("%SystemRoot%\\System32\\DriverStore\\FileRepository\\{dir}"));
     s.insert("12".into(), "%SystemRoot%\\System32\\drivers".into());
     s.insert("11".into(), "%SystemRoot%\\System32".into());
@@ -646,7 +646,7 @@ fn reflect(
     cfgs: &[String],
     arch: Arch,
     recs: &[StoreFile],
-    load: &dyn Fn(&str) -> Option<Inf>,
+    load: &dyn Fn(&str) -> Option<std::rc::Rc<Inf>>,
     now: std::time::SystemTime,
     rec: &mut Imported,
 ) -> Result<()> {
@@ -673,13 +673,13 @@ fn reflect(
             } else {
                 match load(&yinf) {
                     Some(i) => {
-                        let s = i.strings();
+                        let s = i.strings().clone();
                         (Some(i), s)
                     }
                     None => continue,
                 }
             };
-            let x = inc.as_ref().unwrap_or(y);
+            let x = inc.as_deref().unwrap_or(y);
             for rs in x.directive_values(&ysec, "AddReg") {
                 for line in x.section(&rs).unwrap_or_default() {
                     if yinf == own {
@@ -760,8 +760,8 @@ fn reflect(
             if yinf != own && inc.is_none() {
                 continue;
             }
-            let x = inc.as_ref().unwrap_or(y);
-            let xs = if yinf == own { ystrings.clone() } else { x.strings() };
+            let x = inc.as_deref().unwrap_or(y);
+            let xs = if yinf == own { ystrings.clone() } else { x.strings().clone() };
             let owner = if yinf == own { oem.to_string() } else { yinf.clone() };
             for line in x.directives(&ysec, "AddService") {
                 let Some(svc) = line.fields.first().map(|s| inf::subst(s, &xs).trim().to_string()).filter(|s| !s.is_empty()) else { continue };

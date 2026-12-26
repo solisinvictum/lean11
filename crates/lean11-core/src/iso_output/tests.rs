@@ -1,4 +1,5 @@
 use super::*;
+use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::sync::mpsc::{self, Receiver, Sender};
 
@@ -359,4 +360,23 @@ fn existing_symlinks_and_their_targets_are_preserved() {
         }
         fs::remove_file(&out).unwrap();
     }
+}
+
+#[test]
+fn sha256_reader_matches_sha2() {
+    assert_eq!(sha256_reader(&mut &b"abc"[..]).unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    let big: Vec<u8> = (0..(9u32 << 20)).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect();
+    assert_eq!(sha256_reader(&mut &big[..]).unwrap(), hex::encode(Sha256::digest(&big)));
+    // an interrupted read is retried, not reported
+    struct Flaky<'a>(&'a [u8], bool);
+    impl std::io::Read for Flaky<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.1 = !self.1;
+            if self.1 {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            self.0.read(buf)
+        }
+    }
+    assert_eq!(sha256_reader(&mut Flaky(&big, false)).unwrap(), hex::encode(Sha256::digest(&big)));
 }

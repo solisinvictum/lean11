@@ -13,7 +13,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, anyhow, bail};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 pub mod github;
 pub mod openssh;
@@ -579,7 +578,8 @@ pub fn fetch_as(
 pub fn sha256_file(path: &Path, progress: Progress) -> Result<String> {
     let mut f = File::open(path)?;
     let total = f.metadata()?.len();
-    let mut h = Sha256::new();
+    // (ring's assembly SHA-256: update files are several GB and are checked on every build; HL-313)
+    let mut h = ring::digest::Context::new(&ring::digest::SHA256);
     let mut buf = vec![0u8; 4 << 20];
     let mut done = 0;
     loop {
@@ -591,12 +591,27 @@ pub fn sha256_file(path: &Path, progress: Progress) -> Result<String> {
         done += n as u64;
         progress(done, Some(total));
     }
-    Ok(hex::encode(h.finalize()))
+    Ok(hex::encode(h.finish()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sha256_file_matches_sha2() {
+        use sha2::{Digest, Sha256};
+        let dir = std::env::temp_dir().join(format!("lean11-sha256-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("f");
+        std::fs::write(&p, b"abc").unwrap();
+        assert_eq!(sha256_file(&p, &mut |_, _| {}).unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        // larger than one read buffer
+        let big: Vec<u8> = (0..(9u32 << 20)).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect();
+        std::fs::write(&p, &big).unwrap();
+        assert_eq!(sha256_file(&p, &mut |_, _| {}).unwrap(), hex::encode(Sha256::digest(&big)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn product_id_from_page() {

@@ -3,6 +3,29 @@
 Release notes of every version, newest first. The release workflow publishes the section of a tag as its
 GitHub release text (a tag without a section fails the release).
 
+## v0.8.0
+
+### New
+- `--compress-level N` (1-100, also `compress_level` in recipes and templates) sets the level of the final compression. Lower levels compress faster and give a larger image: with the default recovery compression, `--compress-level 20` compressed a 25H2 image about a third faster (476 s instead of 706 s) for a 2 % larger ISO (7.47 instead of 7.33 GiB). Without the option nothing changes (level 50, 100 with `--compression maximum`), and recipes and templates without it stay the same.
+
+### Faster builds
+A 25H2 Lean build with `--netfx3 --updates` takes about 31 % less time: 25:40 instead of 37:25 on a 32-thread Xeon (22:06 with `--compress-level 20`). The images are the same as before: every test build was compared file by file, including security descriptors and registry hives, with the image of the previous version. Most of the gain comes from:
+- Integrating updates (1015 s to 655 s): the update's manifests and component files are read, decoded and written on several threads, decoded manifests are shared between the images, the Windows image is extracted while the update catalog is asked and the cache is checked, and the catalog lookups and download checks run side by side.
+- Removing components (171 s to 32 s): the working image between the steps is stored uncompressed, and changes are appended to it instead of rewriting it.
+- Compressing (904 s to 706 s): restored CPU prefetch hints in the LZMS compressor that were lost in its port to Rust, and two rounds of chunks are compressed at once.
+- Checksums (the ISO, the saved progress and the update cache) use a faster SHA-256 on processors without SHA instructions.
+
+The parallel steps use more memory: about 29 GB at the peak with 32 threads (26 GB before); lean11 starts fewer threads on smaller machines. The update catalog's UUP dump cross-check no longer holds up a build when UUP dump answers slowly.
+
+### Changed
+- `--compression` and `--compress-level` now also apply to a build started with `--recipe` (they were ignored there); with `--resume` they are refused, the saved build keeps its settings.
+- On Linux the memory limit of a container or systemd unit (cgroup v2) counts as the available memory, so lean11 starts fewer threads and services the images one after the other there instead of running out of memory.
+
+### Tested
+Built from the 25H2 ISO (Lean, `--netfx3 --updates`) on Linux and on Windows 11 as the host, and installed in VMs: setup finishes, `DISM /ScanHealth` finds no corruption, .NET 3.5 runs, recovery is enabled, and Windows Update offers only the Defender platform update. A build in a systemd unit limited to 10 GB of memory finished without running out of memory (7.7 GB at the peak, the images serviced one after the other). The TUI was tested on Linux, macOS, Windows 10 (also the legacy console) and Windows 11.
+
+**Full Changelog**: https://github.com/solisinvictum/lean11/compare/v0.7.0...v0.8.0
+
 ## v0.7.0
 
 ### New

@@ -129,6 +129,7 @@ unattended setup passwords. On Windows, staging inherits permissions from the ou
 lean11 tui                                   # wizard: mode, source/download, edition, components, privacy, custom, software, drivers, settings
 lean11 download --lang de-DE --out ~/iso          # latest Windows 11 ISO from Microsoft (x64; --arch arm64 for ARM PCs)
 lean11 build Win11.iso --out lean11.iso      # Lean11 (serviceable), recovery ESD
+lean11 build Win11.iso --compress-level 20 --out lean11.iso   # final compression ~1/3 faster, image ~4 % larger (1-100, default 50)
 lean11 build Win11.iso --mode core --accept-core --out lean11-core.iso
 lean11 build Win11.iso --mode custom --enable clipchamp --core --accept-core --turbo --out custom.iso
 lean11 build Win11.iso --mode custom --ssh-key ~/.ssh/id_ed25519.pub --out remote.iso   # SSH as Administrator after setup

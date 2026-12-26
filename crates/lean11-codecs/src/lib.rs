@@ -79,6 +79,26 @@ impl Drop for Decompressor {
 
 use generated::lzms_compress::compressor_ops;
 
+/// wimlib's `prefetchw` (`__builtin_prefetch(p, 1)`), which c2rust drops; scripts/codecs/fix_prefetch.py
+/// puts the calls back into the generated code. Only a hint: it never faults and changes no result.
+#[inline(always)]
+pub(crate) fn prefetchw<T>(p: *const T) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_ET0 }>(p.cast());
+    }
+    #[cfg(target_arch = "x86")]
+    unsafe {
+        core::arch::x86::_mm_prefetch::<{ core::arch::x86::_MM_HINT_ET0 }>(p.cast());
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("prfm pstl1keep, [{0}]", in(reg) p, options(nostack, preserves_flags, readonly));
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
+    let _ = p;
+}
+
 /// Codec of a compressor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {

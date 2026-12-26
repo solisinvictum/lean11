@@ -86,7 +86,40 @@ mod imp {
     pub fn available_memory() -> Option<u64> {
         let m = std::fs::read_to_string("/proc/meminfo").ok()?;
         let kib: u64 = m.lines().find(|l| l.starts_with("MemAvailable:"))?.split_whitespace().nth(1)?.parse().ok()?;
-        Some(kib * 1024)
+        let host = kib * 1024;
+        // in a container or a systemd unit with MemoryMax the cgroup's limit counts, not the host's memory
+        Some(cgroup_room().map_or(host, |c| c.min(host)))
+    }
+
+    /// Room left under the memory limits of this process's cgroup (v2) and its parents: the smallest
+    /// memory.max minus the memory in use on the way to the root; None without cgroup v2 or limits.
+    fn cgroup_room() -> Option<u64> {
+        let own = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+        let rel = own.lines().find_map(|l| l.strip_prefix("0::"))?.trim();
+        let mut dir = std::path::PathBuf::from("/sys/fs/cgroup").join(rel.trim_start_matches('/'));
+        let mut room: Option<u64> = None;
+        loop {
+            if let Some(r) = cgroup_dir_room(&dir) {
+                room = Some(room.map_or(r, |o| o.min(r)));
+            }
+            if dir == std::path::Path::new("/sys/fs/cgroup") || !dir.pop() {
+                break;
+            }
+        }
+        room
+    }
+
+    pub(super) fn cgroup_dir_room(dir: &Path) -> Option<u64> {
+        let max: u64 = std::fs::read_to_string(dir.join("memory.max")).ok()?.trim().parse().ok()?; // "max" = no limit
+        // in use = anonymous memory: the page cache (memory.current counts it too) is given back on demand,
+        // like MemAvailable does on the host
+        let stat = std::fs::read_to_string(dir.join("memory.stat")).ok();
+        let anon = stat.as_deref().and_then(|s| s.lines().find_map(|l| l.strip_prefix("anon "))?.trim().parse::<u64>().ok());
+        let used = match anon {
+            Some(a) => a,
+            None => std::fs::read_to_string(dir.join("memory.current")).ok()?.trim().parse().ok()?,
+        };
+        Some(max.saturating_sub(used))
     }
 
     pub fn is_admin() -> bool {
@@ -219,4 +252,24 @@ pub use imp::{available_memory, fs_info, is_admin, stat_of, volume_id};
 pub fn stat(p: &Path) -> io::Result<Stat> {
     let m = std::fs::symlink_metadata(p)?;
     stat_of(p, &m)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    #[test]
+    fn cgroup_room_counts_anonymous_memory_only() {
+        let d = std::env::temp_dir().join(format!("lean11-cg-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("memory.max"), "1000\n").unwrap();
+        std::fs::write(d.join("memory.current"), "900\n").unwrap();
+        std::fs::write(d.join("memory.stat"), "anon 300\nfile 600\n").unwrap();
+        assert_eq!(super::imp::cgroup_dir_room(&d), Some(700));
+        // without memory.stat the whole memory.current counts
+        std::fs::remove_file(d.join("memory.stat")).unwrap();
+        assert_eq!(super::imp::cgroup_dir_room(&d), Some(100));
+        // no limit
+        std::fs::write(d.join("memory.max"), "max\n").unwrap();
+        assert_eq!(super::imp::cgroup_dir_room(&d), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

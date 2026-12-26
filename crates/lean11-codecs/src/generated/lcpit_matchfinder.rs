@@ -83,7 +83,7 @@ unsafe extern "C" fn build_LCP(
     let mut i: u32_0 = 0 as u32_0;
     while i < n {
         let r: u32_0 = *ISA.offset(i as isize);
-        SA_and_LCP.offset(*ISA.offset(i.wrapping_add(5 as u32_0) as isize) as isize) as *mut u32_0;
+        crate::prefetchw(SA_and_LCP.offset(*ISA.offset(i.wrapping_add(5 as u32_0) as isize) as isize));
         if r > 0 as u32_0 {
             let j: u32_0 = *SA_and_LCP.offset(r.wrapping_sub(1 as u32_0) as isize) & POS_MASK;
             let lim: u32_0 = ({
@@ -129,12 +129,12 @@ unsafe extern "C" fn build_LCPIT(mut intervals: *mut u32_0, mut pos_data: *mut u
         let next_pos: u32_0 = *SA_and_LCP.offset(r as isize) & POS_MASK;
         let next_lcp: u32_0 = *SA_and_LCP.offset(r as isize) & LCP_MASK;
         let top_lcp: u32_0 = *top & LCP_MASK;
-        pos_data.offset(
+        crate::prefetchw(pos_data.offset(
             (*SA_and_LCP.offset(r.wrapping_add(5 as u32_0) as isize)
                 & ((1 as ::core::ffi::c_int as u32_0)
                     << 32 as ::core::ffi::c_int - 6 as ::core::ffi::c_int)
                     .wrapping_sub(1 as u32_0)) as isize,
-        ) as *mut u32_0;
+        ));
         if next_lcp == top_lcp {
             *pos_data.offset(prev_pos as isize) = *top;
         } else if next_lcp > top_lcp {
@@ -189,18 +189,18 @@ unsafe extern "C" fn lcpit_advance_one_byte(
     let mut match_pos: u32_0 = 0;
     let mut matchptr: *mut lz_match = ::core::ptr::null_mut::<lz_match>();
     ref_0 = *pos_data.offset(cur_pos as isize);
-    intervals.offset(
+    crate::prefetchw(intervals.offset(
         (*pos_data.offset(*next.offset(0 as ::core::ffi::c_int as isize) as isize)
             & ((1 as ::core::ffi::c_int as u32_0)
                 << 32 as ::core::ffi::c_int - 6 as ::core::ffi::c_int)
                 .wrapping_sub(1 as u32_0)) as isize,
-    ) as *mut u32_0;
+    ));
     *next.offset(0 as ::core::ffi::c_int as isize) =
         *intervals.offset(*next.offset(1 as ::core::ffi::c_int as isize) as isize) & POS_MASK;
-    pos_data.offset(*next.offset(0 as ::core::ffi::c_int as isize) as isize) as *mut u32_0;
+    crate::prefetchw(pos_data.offset(*next.offset(0 as ::core::ffi::c_int as isize) as isize));
     *next.offset(1 as ::core::ffi::c_int as isize) =
         *pos_data.offset(cur_pos.wrapping_add(3 as u32_0) as isize) & POS_MASK;
-    intervals.offset(*next.offset(1 as ::core::ffi::c_int as isize) as isize) as *mut u32_0;
+    crate::prefetchw(intervals.offset(*next.offset(1 as ::core::ffi::c_int as isize) as isize));
     *pos_data.offset(cur_pos as isize) = 0 as u32_0;
     loop {
         super_ref = *intervals.offset((ref_0 & POS_MASK) as isize);
@@ -266,8 +266,7 @@ unsafe extern "C" fn build_LCP_huge(
     let mut i: u32_0 = 0 as u32_0;
     while i < n {
         let r: u32_0 = *ISA.offset(i as isize);
-        SA_and_LCP64.offset(*ISA.offset(i.wrapping_add(5 as u32_0) as isize) as isize)
-            as *mut u64_0;
+        crate::prefetchw(SA_and_LCP64.offset(*ISA.offset(i.wrapping_add(5 as u32_0) as isize) as isize));
         if r > 0 as u32_0 {
             let j: u32_0 = (*SA_and_LCP64.offset(r.wrapping_sub(1 as u32_0) as isize)
                 & HUGE_POS_MASK as u64_0) as u32_0;
@@ -319,10 +318,10 @@ unsafe extern "C" fn build_LCPIT_huge(
         let next_pos: u32_0 = (*SA_and_LCP64.offset(r as isize) & HUGE_POS_MASK as u64_0) as u32_0;
         let next_lcp: u64_0 = *SA_and_LCP64.offset(r as isize) & HUGE_LCP_MASK;
         let top_lcp: u64_0 = *intervals64.offset(*top as isize);
-        pos_data.offset(
+        crate::prefetchw(pos_data.offset(
             (*SA_and_LCP64.offset(r.wrapping_add(5 as u32_0) as isize) & 0xffffffff as u64_0)
                 as isize,
-        ) as *mut u32_0;
+        ));
         if next_lcp == top_lcp {
             *pos_data.offset(prev_pos as isize) = *top;
         } else if next_lcp > top_lcp {
@@ -385,18 +384,17 @@ unsafe extern "C" fn lcpit_advance_one_byte_huge(
     let mut match_pos: u32_0 = 0;
     let mut matchptr: *mut lz_match = ::core::ptr::null_mut::<lz_match>();
     interval_idx = *pos_data.offset(cur_pos as isize);
-    intervals64.offset(
+    crate::prefetchw(intervals64.offset(
         (*pos_data.offset(*prefetch_next.offset(0 as ::core::ffi::c_int as isize) as isize)
             & 0xffffffff as u32_0) as isize,
-    ) as *mut u64_0;
+    ));
     *prefetch_next.offset(0 as ::core::ffi::c_int as isize) =
         (*intervals64.offset(*prefetch_next.offset(1 as ::core::ffi::c_int as isize) as isize)
             & HUGE_POS_MASK as u64_0) as u32_0;
-    pos_data.offset(*prefetch_next.offset(0 as ::core::ffi::c_int as isize) as isize) as *mut u32_0;
+    crate::prefetchw(pos_data.offset(*prefetch_next.offset(0 as ::core::ffi::c_int as isize) as isize));
     *prefetch_next.offset(1 as ::core::ffi::c_int as isize) =
         *pos_data.offset(cur_pos.wrapping_add(3 as u32_0) as isize) & HUGE_POS_MASK as u32_0;
-    intervals64.offset(*prefetch_next.offset(1 as ::core::ffi::c_int as isize) as isize)
-        as *mut u64_0;
+    crate::prefetchw(intervals64.offset(*prefetch_next.offset(1 as ::core::ffi::c_int as isize) as isize));
     *pos_data.offset(cur_pos as isize) = 0 as u32_0;
     loop {
         next = *intervals64.offset(interval_idx as isize);

@@ -170,84 +170,65 @@ pub fn resolve(build_line: u32, arch: Arch, log: &mut dyn FnMut(&str)) -> Result
         .find(|r| build_line_of(&r.latest_build) == Some(build_line))
         .ok_or_else(|| anyhow!("Microsoft's release information lists no Windows 11 version with build {build_line}"))?;
     log(&format!("Windows 11 {} ({build_line}): newest update {} ({}, {})", rel.version, rel.kb, rel.latest_build, rel.date));
-    let mut notes = Vec::new();
-    match uup::newest_build(&agent, build_line, arch) {
-        Ok(Some(b)) if build_rev(&b) > build_rev(&rel.latest_build) => notes.push(format!(
-            "UUP dump already lists build {b}; Microsoft's release information names {} (a newer build is not yet released to everyone)",
-            rel.latest_build
-        )),
-        Ok(_) => {}
-        Err(e) => log::warn!("UUP dump cross-check failed: {e:#}"),
+    // UUP dump only adds a note: it is asked on its own thread and not waited for long (it answered
+    // with gateway timeouts for minutes at a time; HL-313)
+    let (uup_tx, uup_rx) = std::sync::mpsc::channel();
+    {
+        let (agent, latest) = (agent.clone(), rel.latest_build.clone());
+        let _ = std::thread::Builder::new().name("uup-check".into()).spawn(move || {
+            let note = match uup::newest_build(&agent, build_line, arch) {
+                Ok(Some(b)) if build_rev(&b) > build_rev(&latest) => Some(format!(
+                    "UUP dump already lists build {b}; Microsoft's release information names {latest} (a newer build is not yet released to everyone)"
+                )),
+                Ok(_) => None,
+                Err(e) => {
+                    log::warn!("UUP dump cross-check failed: {e:#}");
+                    None
+                }
+            };
+            let _ = uup_tx.send(note);
+        });
     }
+    // the catalog lookups (a search and a file list each) run side by side; their results are taken
+    // in the fixed order below, so errors and notes come out as before
+    type Found = Result<(Vec<UpdateFile>, Option<String>)>;
+    fn joined(h: std::thread::ScopedJoinHandle<'_, Found>) -> Found {
+        h.join().unwrap_or_else(|_| Err(anyhow!("an update catalog lookup stopped unexpectedly")))
+    }
+    let agent = &agent;
+    let results: Vec<Found> = std::thread::scope(|s| {
+        let mut hs = vec![s.spawn(move || cumulative_files(agent, rel, arch))];
+        for (role, kind) in [
+            (Role::DotNet, "Cumulative Update for .NET Framework"),
+            (Role::SetupDynamic, "Setup Dynamic Update"),
+            (Role::SafeOsDynamic, "Safe OS Dynamic Update"),
+        ] {
+            hs.push(s.spawn(move || dynamic_files(agent, role, kind, &rel.version, arch)));
+        }
+        for role in [Role::Msrt, Role::SecurityPlatform] {
+            hs.push(s.spawn(move || tool_files(agent, role, arch)));
+        }
+        hs.push(s.spawn(move || {
+            Ok(match defender_kit(arch) {
+                Ok(f) => (vec![f], None),
+                Err(e) => (Vec::new(), Some(format!("the Microsoft Defender update for images is not available: {e:#}"))),
+            })
+        }));
+        hs.into_iter().map(joined).collect()
+    });
     let mut files = Vec::new();
-    // the cumulative update and the checkpoint updates the catalog bundles with it
-    // the catalog lists the update once per language: prefer the English entry for the title
-    let found: Vec<catalog::Entry> = catalog::search(&agent, &rel.kb)?
-        .into_iter()
-        .filter(|e| e.matches(&rel.version, arch) && e.title.contains(&format!("({})", rel.latest_build)))
-        .collect();
-    let entry = found
-        .iter()
-        .find(|e| e.title.contains("Cumulative Update"))
-        .or(found.first())
-        .cloned()
-        .ok_or_else(|| anyhow!("the Update Catalog has no {} for Windows 11 {} {}", rel.kb, rel.version, arch.name()))?;
-    for f in catalog::files(&agent, &entry.id)? {
-        let kb = catalog::kb_of(&f.file_name).unwrap_or_else(|| rel.kb.clone());
-        let role = if kb.eq_ignore_ascii_case(&rel.kb) { Role::Cumulative } else { Role::Checkpoint };
-        files.push(UpdateFile { role, kb, title: entry.title.clone(), file_name: f.file_name, url: f.url, sha256: f.sha256, sha1: f.sha1, date: entry.date.clone() });
+    let mut notes = Vec::new();
+    for r in results {
+        let (f, note) = r?;
+        files.extend(f);
+        notes.extend(note);
     }
-    if !files.iter().any(|f| f.role == Role::Cumulative) {
-        bail!("the catalog entry of {} offers no file of that update", rel.kb);
-    }
-    for (role, kind) in [
-        (Role::DotNet, "Cumulative Update for .NET Framework"),
-        (Role::SetupDynamic, "Setup Dynamic Update"),
-        (Role::SafeOsDynamic, "Safe OS Dynamic Update"),
-    ] {
-        match catalog::newest(&agent, kind, &rel.version, arch)? {
-            Some(e) => {
-                let kb = e.kb().unwrap_or_default();
-                for f in catalog::files(&agent, &e.id)? {
-                    files.push(UpdateFile { role, kb: kb.clone(), title: e.title.clone(), file_name: f.file_name, url: f.url, sha256: f.sha256, sha1: f.sha1, date: e.date.clone() });
-                }
-            }
-            None => notes.push(format!("no {} found for Windows 11 {} {}", role.title(), rel.version, arch.name())),
-        }
-    }
-    // version-independent tools: the newest catalog entry of their KB (MSRT: the architecture in the
-    // title; the Security app entry has one installer per architecture, picked when integrating)
-    let tools: [(Role, &str, Option<&str>); 2] = [
-        (Role::Msrt, "Windows Malicious Software Removal Tool KB890830", Some(match arch {
-            Arch::X64 => "x64",
-            Arch::Arm64 => "arm64",
-        })),
-        (Role::SecurityPlatform, "KB5007651", None),
-    ];
-    for (role, q, arch_word) in tools {
-        let kb = if role == Role::Msrt { "KB890830" } else { "KB5007651" };
-        // (a failing search is an error, not a silently smaller set: a 25H2 build lost KB5007651
-        // to an empty result page; catalog::search asks again on those)
-        let mut found: Vec<catalog::Entry> = catalog::search(&agent, q)?
-            .into_iter()
-            .filter(|e| e.title.contains(kb) && arch_word.is_none_or(|a| e.title.to_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == a)))
-            .collect();
-        found.sort_by(|a, b| b.date.cmp(&a.date).then(b.title.cmp(&a.title)));
-        match found.first() {
-            Some(e) => {
-                let mut seen = std::collections::HashSet::new();
-                for f in catalog::files(&agent, &e.id)? {
-                    if seen.insert(f.file_name.clone()) {
-                        files.push(UpdateFile { role, kb: kb.to_string(), title: e.title.clone(), file_name: f.file_name, url: f.url, sha256: f.sha256, sha1: f.sha1, date: e.date.clone() });
-                    }
-                }
-            }
-            None => notes.push(format!("no {} found in the Update Catalog", role.title())),
-        }
-    }
-    match defender_kit(arch) {
-        Ok(f) => files.push(f),
-        Err(e) => notes.push(format!("the Microsoft Defender update for images is not available: {e:#}")),
+    // (a few seconds more for UUP dump, which normally answered long ago)
+    match uup_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(Some(n)) => notes.insert(0, n),
+        Ok(None) => {}
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => log::warn!("UUP dump did not answer in time; the cross-check is skipped"),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => log::warn!("the UUP dump cross-check could not run"),
     }
     files.sort_by(|a, b| a.role.cmp(&b.role).then(a.file_name.cmp(&b.file_name)));
     Ok(UpdateSet {
@@ -258,6 +239,78 @@ pub fn resolve(build_line: u32, arch: Arch, log: &mut dyn FnMut(&str)) -> Result
         files,
         resolved_at: now(),
         notes,
+    })
+}
+
+/// The cumulative update and the checkpoint updates the catalog bundles with it.
+fn cumulative_files(agent: &ureq::Agent, rel: &catalog::Release, arch: Arch) -> Result<(Vec<UpdateFile>, Option<String>)> {
+    // the catalog lists the update once per language: prefer the English entry for the title
+    let found: Vec<catalog::Entry> = catalog::search(agent, &rel.kb)?
+        .into_iter()
+        .filter(|e| e.matches(&rel.version, arch) && e.title.contains(&format!("({})", rel.latest_build)))
+        .collect();
+    let entry = found
+        .iter()
+        .find(|e| e.title.contains("Cumulative Update"))
+        .or(found.first())
+        .cloned()
+        .ok_or_else(|| anyhow!("the Update Catalog has no {} for Windows 11 {} {}", rel.kb, rel.version, arch.name()))?;
+    let mut files = Vec::new();
+    for f in catalog::files(agent, &entry.id)? {
+        let kb = catalog::kb_of(&f.file_name).unwrap_or_else(|| rel.kb.clone());
+        let role = if kb.eq_ignore_ascii_case(&rel.kb) { Role::Cumulative } else { Role::Checkpoint };
+        files.push(UpdateFile { role, kb, title: entry.title.clone(), file_name: f.file_name, url: f.url, sha256: f.sha256, sha1: f.sha1, date: entry.date.clone() });
+    }
+    if !files.iter().any(|f| f.role == Role::Cumulative) {
+        bail!("the catalog entry of {} offers no file of that update", rel.kb);
+    }
+    Ok((files, None))
+}
+
+/// The newest .NET, Setup or Safe OS dynamic update of a Windows version.
+fn dynamic_files(agent: &ureq::Agent, role: Role, kind: &str, version: &str, arch: Arch) -> Result<(Vec<UpdateFile>, Option<String>)> {
+    Ok(match catalog::newest(agent, kind, version, arch)? {
+        Some(e) => {
+            let kb = e.kb().unwrap_or_default();
+            let files = catalog::files(agent, &e.id)?
+                .into_iter()
+                .map(|f| UpdateFile { role, kb: kb.clone(), title: e.title.clone(), file_name: f.file_name, url: f.url, sha256: f.sha256, sha1: f.sha1, date: e.date.clone() })
+                .collect();
+            (files, None)
+        }
+        None => (Vec::new(), Some(format!("no {} found for Windows 11 {version} {}", role.title(), arch.name()))),
+    })
+}
+
+/// A version-independent tool: the newest catalog entry of its KB (MSRT: the architecture in the
+/// title; the Security app entry has one installer per architecture, picked when integrating).
+fn tool_files(agent: &ureq::Agent, role: Role, arch: Arch) -> Result<(Vec<UpdateFile>, Option<String>)> {
+    let (q, kb, arch_word) = match role {
+        Role::Msrt => ("Windows Malicious Software Removal Tool KB890830", "KB890830", Some(match arch {
+            Arch::X64 => "x64",
+            Arch::Arm64 => "arm64",
+        })),
+        _ => ("KB5007651", "KB5007651", None),
+    };
+    // (a failing search is an error, not a silently smaller set: a 25H2 build lost KB5007651
+    // to an empty result page; catalog::search asks again on those)
+    let mut found: Vec<catalog::Entry> = catalog::search(agent, q)?
+        .into_iter()
+        .filter(|e| e.title.contains(kb) && arch_word.is_none_or(|a| e.title.to_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == a)))
+        .collect();
+    found.sort_by(|a, b| b.date.cmp(&a.date).then(b.title.cmp(&a.title)));
+    Ok(match found.first() {
+        Some(e) => {
+            let mut seen = std::collections::HashSet::new();
+            let mut files = Vec::new();
+            for f in catalog::files(agent, &e.id)? {
+                if seen.insert(f.file_name.clone()) {
+                    files.push(UpdateFile { role, kb: kb.to_string(), title: e.title.clone(), file_name: f.file_name, url: f.url, sha256: f.sha256, sha1: f.sha1, date: e.date.clone() });
+                }
+            }
+            (files, None)
+        }
+        None => (Vec::new(), Some(format!("no {} found in the Update Catalog", role.title()))),
     })
 }
 
@@ -405,19 +458,26 @@ fn remote_size(agent: &ureq::Agent, url: &str) -> Option<u64> {
 /// Sizes of the set's files: a cached file of the announced size counts as cached (the hash is
 /// checked when it is used); offline only the cache answers.
 fn sizes(set: &UpdateSet, dir: &Path, online: bool) -> Vec<(Option<u64>, bool)> {
-    let agent = agent();
-    set.files
-        .iter()
-        .map(|f| {
-            let local = std::fs::metadata(dir.join(&f.file_name)).ok().map(|m| m.len());
-            let remote = if online { remote_size(&agent, &f.url) } else { None };
-            match (local, remote) {
-                (Some(l), Some(r)) => (Some(r), l == r),
-                (Some(l), None) => (Some(l), true),
-                (None, r) => (r, false),
-            }
-        })
-        .collect()
+    let agent = &agent();
+    // (one HEAD request per file, side by side)
+    std::thread::scope(|s| {
+        let hs: Vec<_> = set
+            .files
+            .iter()
+            .map(|f| {
+                s.spawn(move || {
+                    let local = std::fs::metadata(dir.join(&f.file_name)).ok().map(|m| m.len());
+                    let remote = if online { remote_size(agent, &f.url) } else { None };
+                    match (local, remote) {
+                        (Some(l), Some(r)) => (Some(r), l == r),
+                        (Some(l), None) => (Some(l), true),
+                        (None, r) => (r, false),
+                    }
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap_or((None, false))).collect()
+    })
 }
 
 /// What `fetch` would integrate and download, without downloading (sizes from the server, the cache
@@ -452,6 +512,7 @@ pub fn fetch(
 ) -> Result<(UpdateSet, PathBuf)> {
     let dir = cache_dir(build_line, arch);
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let t0 = std::time::Instant::now();
     let full = match resolve(build_line, arch, log) {
         Ok(s) => s,
         Err(e) => {
@@ -476,9 +537,24 @@ pub fn fetch(
     for l in preview.lines() {
         log(&l);
     }
-    for f in &set.files {
+    timing("updates: resolve", t0);
+    // the cached files are checked side by side (5-6 GB of SHA-256; the largest file sets the pace)
+    let t1 = std::time::Instant::now();
+    let good: Vec<bool> = std::thread::scope(|s| {
+        let hs: Vec<_> = set
+            .files
+            .iter()
+            .map(|f| {
+                let dest = dir.join(&f.file_name);
+                s.spawn(move || dest.is_file() && verify(&dest, f).is_ok())
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap_or(false)).collect()
+    });
+    timing("updates: verify cache", t1);
+    for (f, good) in set.files.iter().zip(good) {
         let dest = dir.join(&f.file_name);
-        if dest.is_file() && verify(&dest, f).is_ok() {
+        if good {
             log(&format!("{} {} ({}): cached", f.kb, f.role.title(), f.file_name));
             continue;
         }
@@ -504,6 +580,11 @@ pub fn fetch(
         }
     }
     Ok((set, dir))
+}
+
+/// A timer line in the format of lean11-core's timing module.
+fn timing(label: &str, since: std::time::Instant) {
+    log::debug!(target: "lean11_timing", "time {:>8.1} s  {label}", since.elapsed().as_secs_f64());
 }
 
 /// Checks a downloaded file against the published hash (SHA-256, else SHA-1).

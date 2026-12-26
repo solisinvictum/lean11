@@ -512,12 +512,10 @@ unsafe extern "C" fn hc_matchfinder_longest_match(
             next_hashseq,
             HC_MATCHFINDER_HASH4_ORDER as ::core::ffi::c_uint,
         );
-        (&raw mut (*mf).hash3_tab as *mut u16_0)
-            .offset(*next_hashes.offset(0 as ::core::ffi::c_int as isize) as isize)
-            as *mut u16_0;
-        (&raw mut (*mf).hash4_tab as *mut u16_0)
-            .offset(*next_hashes.offset(1 as ::core::ffi::c_int as isize) as isize)
-            as *mut u16_0;
+        crate::prefetchw((&raw mut (*mf).hash3_tab as *mut u16_0)
+            .offset(*next_hashes.offset(0 as ::core::ffi::c_int as isize) as isize));
+        crate::prefetchw((&raw mut (*mf).hash4_tab as *mut u16_0)
+            .offset(*next_hashes.offset(1 as ::core::ffi::c_int as isize) as isize));
         if best_len < 4 as u32_0 {
             if cur_node3 == 0 {
                 current_block = 13953287364736051418;
@@ -680,8 +678,8 @@ unsafe extern "C" fn hc_matchfinder_skip_bytes(
             break;
         }
     }
-    (&raw mut (*mf).hash3_tab as *mut u16_0).offset(hash3 as isize) as *mut u16_0;
-    (&raw mut (*mf).hash4_tab as *mut u16_0).offset(hash4 as isize) as *mut u16_0;
+    crate::prefetchw((&raw mut (*mf).hash3_tab as *mut u16_0).offset(hash3 as isize));
+    crate::prefetchw((&raw mut (*mf).hash4_tab as *mut u16_0).offset(hash4 as isize));
     *next_hashes.offset(0 as ::core::ffi::c_int as isize) = hash3;
     *next_hashes.offset(1 as ::core::ffi::c_int as isize) = hash4;
 }
@@ -754,11 +752,10 @@ unsafe extern "C" fn bt_matchfinder_advance_one_byte(
         next_hashseq,
         BT_MATCHFINDER_HASH4_ORDER as ::core::ffi::c_uint,
     );
-    (&raw mut (*mf).hash3_tab as *mut [u16_0; 2])
-        .offset(*next_hashes.offset(0 as ::core::ffi::c_int as isize) as isize)
-        as *mut [u16_0; 2];
-    (&raw mut (*mf).hash4_tab as *mut u16_0)
-        .offset(*next_hashes.offset(1 as ::core::ffi::c_int as isize) as isize) as *mut u16_0;
+    crate::prefetchw((&raw mut (*mf).hash3_tab as *mut [u16_0; 2])
+        .offset(*next_hashes.offset(0 as ::core::ffi::c_int as isize) as isize));
+    crate::prefetchw((&raw mut (*mf).hash4_tab as *mut u16_0)
+        .offset(*next_hashes.offset(1 as ::core::ffi::c_int as isize) as isize));
     cur_node = (*mf).hash3_tab[hash3 as usize][0 as ::core::ffi::c_int as usize] as u32_0;
     (*mf).hash3_tab[hash3 as usize][0 as ::core::ffi::c_int as usize] = cur_pos as u16_0;
     cur_node_2 = (*mf).hash3_tab[hash3 as usize][1 as ::core::ffi::c_int as usize] as u32_0;

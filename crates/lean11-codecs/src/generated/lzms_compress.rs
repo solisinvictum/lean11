@@ -1540,8 +1540,8 @@ unsafe extern "C" fn lzms_delta_matchfinder_skip_bytes(
                 (*c).c2rust_unnamed.c2rust_unnamed.delta_hash_table[hash as usize] =
                     power << DELTA_SOURCE_POWER_SHIFT | pos;
                 (*c).c2rust_unnamed.c2rust_unnamed.next_delta_hashes[power as usize] = next_hash;
-                (&raw mut (*c).c2rust_unnamed.c2rust_unnamed.delta_hash_table as *mut u32_0)
-                    .offset(next_hash as isize) as *mut u32_0;
+                crate::prefetchw((&raw mut (*c).c2rust_unnamed.c2rust_unnamed.delta_hash_table as *mut u32_0)
+                    .offset(next_hash as isize));
             }
             power = power.wrapping_add(1);
         }
@@ -2317,8 +2317,8 @@ unsafe extern "C" fn lzms_near_optimal_parse(mut c: *mut lzms_compressor) {
                             power_0 << DELTA_SOURCE_POWER_SHIFT | pos;
                         (*c).c2rust_unnamed.c2rust_unnamed.next_delta_hashes[power_0 as usize] =
                             next_hash;
-                        (&raw mut (*c).c2rust_unnamed.c2rust_unnamed.delta_hash_table as *mut u32_0)
-                            .offset(next_hash as isize) as *mut u32_0;
+                        crate::prefetchw((&raw mut (*c).c2rust_unnamed.c2rust_unnamed.delta_hash_table as *mut u32_0)
+                            .offset(next_hash as isize));
                         if !(power_0 != cur_match >> DELTA_SOURCE_POWER_SHIFT) {
                             let offset_3: u32_0 =
                                 pos.wrapping_sub(cur_match & DELTA_SOURCE_RAW_OFFSET_MASK);

@@ -306,6 +306,8 @@ pub struct MetaDir {
     dir: PathBuf,
     /// lower-case file name -> file name
     names: HashMap<String, String>,
+    /// every package manifest parsed once, in parallel, on first use (lower-case identity; HL-313)
+    mums: std::sync::OnceLock<HashMap<String, std::result::Result<PkgMum, String>>>,
 }
 
 impl MetaDir {
@@ -316,7 +318,7 @@ impl MetaDir {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .map(|n| (n.to_ascii_lowercase(), n))
             .collect();
-        Ok(MetaDir { dir: dir.to_path_buf(), names })
+        Ok(MetaDir { dir: dir.to_path_buf(), names, mums: std::sync::OnceLock::new() })
     }
 
     pub fn read(&self, name: &str) -> Option<Vec<u8>> {
@@ -333,8 +335,15 @@ impl MetaDir {
     }
 
     pub fn mum(&self, package_identity: &str) -> Option<Result<PkgMum>> {
-        let raw = self.read(&format!("{package_identity}.mum"))?;
-        Some(parse_pkg_mum(&String::from_utf8_lossy(&raw)))
+        let all = self.mums.get_or_init(|| {
+            let files: Vec<&String> = self.names.keys().filter(|n| n.ends_with(".mum")).collect();
+            let parsed = crate::prefetch::par_map(&files, |n| {
+                let raw = self.read(n);
+                (n.strip_suffix(".mum").unwrap_or(n).to_string(), raw.map(|r| parse_pkg_mum(&String::from_utf8_lossy(&r)).map_err(|e| format!("{e:#}"))))
+            });
+            parsed.into_iter().filter_map(|(k, r)| r.map(|r| (k, r))).collect()
+        });
+        all.get(&package_identity.to_ascii_lowercase()).map(|r| r.clone().map_err(|e| anyhow!(e)))
     }
 }
 
@@ -355,6 +364,17 @@ pub struct PlannedPackage {
     pub replaces: Option<String>,
     /// Why it applies (the including package/update or the parent that matched).
     pub reason: String,
+    /// family and version parsed from `identity` once (parent matching scans every planned package)
+    pub family: Option<Family>,
+    pub version: [u32; 4],
+}
+
+impl PlannedPackage {
+    pub fn new(identity: String, state: State, replaces: Option<String>, reason: String) -> Self {
+        let family = family_of_identity(&identity);
+        let version = version_parts(identity.rsplit('~').next().unwrap_or(""));
+        PlannedPackage { identity, state, replaces, reason, family, version }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -461,8 +481,8 @@ fn parent_matches_in(img: &ImagePackages, planned: &BTreeMap<String, PlannedPack
         let want = version_parts(&id.version);
         let fam = id.family();
         let from_img = img.by_family.get(&fam).into_iter().flatten().map(|(v, s, i)| (*v, *s, i.clone()));
-        let from_plan = planned.values().filter(|pp| family_of_identity(&pp.identity).as_ref() == Some(&fam)).map(|pp| {
-            let v = version_parts(pp.identity.rsplit('~').next().unwrap_or(""));
+        let from_plan = planned.values().filter(|pp| pp.family.as_ref() == Some(&fam)).map(|pp| {
+            let v = pp.version;
             (v, if pp.state == State::Installed { STATE_INSTALLED } else { cbs::STATE_STAGED }, pp.identity.clone())
         });
         for (v, s, ident) in from_img.chain(from_plan) {
@@ -682,8 +702,9 @@ pub fn plan_with(store: &Store, meta: &MetaDir, manifest_base: &[u8], extra_root
     // de-DE part). Such packages leave the image's package list and the plan is made again.
     // (each pass adds at least one image package or ends: the image's package set is finite)
     let mut suppress: HashSet<String> = HashSet::new();
+    let mut deps = DepCache::default();
     loop {
-        let (plan, more) = plan_inner(store, meta, manifest_base, extra_roots, &suppress)?;
+        let (plan, more) = plan_inner(store, meta, manifest_base, extra_roots, &suppress, &mut deps)?;
         let mut new: Vec<String> = more.into_iter().filter(|k| !suppress.contains(k)).collect();
         if new.is_empty() {
             return Ok(plan);
@@ -694,9 +715,82 @@ pub fn plan_with(store: &Store, meta: &MetaDir, manifest_base: &[u8], extra_root
     }
 }
 
+/// A component's dependency keys and whether its manifest came from the image; None: no manifest.
+type DepEntry = std::result::Result<Option<(Vec<String>, bool)>, String>;
+
+/// Install dependencies per component key, shared by all planning passes (HL-313): the manifests
+/// are read and decoded in parallel, wave by wave over the dependency closure.
+#[derive(Default)]
+struct DepCache {
+    /// the image's WinSxS manifests (lower-case file name -> path), built on the first key the update
+    /// does not carry
+    image_index: Option<HashMap<String, PathBuf>>,
+    /// key -> (dependency keys, manifest from the image), None: no manifest anywhere
+    map: HashMap<String, DepEntry>,
+}
+
+impl DepCache {
+    fn compute(meta: &MetaDir, base: &[u8], idx: Option<&HashMap<String, PathBuf>>, key: &str) -> DepEntry {
+        let name = format!("{key}.manifest");
+        let (raw, from_image) = match meta.read(&name) {
+            Some(r) => (r, false),
+            None => match idx.and_then(|m| m.get(&name.to_ascii_lowercase())) {
+                Some(p) => (std::fs::read(p).map_err(|e| format!("reading {}: {e}", p.display()))?, true),
+                None => return Ok(None),
+            },
+        };
+        let xml = cbs::decode_manifest(base, &raw).map_err(|e| format!("{key}.manifest: {e:#}"))?;
+        let deps = install_dependencies(&xml).map_err(|e| format!("{e:#}"))?;
+        Ok(Some((deps.iter().filter_map(|d| d.component_key()).collect(), from_image)))
+    }
+
+    /// Indexes the image's WinSxS manifests (lower-case file name -> path).
+    fn build_index(&mut self, store: &Store) -> Result<()> {
+        let mut idx = HashMap::new();
+        if let Some(d) = lean11_wim::resolve_ci(&store.root, "Windows/WinSxS/Manifests") {
+            for e in std::fs::read_dir(&d).with_context(|| format!("reading {}", d.display()))? {
+                let e = e?;
+                idx.insert(e.file_name().to_string_lossy().to_ascii_lowercase(), e.path());
+            }
+        }
+        self.image_index = Some(idx);
+        Ok(())
+    }
+
+    /// Fills the cache for `keys` and everything they depend on.
+    fn prefetch(&mut self, store: &Store, meta: &MetaDir, base: &[u8], keys: impl Iterator<Item = String>) -> Result<()> {
+        let mut wave: Vec<String> = keys.filter(|k| !self.map.contains_key(k)).collect::<HashSet<_>>().into_iter().collect();
+        while !wave.is_empty() {
+            if self.image_index.is_none() && wave.iter().any(|k| !meta.has(&format!("{k}.manifest"))) {
+                self.build_index(store)?;
+            }
+            let mut got = crate::prefetch::par_map(&wave, |k| Self::compute(meta, base, self.image_index.as_ref(), k));
+            // (a manifest listed in the metadata but unreadable falls back to the image's, as
+            // before: the index is built then and those keys are computed again)
+            if self.image_index.is_none() && got.iter().any(|r| matches!(r, Ok(None))) {
+                self.build_index(store)?;
+                for (k, r) in wave.iter().zip(got.iter_mut()) {
+                    if matches!(r, Ok(None)) {
+                        *r = Self::compute(meta, base, self.image_index.as_ref(), k);
+                    }
+                }
+            }
+            let mut next: HashSet<String> = HashSet::new();
+            for (k, e) in wave.into_iter().zip(got) {
+                if let Ok(Some((ds, _))) = &e {
+                    next.extend(ds.iter().filter(|d| !self.map.contains_key(*d)).cloned());
+                }
+                self.map.insert(k, e);
+            }
+            wave = next.into_iter().filter(|k| !self.map.contains_key(k)).collect();
+        }
+        Ok(())
+    }
+}
+
 /// One planning pass; the image's packages in `suppress` (lower-case identities) count as gone.
 /// Also returns further installed packages the update requests only as Staged.
-fn plan_inner(store: &Store, meta: &MetaDir, manifest_base: &[u8], extra_roots: &[(String, State)], suppress: &HashSet<String>) -> Result<(Plan, HashSet<String>)> {
+fn plan_inner(store: &Store, meta: &MetaDir, manifest_base: &[u8], extra_roots: &[(String, State)], suppress: &HashSet<String>, deps: &mut DepCache) -> Result<(Plan, HashSet<String>)> {
     let mut img = ImagePackages::new(store);
     if !suppress.is_empty() {
         img.states.retain(|k, _| !suppress.contains(k));
@@ -811,7 +905,7 @@ fn plan_inner(store: &Store, meta: &MetaDir, manifest_base: &[u8], extra_roots: 
         }
         plan.packages.insert(
             ident.to_ascii_lowercase(),
-            PlannedPackage { identity: ident.clone(), state, replaces: old.clone().filter(|o| !o.eq_ignore_ascii_case(&ident)), reason },
+            PlannedPackage::new(ident.clone(), state, old.clone().filter(|o| !o.eq_ignore_ascii_case(&ident)), reason),
         );
         // one version per satellite family when the metadata carries several versions of the package:
         // a combined session (checkpoint staged with the cumulative update) has HVSI-Package 26100.1742
@@ -980,48 +1074,33 @@ fn plan_inner(store: &Store, meta: &MetaDir, manifest_base: &[u8], extra_roots: 
     // manifests the update does not carry (deployments and components it keeps at their installed
     // version, e.g. a checkpoint update's language feature deployments at 26100.1) come from the
     // image's component store, like CBS reads them; without them their components lose their owners
-    let mut image_manifests: Option<HashMap<String, std::path::PathBuf>> = None;
+    deps.prefetch(store, meta, manifest_base, work.iter().map(|(k, _)| k.clone()))?;
     loop {
     while let Some((key, state)) = work.pop_front() {
         if done.get(&key).is_some_and(|s| *s <= state) {
             continue;
         }
         done.insert(key.clone(), state);
-        let name = format!("{key}.manifest");
-        let raw = match meta.read(&name) {
-            Some(r) => r,
-            None => {
-                // (the index of the image's manifests is built on the first miss)
-                if image_manifests.is_none() {
-                    let mut idx = HashMap::new();
-                    if let Some(d) = lean11_wim::resolve_ci(&store.root, "Windows/WinSxS/Manifests") {
-                        for e in std::fs::read_dir(&d).with_context(|| format!("reading {}", d.display()))? {
-                            let e = e?;
-                            idx.insert(e.file_name().to_string_lossy().to_ascii_lowercase(), e.path());
-                        }
-                    }
-                    image_manifests = Some(idx);
-                }
-                match image_manifests.as_ref().and_then(|m| m.get(&name.to_ascii_lowercase())) {
-                    Some(p) => {
-                        let r = std::fs::read(p).with_context(|| format!("reading {}", p.display()))?;
-                        plan.image_manifests.insert(key.clone());
-                        r
-                    }
-                    None => {
-                        plan.missing_manifests.insert(key);
-                        continue;
-                    }
-                }
+        if !deps.map.contains_key(&key) {
+            deps.prefetch(store, meta, manifest_base, std::iter::once(key.clone()))?;
+        }
+        let (ds, from_image) = match &deps.map[&key] {
+            Err(e) => bail!("{e}"),
+            Ok(None) => {
+                plan.missing_manifests.insert(key);
+                continue;
             }
+            Ok(Some(x)) => x,
         };
-        let xml = cbs::decode_manifest(manifest_base, &raw).with_context(|| format!("{key}.manifest"))?;
-        for dep in install_dependencies(&xml)? {
-            if let Some(k) = dep.component_key() {
+        if *from_image {
+            plan.image_manifests.insert(key.clone());
+        }
+        for k in ds {
+            {
                 plan.via.entry(k.clone()).or_insert_with(|| key.clone());
                 let e = plan.components.entry(k.clone()).or_insert(state);
                 *e = (*e).min(state);
-                work.push_back((k, state));
+                work.push_back((k.clone(), state));
             }
         }
     }
@@ -1188,7 +1267,7 @@ fn follow_image_packages(store: &Store, img: &ImagePackages, pkg_dir: Option<&Pa
         for m in &cands {
             // (one version per family: a family planned already keeps that version)
             let fam = m.identity.family();
-            if plan.packages.values().any(|pp| family_of_identity(&pp.identity).as_ref() == Some(&fam)) {
+            if plan.packages.values().any(|pp| pp.family.as_ref() == Some(&fam)) {
                 continue;
             }
             let hit = m.parents.iter().find_map(|p| {
@@ -1218,7 +1297,7 @@ fn follow_image_packages(store: &Store, img: &ImagePackages, pkg_dir: Option<&Pa
             log::info!("image package follows its parent {parent}: {ident}");
             plan.packages.insert(
                 ident.to_ascii_lowercase(),
-                PlannedPackage { identity: ident.clone(), state: State::Installed, replaces: None, reason: format!("image package, parent {parent} {FOLLOWED}") },
+                PlannedPackage::new(ident.clone(), State::Installed, None, format!("image package, parent {parent} {FOLLOWED}")),
             );
             for u in &m.updates {
                 // (an update with a condition is decided by turn_on_image_updates)

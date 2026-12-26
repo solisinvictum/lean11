@@ -100,57 +100,89 @@ fn expand_members(cab: &lean11_cab::Package, members: &Path, out: &Path) -> Resu
     let xml = std::fs::read_to_string(members.join("_manifest_.cix.xml")).context("express index")?;
     let files = parse_index(&xml)?;
     let _ = cab;
-    let by_id: HashMap<u32, &ExpressFile> = files.iter().map(|f| (f.id, f)).collect();
-    // decoded contents that serve as a basis (decoded once)
-    let mut cache: HashMap<u32, Vec<u8>> = HashMap::new();
-    let needed: std::collections::HashSet<u32> = files.iter().filter_map(|f| f.basis).collect();
-    fn decode(
-        id: u32,
-        by_id: &HashMap<u32, &ExpressFile>,
-        members: &Path,
-        cache: &mut HashMap<u32, Vec<u8>>,
-        depth: usize,
-    ) -> Result<Vec<u8>> {
-        if let Some(d) = cache.get(&id) {
-            return Ok(d.clone());
-        }
-        if depth > 64 {
-            bail!("express basis chain too long at file {id}");
-        }
-        let f = by_id.get(&id).ok_or_else(|| anyhow!("express basis file {id} is not in the index"))?;
+    let by_id: HashMap<u32, usize> = files.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
+    for f in &files {
         if f.member.split(['\\', '/']).any(|p| p == "..") {
             bail!("{}: member name {} outside the package", f.name, f.member);
         }
+        if !out.join(f.name.replace('\\', "/")).starts_with(out) || f.name.split(['\\', '/']).any(|p| p == "..") {
+            bail!("{}: path outside the package", f.name);
+        }
+    }
+    // basis chain depth of every file: the files of one depth decode in parallel once the depth
+    // before is done (HL-313; the .NET update decoded ~30 s on one thread)
+    let mut depth: Vec<Option<usize>> = vec![None; files.len()];
+    fn depth_of(i: usize, files: &[ExpressFile], by_id: &HashMap<u32, usize>, depth: &mut [Option<usize>], hops: usize) -> Result<usize> {
+        if let Some(d) = depth[i] {
+            return Ok(d);
+        }
+        if hops > 64 {
+            bail!("express basis chain too long at file {}", files[i].id);
+        }
+        let d = match (&files[i].stored, files[i].basis) {
+            (Stored::Pa30, Some(b)) => {
+                let j = *by_id.get(&b).ok_or_else(|| anyhow!("express basis file {b} is not in the index"))?;
+                depth_of(j, files, by_id, depth, hops + 1)? + 1
+            }
+            _ => 0,
+        };
+        depth[i] = Some(d);
+        Ok(d)
+    }
+    for i in 0..files.len() {
+        depth_of(i, &files, &by_id, &mut depth, 0)?;
+    }
+    let depth: Vec<usize> = depth.into_iter().map(|d| d.unwrap_or(0)).collect();
+    let needed: std::collections::HashSet<u32> = files.iter().filter_map(|f| f.basis).collect();
+    // decoded contents that serve as a basis (decoded once)
+    let cache: std::sync::Mutex<HashMap<u32, std::sync::Arc<Vec<u8>>>> = Default::default();
+    let decode = |f: &ExpressFile| -> Result<()> {
         // extract_all writes CAB members with `/`; the index names them with `\` (KB5127690 has
         // members in folders, KB5137006 only flat ones)
-        let member = std::fs::read(members.join(f.member.replace('\\', "/")))
-            .with_context(|| format!("{}: member {}", f.name, f.member))?;
+        let member = std::fs::read(members.join(f.member.replace('\\', "/"))).with_context(|| format!("{}: member {}", f.name, f.member))?;
         let data = match f.stored {
             Stored::Raw => member,
             Stored::Pa30 => {
                 let base = match f.basis {
-                    Some(b) => decode(b, by_id, members, cache, depth + 1)?,
-                    None => Vec::new(),
+                    Some(b) => cache.lock().unwrap().get(&b).cloned().ok_or_else(|| anyhow!("{}: basis {b} failed", f.name))?,
+                    None => Default::default(),
                 };
-                msdelta::pa30::apply(&base, &member).map_err(|e| anyhow!("{}: PA30 {e:?}", f.name))?
+                msdelta::pa30::apply(&base[..], &member).map_err(|e| anyhow!("{}: PA30 {e:?}", f.name))?
             }
         };
         if data.len() as u64 != f.length || sha2::Sha256::digest(&data).as_slice() != f.sha256 {
             bail!("{}: content does not match the express index", f.name);
         }
-        Ok(data)
-    }
-    for f in &files {
-        let data = decode(f.id, &by_id, members, &mut cache, 0)?;
-        if needed.contains(&f.id) {
-            cache.insert(f.id, data.clone());
-        }
         let dest = out.join(f.name.replace('\\', "/"));
-        if !dest.starts_with(out) || f.name.split(['\\', '/']).any(|p| p == "..") {
-            bail!("{}: path outside the package", f.name);
-        }
         std::fs::create_dir_all(dest.parent().unwrap_or(out))?;
         std::fs::write(&dest, &data)?;
+        if needed.contains(&f.id) {
+            cache.lock().unwrap().insert(f.id, std::sync::Arc::new(data));
+        }
+        Ok(())
+    };
+    let threads = crate::prefetch::threads();
+    for level in 0..=depth.iter().copied().max().unwrap_or(0) {
+        let todo: Vec<usize> = (0..files.len()).filter(|&i| depth[i] == level).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let errors: std::sync::Mutex<Vec<(usize, anyhow::Error)>> = Default::default();
+        std::thread::scope(|sc| {
+            for _ in 0..threads.min(todo.len()) {
+                sc.spawn(|| {
+                    loop {
+                        let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&i) = todo.get(k) else { return };
+                        if let Err(e) = decode(&files[i]) {
+                            errors.lock().unwrap().push((i, e));
+                        }
+                    }
+                });
+            }
+        });
+        // (the first failing file in index order, as the serial loop reported it)
+        if let Some((_, e)) = errors.into_inner().unwrap().into_iter().min_by_key(|(i, _)| *i) {
+            return Err(e);
+        }
     }
     Ok(files)
 }

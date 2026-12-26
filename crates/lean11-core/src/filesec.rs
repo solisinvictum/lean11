@@ -192,7 +192,9 @@ pub fn write_security_plan(
             }
         }
     };
-    let exists = |rel: &str| lean11_wim::resolve_ci(root, rel).is_some();
+    // (the trees do not change while the plan is made: folder listings are cached)
+    let ci = lean11_wim::CiCache::default();
+    let exists = |rel: &str| ci.resolve(root, rel).is_some();
     let mut planned_dirs: HashSet<String> = HashSet::new();
     let driver = filesd::from_sddl(&driver_file(), false, None)?;
     let really_l: HashSet<String> = really.iter().map(|c| c.to_ascii_lowercase()).collect();
@@ -206,42 +208,28 @@ pub fn write_security_plan(
     }
     // servicing stack components (always installed)
     let ssu_comps: HashSet<String> = prov.iter().filter(|(_, (src, _))| src == "ssu").map(|((c, _), _)| c.clone()).collect();
-    // folders any processed manifest declares (`<directory>`): its descriptor, None = inherited
     // folders any processed manifest declares (`<directory>`): its named descriptor, else the
     // manifest's WRP_PARENT_DIR_DEFAULT_SDDL (None: inherited); undeclared folders inherit
     let mut declared: HashMap<String, Option<String>> = HashMap::new();
-    for c in comps {
-        let Some(xml) = manifests.get(&format!("{c}.manifest")).and_then(|p| std::fs::read_to_string(p).ok()) else { continue };
-        if !xml.contains("<directory") {
-            continue;
-        }
-        let Ok(doc) = roxmltree::Document::parse(xml.trim_start_matches('\u{feff}')) else { continue };
-        let defs: HashMap<String, String> = doc
-            .descendants()
-            .filter(|n| n.has_tag_name("securityDescriptorDefinition"))
-            .filter_map(|n| Some((n.attribute("name")?.to_ascii_lowercase(), n.attribute("sddl")?.to_string())))
-            .collect();
-        for n in doc.descendants().filter(|n| n.has_tag_name("directory")) {
-            let Some(dest) = n.attribute("destinationPath") else { continue };
-            let Some(dir) = crate::cbs::map_destination_ext(&format!("{}\\", dest.trim_end_matches('\\')), false, true) else { continue };
-            let sd = n
-                .children()
-                .find(|c| c.has_tag_name("securityDescriptor"))
-                .and_then(|c| c.attribute("name"))
-                .and_then(|nm| defs.get(&nm.to_ascii_lowercase()).cloned())
-                .or_else(|| defs.get("wrp_parent_dir_default_sddl").cloned());
-            let e = declared.entry(dir.to_ascii_lowercase()).or_insert(None);
+    // (the manifests are read and parsed in parallel, taken in order: HL-313)
+    let infos: Vec<Option<ManInfo>> = crate::prefetch::par_map(comps, |c| {
+        let xml = manifests.get(&format!("{c}.manifest")).and_then(|p| std::fs::read_to_string(p).ok())?;
+        Some(man_info(&xml))
+    });
+    for info in infos.iter().flatten() {
+        for (dir, sd) in &info.dirs {
+            let e = declared.entry(dir.clone()).or_insert(None);
             if sd.is_some() {
-                *e = sd;
+                *e = sd.clone();
             }
         }
     }
     // declared folders the update creates
     for (d, sd) in &declared {
-        if exists(d) || lean11_wim::resolve_ci(out, d).is_none_or(|p| !p.is_dir()) {
+        if exists(d) || ci.resolve(out, d).is_none_or(|p| !p.is_dir()) {
             continue;
         }
-        let real = || lean11_wim::resolve_ci(out, d).and_then(|p| p.strip_prefix(out).ok().map(|x| x.to_string_lossy().into_owned())).unwrap_or_else(|| d.clone());
+        let real = || ci.resolve(out, d).and_then(|p| p.strip_prefix(out).ok().map(|x| x.to_string_lossy().into_owned())).unwrap_or_else(|| d.clone());
         if let Some(s) = sd
             && !s.contains("D:")
         {
@@ -259,8 +247,8 @@ pub fn write_security_plan(
         planned_dirs.insert(d.clone());
     }
     // component payload: WinSxS\<component>\<file> with the manifest's descriptor; delta files fixed
-    for c in comps {
-        let Some(dir) = lean11_wim::resolve_ci(out, &format!("Windows/WinSxS/{c}"))
+    for (c, info) in comps.iter().zip(infos) {
+        let Some(dir) = ci.resolve(out, &format!("Windows/WinSxS/{c}"))
             .filter(|p| p.is_dir())
             .and_then(|p| p.strip_prefix(out).ok().map(|x| x.to_string_lossy().replace('\\', "/")))
         else {
@@ -271,52 +259,8 @@ pub fn write_security_plan(
         if files.is_empty() {
             continue;
         }
-        let xml = manifests.get(&format!("{c}.manifest")).and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
-        let doc = roxmltree::Document::parse(xml.trim_start_matches('\u{feff}')).ok();
-        let mut by_file: HashMap<String, String> = HashMap::new();
-        // (a driver component: its delta files carry the driver store descriptor)
-        let mut is_driver = false;
-        // writeable files (payload and projection are separate files) and the projected main path
-        let mut writeable: HashSet<String> = HashSet::new();
-        let mut main_dest: HashMap<String, String> = HashMap::new();
-        if let Some(doc) = &doc {
-            let defs: HashMap<String, String> = doc
-                .descendants()
-                .filter(|n| n.has_tag_name("securityDescriptorDefinition"))
-                .filter_map(|n| Some((n.attribute("name")?.to_ascii_lowercase(), n.attribute("sddl")?.to_string())))
-                .collect();
-            // folders the projection creates: a declared <directory> with its descriptor (none:
-            // inherited), else the manifest's WRP_PARENT_DIR_DEFAULT_SDDL
-            if let Ok((proj, _)) = crate::sxs_payload::manifest_projection(&xml) {
-                for (k, v) in proj {
-                    if !k.contains("|link") {
-                        main_dest.insert(k.to_ascii_lowercase().replace('\\', "/"), v);
-                    }
-                }
-            }
-            for f in doc.root_element().children().filter(|n| n.has_tag_name("file")) {
-                let Some(name) = f.attribute("name") else { continue };
-                let key = name.to_ascii_lowercase().replace('\\', "/");
-                let dest = f.attribute("destinationPath").unwrap_or("").to_ascii_lowercase();
-                if dest.contains("\\driverstore\\") || f.children().any(|l| l.has_tag_name("link") && l.attribute("destination").is_some_and(|d| d.to_ascii_lowercase().contains("\\driverstore\\"))) {
-                    is_driver = true;
-                }
-                if f.attribute("writeableType").is_some() {
-                    writeable.insert(key.clone());
-                }
-                let Some(sd_name) = f.children().find(|n| n.has_tag_name("securityDescriptor")).and_then(|n| n.attribute("name")) else { continue };
-                if sd_name.starts_with('#') {
-                    // (#MutableFileDefaultSecurityDescriptor: inherited from the folder)
-                    by_file.insert(name.to_ascii_lowercase().replace('\\', "/"), "(inherit)".to_string());
-                    continue;
-                }
-                if let Some(sddl) = defs.get(&sd_name.to_ascii_lowercase()) {
-                    // (`(inherit)`: the driver store descriptor in driver components, else inherited)
-                    let s = if sddl.trim().eq_ignore_ascii_case("(inherit)") { "(driver-or-inherit)".to_string() } else { ti_first(sddl) };
-                    by_file.insert(name.to_ascii_lowercase().replace('\\', "/"), s);
-                }
-            }
-        }
+        // (no readable manifest: as an empty one)
+        let ManInfo { by_file, is_driver, writeable, main_dest, .. } = info.unwrap_or_else(|| man_info(""));
         // the component folder and its delta folders
         plan.push((dir.clone(), comp_dir.clone()));
         for sub in ["r", "f", "n"] {
@@ -336,7 +280,7 @@ pub fn write_security_plan(
             let file = delta.unwrap_or(&inner);
             // a driver file counts as projected when its main destination is written (a file that
             // only reaches the driver store through its link is not)
-            let written = main_dest.get(file).is_some_and(|d| lean11_wim::resolve_ci(out, d).is_some());
+            let written = main_dest.get(file).is_some_and(|d| ci.resolve(out, d).is_some());
             let file_projected = if is_driver { projected && written } else { projected || written };
             let sd = match by_file.get(file).map(String::as_str) {
                 // driver components: deltas and the payload of unprojected files
@@ -430,6 +374,75 @@ pub fn write_security_plan(
         log::warn!("file security: unusable SDDL, inherited instead: {b}");
     }
     Ok(format!("{n_payload} payload files with their manifest descriptor, {n_fixed} manifests, file maps and delta files, {n_cat} catalogs, {n_dirs} folders"))
+}
+
+/// What the security plan takes from a component manifest.
+struct ManInfo {
+    /// declared folders (lower case) with their descriptor (None: inherited)
+    dirs: Vec<(String, Option<String>)>,
+    /// file (lower case, `/`) -> SDDL, `(inherit)` or `(driver-or-inherit)`
+    by_file: HashMap<String, String>,
+    /// a driver component: its delta files carry the driver store descriptor
+    is_driver: bool,
+    /// writeable files (payload and projection are separate files)
+    writeable: HashSet<String>,
+    /// the projected main path of each file
+    main_dest: HashMap<String, String>,
+}
+
+fn man_info(xml: &str) -> ManInfo {
+    let mut info = ManInfo { dirs: Vec::new(), by_file: HashMap::new(), is_driver: false, writeable: HashSet::new(), main_dest: HashMap::new() };
+    let Ok(doc) = roxmltree::Document::parse(xml.trim_start_matches('\u{feff}')) else { return info };
+    let defs: HashMap<String, String> = doc
+        .descendants()
+        .filter(|n| n.has_tag_name("securityDescriptorDefinition"))
+        .filter_map(|n| Some((n.attribute("name")?.to_ascii_lowercase(), n.attribute("sddl")?.to_string())))
+        .collect();
+    // folders any processed manifest declares (`<directory>`): its named descriptor, else the
+    // manifest's WRP_PARENT_DIR_DEFAULT_SDDL
+    if xml.contains("<directory") {
+        for n in doc.descendants().filter(|n| n.has_tag_name("directory")) {
+            let Some(dest) = n.attribute("destinationPath") else { continue };
+            let Some(dir) = crate::cbs::map_destination_ext(&format!("{}\\", dest.trim_end_matches('\\')), false, true) else { continue };
+            let sd = n
+                .children()
+                .find(|c| c.has_tag_name("securityDescriptor"))
+                .and_then(|c| c.attribute("name"))
+                .and_then(|nm| defs.get(&nm.to_ascii_lowercase()).cloned())
+                .or_else(|| defs.get("wrp_parent_dir_default_sddl").cloned());
+            info.dirs.push((dir.to_ascii_lowercase(), sd));
+        }
+    }
+    if let Ok((proj, _)) = crate::sxs_payload::manifest_projection(xml) {
+        for (k, v) in proj {
+            if !k.contains("|link") {
+                info.main_dest.insert(k.to_ascii_lowercase().replace('\\', "/"), v);
+            }
+        }
+    }
+    for f in doc.root_element().children().filter(|n| n.has_tag_name("file")) {
+        let Some(name) = f.attribute("name") else { continue };
+        let key = name.to_ascii_lowercase().replace('\\', "/");
+        let dest = f.attribute("destinationPath").unwrap_or("").to_ascii_lowercase();
+        if dest.contains("\\driverstore\\") || f.children().any(|l| l.has_tag_name("link") && l.attribute("destination").is_some_and(|d| d.to_ascii_lowercase().contains("\\driverstore\\"))) {
+            info.is_driver = true;
+        }
+        if f.attribute("writeableType").is_some() {
+            info.writeable.insert(key.clone());
+        }
+        let Some(sd_name) = f.children().find(|n| n.has_tag_name("securityDescriptor")).and_then(|n| n.attribute("name")) else { continue };
+        if sd_name.starts_with('#') {
+            // (#MutableFileDefaultSecurityDescriptor: inherited from the folder)
+            info.by_file.insert(key, "(inherit)".to_string());
+            continue;
+        }
+        if let Some(sddl) = defs.get(&sd_name.to_ascii_lowercase()) {
+            // (`(inherit)`: the driver store descriptor in driver components, else inherited)
+            let s = if sddl.trim().eq_ignore_ascii_case("(inherit)") { "(driver-or-inherit)".to_string() } else { ti_first(sddl) };
+            info.by_file.insert(key, s);
+        }
+    }
+    info
 }
 
 /// Hands a plan to a mount.
