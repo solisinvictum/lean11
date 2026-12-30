@@ -273,7 +273,7 @@ impl<'a> WimWriter<'a> {
             for _ in 0..workers {
                 let tx = tx.clone();
                 let (next, written, failed, inflight, groups, busy) = (&next, &written, &failed, &inflight, &groups, &busy);
-                s.spawn(move || {
+                s.spawn(crate::prio::inherit(move || {
                     let mut views: HashMap<usize, View> = HashMap::new();
                     loop {
                         let g = next.fetch_add(1, Ordering::Relaxed);
@@ -300,7 +300,7 @@ impl<'a> WimWriter<'a> {
                             }
                         }
                     }
-                });
+                }));
             }
             drop(tx);
             let mut pending: BTreeMap<usize, Piece> = BTreeMap::new();
@@ -371,7 +371,7 @@ impl<'a> WimWriter<'a> {
             for _ in 0..workers {
                 let tx = tx.clone();
                 let (next, written, failed, starts) = (&next, &written, &failed, &starts);
-                s.spawn(move || {
+                s.spawn(crate::prio::inherit(move || {
                     let mut views: HashMap<usize, View> = HashMap::new();
                     loop {
                         let k = next.fetch_add(1, Ordering::Relaxed);
@@ -402,7 +402,7 @@ impl<'a> WimWriter<'a> {
                             return;
                         }
                     }
-                });
+                }));
             }
             drop(tx);
             let mut pending = BTreeMap::new();
@@ -540,7 +540,7 @@ fn integrity_table_parallel(path: &Path, check_end: u64, chunk_size: u32) -> Res
     let threads = threads(false).min(count.max(1));
     std::thread::scope(|sc| {
         for _ in 0..threads {
-            sc.spawn(|| {
+            sc.spawn(crate::prio::inherit(|| {
                 let mut buf = vec![0u8; chunk_size as usize];
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
@@ -552,7 +552,7 @@ fn integrity_table_parallel(path: &Path, check_end: u64, chunk_size: u32) -> Res
                     let r = f.read_exact_at(&mut buf[..len], HEADER + start).map(|()| Sha1::digest(&buf[..len]).into());
                     *digests[i].lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(r);
                 }
-            });
+            }));
         }
     });
     let size = 12 + count * 20;
@@ -637,7 +637,7 @@ fn encode_ordinary(data: &[u8], codec: Codec, helpers: usize) -> Result<wim_form
     let next = AtomicUsize::new(0);
     std::thread::scope(|sc| {
         for _ in 0..helpers.min(n / 16).max(1) {
-            sc.spawn(|| {
+            sc.spawn(crate::prio::inherit(|| {
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     if i >= n {
@@ -647,7 +647,7 @@ fn encode_ordinary(data: &[u8], codec: Codec, helpers: usize) -> Result<wim_form
                     let r = compress_chunk(codec.kind, codec.chunk, codec.level, c);
                     *done[i].lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(r);
                 }
-            });
+            }));
         }
     });
     let mut ahead = done.into_iter();

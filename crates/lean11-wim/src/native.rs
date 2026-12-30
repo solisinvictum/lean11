@@ -299,6 +299,17 @@ pub fn read_file_range(view: &FileArchive<Reader>, f: &FileEntry, range: std::op
 
 /// Extracts image `index` of `wim` into `dir` (created; must not exist or be empty).
 pub fn extract(wim: &Wim, index: u32, dir: &Path, log: Log) -> Result<Extracted> {
+    extract_with(wim, index, dir, true, log)
+}
+
+/// [`extract`] without recording the extracted state (`nodes` stays empty): for a plain copy of the
+/// files, where the per-file stat is wasted (the update metadata WIM: tens of thousands of manifests,
+/// ~700 s on NTFS, HL-313).
+pub fn extract_files(wim: &Wim, index: u32, dir: &Path, log: Log) -> Result<Extracted> {
+    extract_with(wim, index, dir, false, log)
+}
+
+fn extract_with(wim: &Wim, index: u32, dir: &Path, record: bool, log: Log) -> Result<Extracted> {
     if dir.exists() && std::fs::read_dir(dir)?.next().is_some() {
         bail!("extraction directory {} is not empty", dir.display());
     }
@@ -403,7 +414,7 @@ pub fn extract(wim: &Wim, index: u32, dir: &Path, log: Log) -> Result<Extracted>
     log(&format!("Extracting image {index}: {files} files, {dirs} directories, {:.2} GiB with {workers} threads", total as f64 / (1u64 << 30) as f64));
     std::thread::scope(|s| {
         for _ in 0..workers {
-            s.spawn(|| {
+            s.spawn(crate::prio::inherit(|| {
                 let run = || -> Result<()> {
                     let view = wim.view()?;
                     let mut file = File::open(&wim.path)?;
@@ -433,7 +444,7 @@ pub fn extract(wim: &Wim, index: u32, dir: &Path, log: Log) -> Result<Extracted>
                     failed.store(true, Ordering::Relaxed);
                     error.lock().unwrap().get_or_insert(e);
                 }
-            });
+            }));
         }
         let mut last_tenth = -1i64;
         while next.load(Ordering::Relaxed) < groups.len() + workers && !failed.load(Ordering::Relaxed) {
@@ -455,9 +466,29 @@ pub fn extract(wim: &Wim, index: u32, dir: &Path, log: Log) -> Result<Extracted>
 
     crate::timing(&mut t, "extract: data");
     // Record the extracted state (after all links exist: linking changes ctime).
+    // (on several threads: one open per file on NTFS, serially ~0.6 ms each, HL-313)
+    let stats: Vec<Result<crate::platform::Stat>> = if !record {
+        Vec::new()
+    } else {
+        let rel = &rel;
+        let chunk = n.div_ceil(threads().max(1)).max(1);
+        std::thread::scope(|s| {
+            let parts: Vec<_> = (0..n)
+                .step_by(chunk)
+                .map(|a| {
+                    s.spawn(crate::prio::inherit(move || {
+                        (a..(a + chunk).min(n))
+                            .map(|i| crate::platform::stat(&dir.join(&rel[i])).with_context(|| format!("cannot stat {}", rel[i].display())))
+                            .collect::<Vec<_>>()
+                    }))
+                })
+                .collect();
+            parts.into_iter().flat_map(|h| h.join().expect("stat thread panicked")).collect()
+        })
+    };
     let mut nodes = Vec::with_capacity(n);
-    for i in 0..n {
-        let s = crate::platform::stat(&dir.join(&rel[i])).with_context(|| format!("cannot stat {}", rel[i].display()))?;
+    for (i, s) in stats.into_iter().enumerate() {
+        let s = s?;
         nodes.push(NodeState { kind: kind[i], rel: std::mem::take(&mut rel[i]), dev: s.dev, ino: s.ino, size: s.len, mtime_ns: s.mtime_ns, ctime_ns: s.ctime_ns });
     }
     crate::timing(&mut t, "extract: stat");
@@ -502,7 +533,7 @@ pub fn adopt(raw: Vec<u8>, dir: &Path) -> Result<Extracted> {
     let next = AtomicUsize::new(0);
     std::thread::scope(|s| {
         for _ in 0..threads().min(n.div_ceil(4096)).max(1) {
-            s.spawn(|| {
+            s.spawn(crate::prio::inherit(|| {
                 loop {
                     let start = next.fetch_add(4096, Ordering::Relaxed);
                     if start >= n {
@@ -516,7 +547,7 @@ pub fn adopt(raw: Vec<u8>, dir: &Path) -> Result<Extracted> {
                         *stats[i].lock().unwrap() = Some(r);
                     }
                 }
-            });
+            }));
         }
     });
     let mut nodes = Vec::with_capacity(n);

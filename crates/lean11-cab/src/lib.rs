@@ -157,7 +157,7 @@ impl Package {
     /// Extracts every file below `dir` (a WIM in one pass, solid resources decoded once).
     pub fn extract_all(&self, dir: &Path) -> Result<()> {
         match &self.kind {
-            Kind::Wim { wim, .. } => lean11_wim::native::extract(wim, 1, dir, &mut |_| {}).map(|_| ()),
+            Kind::Wim { wim, .. } => lean11_wim::native::extract_files(wim, 1, dir, &mut |_| {}).map(|_| ()),
             Kind::Cab(_) => {
                 // (the names are checked before anything is written)
                 for e in &self.entries {

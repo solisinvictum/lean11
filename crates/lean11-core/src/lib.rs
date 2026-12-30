@@ -3,6 +3,7 @@
 pub mod admx;
 pub mod aiqueue;
 pub mod appx;
+pub mod bg_remove;
 pub mod build;
 pub mod cbs;
 pub mod drivers;
@@ -23,6 +24,7 @@ pub mod inf;
 pub mod inventory;
 mod iso_output;
 pub mod knowledge;
+pub mod manifest_mem;
 pub mod names;
 pub mod offline;
 pub mod pe;

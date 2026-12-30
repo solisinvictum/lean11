@@ -224,8 +224,19 @@ pub fn threads() -> usize {
 /// Maps `items` with `f` on [`threads`] worker threads, results in the order of `items` (HL-313:
 /// the serial writers parse their manifests ahead with it and consume the results in order).
 pub fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    par_map_on(threads(), items, f)
+}
+
+/// [`par_map`] for work that mostly waits on the disk: twice the threads, at most 32 (HL-313: few
+/// cores and a cold cache, the reads of one thread per core left the cores idle).
+pub fn par_map_io<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    par_map_on((2 * std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)).min(32), items, f)
+}
+
+/// [`par_map`] on `workers` threads.
+pub fn par_map_on<T: Sync, R: Send>(workers: usize, items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let n = items.len();
-    let workers = threads().min(n);
+    let workers = workers.min(n);
     if workers <= 1 {
         return items.iter().map(f).collect();
     }
@@ -233,7 +244,7 @@ pub fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec
     let mut parts: Vec<Vec<(usize, R)>> = std::thread::scope(|sc| {
         let hs: Vec<_> = (0..workers)
             .map(|_| {
-                sc.spawn(|| {
+                sc.spawn(lean11_wim::prio::inherit(|| {
                     let mut got = Vec::new();
                     loop {
                         let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -242,7 +253,7 @@ pub fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec
                         }
                         got.push((i, f(&items[i])));
                     }
-                })
+                }))
             })
             .collect();
         hs.into_iter().map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
@@ -269,6 +280,26 @@ pub struct BgWriter {
     /// bytes queued and not written yet, bounded by BG_BYTES
     held: std::sync::Arc<(Mutex<usize>, Condvar)>,
     seq: std::sync::atomic::AtomicU64,
+    /// every file written, when recording: (path, length, modification time, content hash)
+    record: Option<std::sync::Arc<Mutex<Vec<Written>>>>,
+}
+
+/// A file the background writer wrote: path, length and modification time right after the write
+/// ([`file_stamp`]) and a hash of its bytes ([`content_hash`]).
+pub type Written = (std::path::PathBuf, u64, u128, u64);
+
+/// The modification time of a file in nanoseconds since 1970 (0 when unknown).
+pub fn file_stamp(m: &std::fs::Metadata) -> u128 {
+    m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos())
+}
+
+/// A hash of `data` (fixed keys: equal bytes give equal hashes in every run of the same build).
+pub fn content_hash(data: &[u8]) -> u64 {
+    use std::hash::Hasher as _;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    h.write(data);
+    h.write_usize(data.len());
+    h.finish()
 }
 
 /// Bytes the background writer holds at most (a single bigger file still goes through alone).
@@ -276,31 +307,52 @@ const BG_BYTES: usize = 512 << 20;
 
 impl BgWriter {
     pub fn new(workers: usize) -> BgWriter {
+        Self::with(workers, false)
+    }
+
+    /// Like [`new`](Self::new), and notes every file written ([`finish_recorded`](Self::finish_recorded)).
+    pub fn new_recording(workers: usize) -> BgWriter {
+        Self::with(workers, true)
+    }
+
+    fn with(workers: usize, record: bool) -> BgWriter {
+        let record: Option<std::sync::Arc<Mutex<Vec<Written>>>> = record.then(Default::default);
         let error: std::sync::Arc<Mutex<Option<(u64, anyhow::Error)>>> = Default::default();
         let held: std::sync::Arc<(Mutex<usize>, Condvar)> = Default::default();
         let (mut senders, mut handles) = (Vec::new(), Vec::new());
         for _ in 0..workers.max(1) {
             // (bounded: at most 64 files per thread wait in memory, and BG_BYTES in all)
             let (tx, rx) = std::sync::mpsc::sync_channel::<Queued>(64);
-            let (error, held) = (error.clone(), held.clone());
-            handles.push(std::thread::spawn(move || {
+            let (error, held, record) = (error.clone(), held.clone(), record.clone());
+            handles.push(std::thread::spawn(lean11_wim::prio::inherit(move || {
                 let mut made: std::collections::HashSet<std::path::PathBuf> = Default::default();
                 for (n, p, data) in rx {
                     let dir = p.parent().filter(|d| !made.contains(*d)).map(|d| std::fs::create_dir_all(d).map(|_| made.insert(d.to_path_buf())));
-                    if let Err(e) = dir.unwrap_or(Ok(true)).and_then(|_| std::fs::write(&p, data.as_slice())) {
-                        let mut slot = error.lock().unwrap_or_else(|e| e.into_inner());
-                        if slot.as_ref().is_none_or(|(m, _)| n < *m) {
-                            *slot = Some((n, anyhow::Error::new(e).context(p.display().to_string())));
+                    match dir.unwrap_or(Ok(true)).and_then(|_| std::fs::write(&p, data.as_slice())) {
+                        Err(e) => {
+                            let mut slot = error.lock().unwrap_or_else(|e| e.into_inner());
+                            if slot.as_ref().is_none_or(|(m, _)| n < *m) {
+                                *slot = Some((n, anyhow::Error::new(e).context(p.display().to_string())));
+                            }
+                        }
+                        // (the time after the file is closed: what a later look at it sees)
+                        Ok(()) => {
+                            if let Some(r) = &record
+                                && let Ok(m) = std::fs::metadata(&p)
+                            {
+                                let w = (p.clone(), m.len(), file_stamp(&m), content_hash(&data));
+                                r.lock().unwrap_or_else(|e| e.into_inner()).push(w);
+                            }
                         }
                     }
                     let mut h = held.0.lock().unwrap_or_else(|e| e.into_inner());
                     *h = h.saturating_sub(data.len());
                     held.1.notify_all();
                 }
-            }));
+            })));
             senders.push(tx);
         }
-        BgWriter { senders, handles, error, held, seq: Default::default() }
+        BgWriter { senders, handles, error, held, seq: Default::default(), record }
     }
 
     /// Queues `data` for `path` (its folder is created); fails once a queued write has failed.
@@ -333,6 +385,16 @@ impl BgWriter {
             Some((_, e)) => Err(e),
             None => Ok(()),
         }
+    }
+
+    /// Like [`finish`](Self::finish), with the files written (empty when not recording); a path
+    /// written twice is in it twice, the later write last.
+    pub fn finish_recorded(mut self) -> anyhow::Result<Vec<Written>> {
+        self.join();
+        if let Some((_, e)) = self.error.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            return Err(e);
+        }
+        Ok(self.record.take().map(|r| std::mem::take(&mut *r.lock().unwrap_or_else(|e| e.into_inner()))).unwrap_or_default())
     }
 
     fn join(&mut self) {

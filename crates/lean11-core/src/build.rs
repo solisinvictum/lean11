@@ -666,7 +666,7 @@ fn checkpoint_digest_prefix(p: &Path, limit: Option<u64>) -> Result<(u64, String
     let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|sc| {
         for _ in 0..crate::prefetch::threads().min(n) {
-            sc.spawn(|| {
+            sc.spawn(lean11_wim::prio::inherit(|| {
                 let mut buf = vec![0u8; CHECKPOINT_CHUNK as usize];
                 loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -683,7 +683,7 @@ fn checkpoint_digest_prefix(p: &Path, limit: Option<u64>) -> Result<(u64, String
                     });
                     *parts[i].lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(r);
                 }
-            });
+            }));
         }
     });
     let mut all = Sha256::new();
@@ -1169,6 +1169,7 @@ impl<'a> Builder<'a> {
                 let decoded = b.dir.join("decoded-manifests");
                 crate::update_apply::set_decoded_cache(&decoded);
                 let r = b.update_image();
+                crate::bg_remove::wait_all();
                 crate::update_apply::clear_decoded_cache(&decoded, b.job.recipe.keep_work);
                 r?;
                 b.log("Hashing the committed image…");
@@ -1499,7 +1500,7 @@ impl<'a> Builder<'a> {
         let mount_dir = self.dir.join("mount");
         let early_mount = {
             let (wim, dir) = (self.working_wim(), mount_dir.clone());
-            Background::spawn(parallel, "mount", move |lines| {
+            Background::spawn(parallel, false, "mount", move |lines| {
                 let _ph = crate::timing::Phase::new("install.wim: mount");
                 Mount::rw(&wim, 1, &dir, &mut |l| lines.push(l.to_string()))
             })
@@ -1532,7 +1533,7 @@ impl<'a> Builder<'a> {
             let (job, media, keep) = (self.dir.clone(), self.media(), self.job.recipe.keep_work);
             let (l, c) = (lcu_file.clone(), cp.clone());
             let du = set.of(Role::SetupDynamic).next().map(|s| cache.join(&s.file_name));
-            Background::spawn(parallel, "boot.wim", move |lines| service_boot(&job, &media, keep, &l, c.as_deref(), du.as_deref(), target_rev, lines))
+            Background::spawn(parallel, true, "boot.wim", move |lines| service_boot(&job, &media, keep, &l, c.as_deref(), du.as_deref(), target_rev, lines))
         };
         let work = self.dir.join("update");
         let _ = fs::remove_dir_all(&work);
@@ -1557,7 +1558,7 @@ impl<'a> Builder<'a> {
                     }
                     let (job, keep, l, c, so) = (self.dir.clone(), self.job.recipe.keep_work, lcu_file.clone(), cp.clone(), cache.join(&s.file_name));
                     let cc = copy.clone();
-                    Some((target, copy, before, Background::spawn(parallel, "WinRE", move |lines| service_winre(&job, keep, &cc, &l, c.as_deref(), &so, lines))))
+                    Some((target, copy, before, Background::spawn(parallel, true, "WinRE", move |lines| service_winre(&job, keep, &cc, &l, c.as_deref(), &so, lines))))
                 }
                 None => None,
             },
@@ -1601,6 +1602,12 @@ impl<'a> Builder<'a> {
         // then the .NET Framework cumulative update (an express CAB without servicing stack, one
         // DISM session) on top of the updated image, like DISM /Add-Package after the LCU
         let ndp = set.of(Role::DotNet).next().cloned();
+        // (the cumulative update's heavy disk work is done: the side jobs, which would otherwise be
+        // waited for at the end, compete with normal priority from here on, HL-313)
+        boot.raise_priority();
+        if let Some((.., task)) = &winre {
+            task.raise_priority();
+        }
         ph.next("install.wim: .NET update");
         if let Some(n) = &ndp {
             let ndp_work = self.dir.join("update-ndp");
@@ -1784,7 +1791,7 @@ impl<'a> Builder<'a> {
         }
         // the update's package manifests stay for the removals (the image keeps them only in
         // servicing\MumX); the rest of the work goes
-        cbs::add_mum_source(&work.join("lcu"));
+        cbs::add_mum_source(&crate::update_apply::update_meta_dir(&work));
         if !self.job.recipe.keep_work {
             for d in ["out", "lcu-xml", "ssu", "tmp"] {
                 let _ = fs::remove_dir_all(work.join(d));
@@ -1795,7 +1802,7 @@ impl<'a> Builder<'a> {
 
     fn service(&mut self) -> Result<()> {
         // (a resumed build: the integrated update's package manifests, see update_image)
-        let lcu = self.dir.join("update").join("lcu");
+        let lcu = crate::update_apply::update_meta_dir(&self.dir.join("update"));
         if lcu.is_dir() {
             cbs::add_mum_source(&lcu);
         }
@@ -3251,7 +3258,7 @@ fn service_winre(job: &Path, keep_work: bool, copy: &Path, lcu: &Path, checkpoin
         let a = crate::update_apply::install_update_ext(&mount.dir, lcu, checkpoint, &work.join("lcu"), true)?;
         crate::filesec::apply_security_plan(mount, crate::filesec::read_security_plan(&work.join("lcu")));
         let b = crate::update_apply::install_update(&mount.dir, safeos, None, &work.join("safeos"))?;
-        if let Some(rev) = crate::dynamic::safeos_revision(&work.join("safeos").join("lcu")) {
+        if let Some(rev) = crate::dynamic::safeos_revision(&crate::update_apply::update_meta_dir(&work.join("safeos"))) {
             mount.set_service_pack_build(rev);
         }
         crate::filesec::apply_security_plan(mount, crate::filesec::read_security_plan(&work.join("safeos")));
@@ -3294,29 +3301,39 @@ const PARALLEL_IMAGES_MEMORY: u64 = 12 << 30;
 
 /// A step on its own thread whose log lines are shown when it is joined. Dropping it waits for the
 /// thread, so an error path leaves no servicing running in the job directory. Without `parallel` the
-/// step runs right away on the calling thread.
+/// step runs right away on the calling thread. `background` runs the thread in background mode (see
+/// `lean11_wim::prio`; side jobs that have time to spare, not the critical path).
 struct Background<T: Send + 'static> {
     name: &'static str,
     handle: Option<std::thread::JoinHandle<(Vec<String>, Result<T>)>>,
     done: Option<(Vec<String>, Result<T>)>,
+    /// (ends the background mode once someone waits for the step)
+    boost: lean11_wim::prio::Boost,
 }
 
 impl<T: Send + 'static> Background<T> {
-    fn spawn(parallel: bool, name: &'static str, f: impl FnOnce(&mut Vec<String>) -> Result<T> + Send + 'static) -> Self {
+    fn spawn(parallel: bool, background: bool, name: &'static str, f: impl FnOnce(&mut Vec<String>) -> Result<T> + Send + 'static) -> Self {
         let run = move || {
             let mut lines = Vec::new();
             let r = f(&mut lines);
             (lines, r)
         };
+        let boost = lean11_wim::prio::Boost::new();
+        let b = boost.clone();
         if parallel {
-            let handle = std::thread::Builder::new().name(name.into()).spawn(run).ok();
+            let handle = std::thread::Builder::new().name(name.into()).spawn(move || if background { lean11_wim::prio::background_until(b, run)() } else { run() }).ok();
             if handle.is_some() {
-                return Background { name, handle, done: None };
+                return Background { name, handle, done: None, boost };
             }
             // (no thread available: run it here)
-            return Background { name, handle: None, done: Some((Vec::new(), Err(anyhow!("could not start a thread for {name}")))) };
+            return Background { name, handle: None, done: Some((Vec::new(), Err(anyhow!("could not start a thread for {name}")))), boost };
         }
-        Background { name, handle: None, done: Some(run()) }
+        Background { name, handle: None, done: Some(run()), boost }
+    }
+
+    /// Ends the step's background mode before it is joined.
+    fn raise_priority(&self) {
+        self.boost.raise();
     }
 
     fn join(mut self) -> (Vec<String>, Result<T>) {
@@ -3324,6 +3341,7 @@ impl<T: Send + 'static> Background<T> {
             return d;
         }
         let name = self.name;
+        self.boost.raise();
         match self.handle.take().map(|h| h.join()) {
             Some(Ok(d)) => d,
             Some(Err(_)) => (Vec::new(), Err(anyhow!("servicing {name} stopped unexpectedly (thread panicked)"))),
@@ -3335,6 +3353,7 @@ impl<T: Send + 'static> Background<T> {
 impl<T: Send + 'static> Drop for Background<T> {
     fn drop(&mut self) {
         if let Some(h) = self.handle.take() {
+            self.boost.raise();
             let _ = h.join();
         }
     }

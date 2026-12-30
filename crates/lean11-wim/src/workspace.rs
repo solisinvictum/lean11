@@ -305,7 +305,8 @@ struct Walk<'a> {
     om: OwnedMetadata,
     n0: usize,
     /// file nodes to hash: node, absolute path
-    todo: Vec<(usize, PathBuf)>,
+    /// (node, path, mtime of the file as walked)
+    todo: Vec<(usize, PathBuf, i64)>,
     /// file node → (device, inode) on disk
     ino: HashMap<usize, (u64, u64)>,
     new_nodes: usize,
@@ -313,6 +314,8 @@ struct Walk<'a> {
     root: &'a Path,
     /// explicit descriptors (lower-case relative path)
     plan: &'a HashMap<String, Vec<u8>>,
+    /// folder → its entries with their stat, listed ahead (`prelist`)
+    listed: HashMap<PathBuf, Listing>,
     /// descriptor bytes → security id
     sd_ids: HashMap<Vec<u8>, u32>,
     /// nodes that got an explicit descriptor
@@ -372,15 +375,14 @@ impl Walk<'_> {
             }
         }
         let before = self.om.nodes[node].children.len();
-        let mut entries = Vec::new();
-        for e in std::fs::read_dir(path).with_context(|| format!("cannot read {}", path.display()))? {
-            let e = e?;
-            let name = e.file_name().into_string().map_err(|n| anyhow!("{}: file name {n:?} is not UTF-8", path.display()))?;
-            entries.push((name, e.path().symlink_metadata()?));
-        }
+        // (listed ahead on several threads; a folder the listing missed is read here, with its error)
+        let mut entries = match self.listed.remove(path) {
+            Some(l) => l,
+            None => list_dir(path)?,
+        };
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         let mut lower = HashSet::new();
-        for (name, _) in &entries {
+        for (name, _, _) in &entries {
             if !lower.insert(name.to_lowercase()) {
                 bail!("{}: {name} differs from another name only in case; Windows cannot hold both", path.display());
             }
@@ -388,10 +390,9 @@ impl Walk<'_> {
         let mut children = Vec::with_capacity(entries.len());
         let mut kept = 0;
         let mut added = 0usize;
-        for (name, md) in entries {
+        for (name, md, st) in entries {
             let p = path.join(&name);
             let ft = md.file_type();
-            let st = crate::platform::stat_of(&p, &md).with_context(|| format!("cannot inspect {}", p.display()))?;
             if !(ft.is_file() || ft.is_dir()) {
                 bail!("{}: unsupported file type (symbolic links and special files cannot be stored)", p.display());
             }
@@ -401,7 +402,7 @@ impl Walk<'_> {
                     // placeholders cannot carry edits: refuse instead of silently keeping the original
                     let s = &self.state.nodes[c];
                     let unchanged = (st.dev, st.ino) == (s.dev, s.ino)
-                        && if ft.is_dir() { std::fs::read_dir(&p)?.next().is_none() } else { md.len() == 0 && st.mtime_ns == s.mtime_ns };
+                        && if ft.is_dir() { std::fs::read_dir(&p)?.next().is_none() } else { st.len == 0 && st.mtime_ns == s.mtime_ns };
                     if !unchanged {
                         bail!("{} is a reparse point (junction or symbolic link) in the image and cannot be edited", p.display());
                     }
@@ -420,8 +421,8 @@ impl Walk<'_> {
                     self.existing_sd(c, &p);
                     let s = &self.state.nodes[c];
                     self.ino.insert(c, (st.dev, st.ino));
-                    if (st.dev, st.ino) != (s.dev, s.ino) || md.len() != s.size || st.mtime_ns != s.mtime_ns || st.ctime_ns != s.ctime_ns {
-                        self.todo.push((c, p));
+                    if (st.dev, st.ino) != (s.dev, s.ino) || st.len != s.size || st.mtime_ns != s.mtime_ns || st.ctime_ns != s.ctime_ns {
+                        self.todo.push((c, p, st.mtime_ns));
                     }
                 }
                 _ => {
@@ -442,7 +443,7 @@ impl Walk<'_> {
                         self.dir(idx, &p)?;
                     } else {
                         self.ino.insert(idx, (st.dev, st.ino));
-                        self.todo.push((idx, p));
+                        self.todo.push((idx, p, st.mtime_ns));
                     }
                 }
             }
@@ -465,10 +466,119 @@ impl Walk<'_> {
     }
 }
 
+/// A folder's entries: name, the entry's metadata (file type) and its stat.
+type Listing = Vec<(String, std::fs::Metadata, crate::platform::Stat)>;
+
+/// The entries of one folder with their stat.
+fn list_dir(path: &Path) -> Result<Listing> {
+    let mut entries = Vec::new();
+    for e in std::fs::read_dir(path).with_context(|| format!("cannot read {}", path.display()))? {
+        let e = e?;
+        let name = e.file_name().into_string().map_err(|n| anyhow!("{}: file name {n:?} is not UTF-8", path.display()))?;
+        // (the entry's own metadata: no extra open on Windows; size and times come from stat_of,
+        // a directory entry's copy is stale for hard links on NTFS)
+        let md = e.metadata()?;
+        let p = path.join(&name);
+        let st = crate::platform::stat_of(&p, &md).with_context(|| format!("cannot inspect {}", p.display()))?;
+        entries.push((name, md, st));
+    }
+    Ok(entries)
+}
+
+/// Lists every folder below `dir` (not following reparse points) on several threads: first the
+/// folders' names one depth at a time (no open per entry), then the entries' stat spread over all
+/// threads entry by entry. stat_of opens every entry on Windows: 181 s on one thread for install.wim
+/// on NTFS, and with whole folders per thread the big ones (System32, WinSxS\Manifests with tens of
+/// thousands of entries) still ran on one thread each (~100 s, HL-313). Folders that fail are left
+/// out (the walk reads them itself and reports the error).
+fn prelist(dir: &Path) -> HashMap<PathBuf, Listing> {
+    let workers = (2 * crate::write::threads(false)).max(2);
+    /// Runs `f` on the indices 0..n over the workers.
+    fn par<T: Send>(workers: usize, n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<(usize, T)> {
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..workers.min(n))
+                .map(|_| {
+                    sc.spawn(crate::prio::inherit(|| {
+                        let mut got = Vec::new();
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            if i >= n {
+                                break got;
+                            }
+                            got.push((i, f(i)));
+                        }
+                    }))
+                })
+                .collect();
+            hs.into_iter().flat_map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+        })
+    }
+    /// A folder's entries without stat: name and the entry's metadata (file type).
+    fn names(path: &Path) -> Result<Vec<(String, std::fs::Metadata)>> {
+        let mut entries = Vec::new();
+        for e in std::fs::read_dir(path).with_context(|| format!("cannot read {}", path.display()))? {
+            let e = e?;
+            let name = e.file_name().into_string().map_err(|n| anyhow!("{}: file name {n:?} is not UTF-8", path.display()))?;
+            entries.push((name, e.metadata()?));
+        }
+        Ok(entries)
+    }
+    let mut folders: Vec<(PathBuf, Vec<(String, std::fs::Metadata)>)> = Vec::new();
+    let mut level = vec![dir.to_path_buf()];
+    while !level.is_empty() {
+        let mut sub = Vec::new();
+        let mut got = par(workers, level.len(), |i| names(&level[i]).ok());
+        got.sort_by_key(|(i, _)| *i);
+        for (i, l) in got {
+            let Some(l) = l else { continue };
+            sub.extend(l.iter().filter(|(_, md)| md.file_type().is_dir()).map(|(n, _)| level[i].join(n)));
+            folders.push((level[i].clone(), l));
+        }
+        level = sub;
+    }
+    // every entry's stat; a folder with an entry that fails is left out
+    let flat: Vec<(usize, usize)> = folders.iter().enumerate().flat_map(|(f, (_, l))| (0..l.len()).map(move |e| (f, e))).collect();
+    let stats = par(workers, flat.len(), |i| {
+        let (f, e) = flat[i];
+        let (d, l) = &folders[f];
+        crate::platform::stat_of(&d.join(&l[e].0), &l[e].1).ok()
+    });
+    let mut st: Vec<Vec<Option<crate::platform::Stat>>> = folders.iter().map(|(_, l)| vec![None; l.len()]).collect();
+    for (i, s) in stats {
+        let (f, e) = flat[i];
+        st[f][e] = s;
+    }
+    let mut out = HashMap::new();
+    for ((d, l), s) in folders.into_iter().zip(st) {
+        if s.iter().all(Option::is_some) {
+            out.insert(d, l.into_iter().zip(s).map(|((n, md), s)| (n, md, s.unwrap())).collect());
+        }
+    }
+    out
+}
+
+/// SHA-1 and size of a file, read in 1 MiB pieces: `io::copy`'s 8 KiB reads were ~50 reads per
+/// file on NTFS, each waiting on the disk once the update's files left the cache (HL-313).
 fn hash_file(p: &Path) -> Result<([u8; 20], u64)> {
-    let mut f = File::open(p).with_context(|| format!("cannot read {}", p.display()))?;
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::custom_flags(&mut o, windows_sys::Win32::Storage::FileSystem::FILE_FLAG_SEQUENTIAL_SCAN);
+    let mut f = o.open(p).with_context(|| format!("cannot read {}", p.display()))?;
     let mut h = Sha1::new();
-    let n = std::io::copy(&mut f, &mut h).with_context(|| format!("cannot read {}", p.display()))?;
+    let mut buf = vec![0u8; 1 << 20];
+    let mut n = 0u64;
+    loop {
+        let k = match std::io::Read::read(&mut f, &mut buf) {
+            Ok(0) => break,
+            Ok(k) => k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e).with_context(|| format!("cannot read {}", p.display())),
+        };
+        h.update(&buf[..k]);
+        n += k as u64;
+    }
     Ok((if n == 0 { [0; 20] } else { h.finalize().into() }, n))
 }
 
@@ -490,28 +600,48 @@ pub fn commit_image(
     let om = OwnedMetadata::from_metadata(&meta).map_err(pe)?;
     let n0 = om.nodes.len();
     let sd_ids = om.security_descriptors.iter().enumerate().map(|(i, sd)| (sd.clone(), i as u32)).collect();
-    let mut w = Walk { state, om, n0, todo: Vec::new(), ino: HashMap::new(), new_nodes: 0, deleted: 0, root: dir, plan, sd_ids, explicit: HashSet::new() };
+    let listed = prelist(dir);
+    let mut w = Walk { state, om, n0, todo: Vec::new(), ino: HashMap::new(), new_nodes: 0, deleted: 0, root: dir, plan, sd_ids, explicit: HashSet::new(), listed };
     w.dir(0, dir)?;
     log(&format!("Commit: {} changed or new files, {} new entries, {} entries removed", w.todo.len(), w.new_nodes, w.deleted));
     crate::timing(&mut t, "commit: walk");
 
-    // hash changed and new files in parallel
+    // hash changed and new files in parallel, each file on disk once: the names of one hard link
+    // group share their content (an update links most of its files into two or more folders)
+    let mut first_of: HashMap<(u64, u64), usize> = HashMap::new();
+    let rep: Vec<usize> = w.todo.iter().enumerate().map(|(i, (node, _, _))| match w.ino.get(node) {
+        Some(&k) => *first_of.entry(k).or_insert(i),
+        None => i,
+    }).collect();
+    let uniq: Vec<usize> = (0..rep.len()).filter(|&i| rep[i] == i).collect();
+    log::debug!(target: "lean11_timing", "commit: {} files to hash, {} distinct on disk", rep.len(), uniq.len());
     let next = AtomicUsize::new(0);
     #[allow(clippy::type_complexity)] // per file: (SHA-1, size) once hashed
     let hashes: Mutex<Vec<Option<Result<([u8; 20], u64)>>>> = Mutex::new((0..w.todo.len()).map(|_| None).collect());
     let todo = &w.todo;
     std::thread::scope(|s| {
-        for _ in 0..crate::write::threads(false).min(todo.len().max(1)) {
-            s.spawn(|| {
+        // (twice the cores: the reads wait on the disk, not the CPU)
+        for _ in 0..(2 * crate::write::threads(false)).min(uniq.len().max(1)) {
+            s.spawn(crate::prio::inherit(|| {
                 loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some((_, p)) = todo.get(i) else { return };
-                    let r = hash_file(p);
+                    let k = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&i) = uniq.get(k) else { return };
+                    let r = hash_file(&todo[i].1);
                     hashes.lock().unwrap()[i] = Some(r);
                 }
-            });
+            }));
         }
     });
+    let mut hashes = hashes.into_inner().unwrap();
+    for i in 0..rep.len() {
+        if rep[i] != i {
+            hashes[i] = Some(match &hashes[rep[i]] {
+                Some(Ok(v)) => Ok(*v),
+                Some(Err(e)) => Err(anyhow!("{e:#}")),
+                None => Err(anyhow!("{} was not hashed", todo[rep[i]].1.display())),
+            });
+        }
+    }
     let mut new_blobs: HashMap<[u8; 20], (PathBuf, u64)> = HashMap::new();
     // descriptors relative to a folder: resolved now that every folder has its final descriptor
     if !sddl_plan.is_empty() {
@@ -555,7 +685,8 @@ pub fn commit_image(
         log(&format!("Commit: {} explicit security descriptors for paths that are not in the image", plan.len() - explicit.len()));
     }
     let mut om = w.om;
-    for ((node, p), r) in w.todo.iter().zip(hashes.into_inner().unwrap()) {
+    crate::timing(&mut t, "commit: hash");
+    for ((node, p, mtime_ns), r) in w.todo.iter().zip(hashes) {
         let (hash, size) = r.ok_or_else(|| anyhow!("{} was not hashed", p.display()))??;
         let d = &mut om.nodes[*node];
         let slot = if *node < n0 {
@@ -569,8 +700,7 @@ pub fn commit_image(
         *stored_hash = hash;
         if *node < n0 && content_changed {
             changed.insert(*node);
-            let st = crate::platform::stat(p)?;
-            d.last_write_time = filetime(st.mtime_ns.div_euclid(1_000_000_000), st.mtime_ns.rem_euclid(1_000_000_000));
+            d.last_write_time = filetime(mtime_ns.div_euclid(1_000_000_000), mtime_ns.rem_euclid(1_000_000_000));
         }
         if hash != [0; 20] && src.lookup().find(&hash).is_none() {
             new_blobs.entry(hash).or_insert_with(|| (p.clone(), size));
@@ -712,7 +842,7 @@ pub fn commit_image(
         }
     }
 
-    crate::timing(&mut t, "commit: hash, metadata");
+    crate::timing(&mut t, "commit: metadata");
     let codec = codec_of(&src);
     // an uncompressed archive (lean11's working image) is appended to: rewriting it copied all of
     // its ~18 GiB and needed that much space again (HL-313). Compressed archives are rewritten, so

@@ -868,7 +868,7 @@ fn main() -> Result<()> {
         Cmd::DrvdbCheck { root, filter, examples } => drvdb_check(&root, filter.as_deref(), examples),
         Cmd::SmiCheck { root, filter, examples } => smi_check(&root, filter.as_deref(), examples),
         Cmd::FilemapCheck { dir } => filemap_check(&dir),
-        Cmd::UpdatePayload { root, pkg, plan, out, checkpoint } => update_payload_cmd(&root, &pkg, &plan, &out, checkpoint.as_deref()),
+        Cmd::UpdatePayload { root, pkg, plan, out, checkpoint } => update_payload_cmd(&root, &pkg, &plan, &out, checkpoint.as_deref()).inspect(|_| lean11_core::bg_remove::wait_all()),
         Cmd::HiveCopySd { hive, reference } => hive_copy_sd(&hive, &reference),
         Cmd::UpdateWim { wim, index, netfx3, lcu, checkpoint, ndp, defender, msrt, secapp, safeos, reset_base, work } => (|| -> anyhow::Result<()> {
             let mut log = |l: &str| eprintln!("{l}");
@@ -892,7 +892,7 @@ fn main() -> Result<()> {
                 }
                 if let Some(s) = &safeos {
                     println!("{}", install_update(&mount.dir, s, None, &work.join("safeos-work"))?);
-                    if let Some(rev) = lean11_core::dynamic::safeos_revision(&work.join("safeos-work").join("lcu")) {
+                    if let Some(rev) = lean11_core::dynamic::safeos_revision(&lean11_core::update_apply::update_meta_dir(&work.join("safeos-work"))) {
                         mount.set_service_pack_build(rev);
                     }
                     lean11_core::filesec::apply_security_plan(&mut mount, lean11_core::filesec::read_security_plan(&work.join("safeos-work")));

@@ -14,6 +14,7 @@ use anyhow::{Context, Result, anyhow, bail};
 pub mod filesd;
 pub mod native;
 pub mod platform;
+pub mod prio;
 pub mod split;
 pub mod workspace;
 pub mod write;

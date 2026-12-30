@@ -16,6 +16,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 // ---------------------------------------------------------------------------------------------
 // identities
@@ -306,19 +307,26 @@ pub struct MetaDir {
     dir: PathBuf,
     /// lower-case file name -> file name
     names: HashMap<String, String>,
+    /// the package manifests' (file name, size), from the listing
+    mum_sizes: Vec<(String, u64)>,
     /// every package manifest parsed once, in parallel, on first use (lower-case identity; HL-313)
     mums: std::sync::OnceLock<HashMap<String, std::result::Result<PkgMum, String>>>,
 }
 
 impl MetaDir {
     pub fn open(dir: &Path) -> Result<Self> {
-        let names = fs::read_dir(dir)
-            .with_context(|| format!("reading {}", dir.display()))?
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .map(|n| (n.to_ascii_lowercase(), n))
-            .collect();
-        Ok(MetaDir { dir: dir.to_path_buf(), names, mums: std::sync::OnceLock::new() })
+        let mut names = HashMap::new();
+        let mut mum_sizes = Vec::new();
+        for e in fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))?.flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            let l = n.to_ascii_lowercase();
+            if l.ends_with(".mum") {
+                // (from the listing: no file is opened on Windows)
+                mum_sizes.push((n.clone(), e.metadata().map(|m| m.len()).unwrap_or(u64::MAX)));
+            }
+            names.insert(l, n);
+        }
+        Ok(MetaDir { dir: dir.to_path_buf(), names, mum_sizes, mums: std::sync::OnceLock::new() })
     }
 
     pub fn read(&self, name: &str) -> Option<Vec<u8>> {
@@ -336,15 +344,53 @@ impl MetaDir {
 
     pub fn mum(&self, package_identity: &str) -> Option<Result<PkgMum>> {
         let all = self.mums.get_or_init(|| {
-            let files: Vec<&String> = self.names.keys().filter(|n| n.ends_with(".mum")).collect();
-            let parsed = crate::prefetch::par_map(&files, |n| {
-                let raw = self.read(n);
-                (n.strip_suffix(".mum").unwrap_or(n).to_string(), raw.map(|r| parse_pkg_mum(&String::from_utf8_lossy(&r)).map_err(|e| format!("{e:#}"))))
+            let texts = mum_texts(&self.dir, &self.mum_sizes);
+            let files: Vec<(&String, &Arc<[u8]>)> = texts.iter().collect();
+            let parsed = crate::prefetch::par_map(&files, |(n, raw)| {
+                (n.strip_suffix(".mum").unwrap_or(n).to_string(), parse_pkg_mum(&String::from_utf8_lossy(raw)).map_err(|e| format!("{e:#}")))
             });
-            parsed.into_iter().filter_map(|(k, r)| r.map(|r| (k, r))).collect()
+            parsed.into_iter().collect()
         });
         all.get(&package_identity.to_ascii_lowercase()).map(|r| r.clone().map_err(|e| anyhow!(e)))
     }
+}
+
+/// Raw package manifests of a metadata folder: lower-case file name -> bytes.
+pub type MumTexts = Arc<HashMap<String, Arc<[u8]>>>;
+/// The last read of each metadata folder: (fingerprint of its .mum names and sizes, texts).
+type MumSlot = Arc<std::sync::OnceLock<MumTexts>>;
+static MUM_TEXTS: std::sync::Mutex<Option<HashMap<PathBuf, (u64, MumSlot)>>> = std::sync::Mutex::new(None);
+
+/// The package manifests (.mum) of the metadata folder `dir`, given as (file name, size) from its
+/// listing: read once on many threads and kept while the folder's .mum names and sizes stay the
+/// same (HL-313: the plans and payloads of every image read the same ~120 MB of a cumulative
+/// update's .mum again; on NTFS with a cold cache each read took 40-50 s). A file that cannot be
+/// read is left out.
+pub fn mum_texts(dir: &Path, mums: &[(String, u64)]) -> MumTexts {
+    use std::hash::{Hash, Hasher};
+    let mut sorted: Vec<(String, u64)> = mums.iter().map(|(n, l)| (n.to_ascii_lowercase(), *l)).collect();
+    sorted.sort();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    sorted.hash(&mut h);
+    let fp = h.finish();
+    let slot = {
+        let mut g = MUM_TEXTS.lock().unwrap_or_else(|e| e.into_inner());
+        let e = g.get_or_insert_with(HashMap::new).entry(dir.to_path_buf()).or_insert_with(|| (fp, MumSlot::default()));
+        if e.0 != fp {
+            // (one entry per folder: a folder written anew drops the old texts)
+            *e = (fp, MumSlot::default());
+        }
+        e.1.clone()
+    };
+    // (images that ask at the same time wait for the first read instead of reading too)
+    slot.get_or_init(|| {
+        let t = std::time::Instant::now();
+        let got = crate::prefetch::par_map_io(mums, |(n, _)| fs::read(dir.join(n)).ok().map(Arc::<[u8]>::from));
+        let bytes: usize = got.iter().flatten().map(|b| b.len()).sum();
+        log::debug!(target: "lean11_timing", "metadata: {} package manifests ({} MB) read in {:.1} s", mums.len(), bytes >> 20, t.elapsed().as_secs_f64());
+        Arc::new(mums.iter().zip(got).filter_map(|((n, _), b)| b.map(|b| (n.to_ascii_lowercase(), b))).collect())
+    })
+    .clone()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -791,6 +837,8 @@ impl DepCache {
 /// One planning pass; the image's packages in `suppress` (lower-case identities) count as gone.
 /// Also returns further installed packages the update requests only as Staged.
 fn plan_inner(store: &Store, meta: &MetaDir, manifest_base: &[u8], extra_roots: &[(String, State)], suppress: &HashSet<String>, deps: &mut DepCache) -> Result<(Plan, HashSet<String>)> {
+    // (HL-313: where a planning pass's time goes)
+    let t0 = std::time::Instant::now();
     let mut img = ImagePackages::new(store);
     if !suppress.is_empty() {
         img.states.retain(|k, _| !suppress.contains(k));
@@ -1059,6 +1107,7 @@ fn plan_inner(store: &Store, meta: &MetaDir, manifest_base: &[u8], extra_roots: 
         }
     }
     }
+    let t_pkgs = t0.elapsed();
     // Enable-feature sessions (DISM /Enable-Feature /Source): image packages that stayed staged
     // because their parent was not installed follow a parent family the session installs for the
     // first time (CBS WatchList re-evaluation)
@@ -1123,6 +1172,7 @@ fn plan_inner(store: &Store, meta: &MetaDir, manifest_base: &[u8], extra_roots: 
         .filter(|(k, _)| plan.packages.get(*k).is_some_and(|p| p.state == State::Installed))
         .map(|(k, _)| k.clone())
         .collect();
+    log::debug!(target: "lean11_timing", "plan pass: packages {:.1} s, components {:.1} s ({} image manifests)", t_pkgs.as_secs_f64(), (t0.elapsed() - t_pkgs).as_secs_f64(), plan.image_manifests.len());
     Ok((plan, more))
 }
 

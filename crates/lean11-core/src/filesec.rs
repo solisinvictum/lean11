@@ -213,7 +213,7 @@ pub fn write_security_plan(
     let mut declared: HashMap<String, Option<String>> = HashMap::new();
     // (the manifests are read and parsed in parallel, taken in order: HL-313)
     let infos: Vec<Option<ManInfo>> = crate::prefetch::par_map(comps, |c| {
-        let xml = manifests.get(&format!("{c}.manifest")).and_then(|p| std::fs::read_to_string(p).ok())?;
+        let xml = manifests.get(&format!("{c}.manifest")).and_then(|p| crate::manifest_mem::read_to_string(p).ok())?;
         Some(man_info(&xml))
     });
     for info in infos.iter().flatten() {

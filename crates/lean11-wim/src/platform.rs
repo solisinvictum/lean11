@@ -41,6 +41,10 @@ mod imp {
         }
     }
 
+    pub fn stat(p: &Path) -> io::Result<Stat> {
+        stat_of(p, &std::fs::symlink_metadata(p)?)
+    }
+
     pub fn stat_of(_p: &Path, m: &std::fs::Metadata) -> io::Result<Stat> {
         Ok(Stat {
             dev: m.dev(),
@@ -171,6 +175,101 @@ mod imp {
     /// Identity and times through a handle (std exposes neither the file index nor the link count on
     /// stable Rust); directories and reparse points are opened themselves, not followed.
     pub fn stat_of(p: &Path, _m: &std::fs::Metadata) -> io::Result<Stat> {
+        stat(p)
+    }
+
+    /// FILE_STAT_BASIC_INFORMATION (ntifs.h).
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct StatBasic {
+        file_id: i64,
+        creation_time: i64,
+        last_access_time: i64,
+        last_write_time: i64,
+        change_time: i64,
+        allocation_size: i64,
+        end_of_file: i64,
+        file_attributes: u32,
+        reparse_tag: u32,
+        number_of_links: u32,
+        device_type: u32,
+        device_characteristics: u32,
+        reserved: u32,
+        volume_serial_number: i64,
+        file_id_128: [u8; 16],
+    }
+    type ByName = unsafe extern "system" fn(*const u16, i32, *mut core::ffi::c_void, u32) -> i32;
+    const FILE_STAT_BASIC_BY_NAME_INFO: i32 = 3;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut core::ffi::c_void;
+        fn LoadLibraryW(name: *const u16) -> *mut core::ffi::c_void;
+        fn GetProcAddress(module: *mut core::ffi::c_void, name: *const u8) -> *mut core::ffi::c_void;
+    }
+
+    /// GetFileInformationByName (Windows 11 24H2 and later), checked once against the open below
+    /// for the first file asked; None where missing or where the two disagree.
+    fn by_name(first: &Path) -> Option<ByName> {
+        static F: std::sync::OnceLock<Option<ByName>> = std::sync::OnceLock::new();
+        *F.get_or_init(|| {
+            let lib: Vec<u16> = "kernelbase.dll".encode_utf16().chain([0]).collect();
+            let m = unsafe {
+                let m = GetModuleHandleW(lib.as_ptr());
+                if m.is_null() { LoadLibraryW(lib.as_ptr()) } else { m }
+            };
+            if m.is_null() {
+                return None;
+            }
+            let f = unsafe { GetProcAddress(m, c"GetFileInformationByName".as_ptr().cast()) };
+            if f.is_null() {
+                return None;
+            }
+            let f: ByName = unsafe { std::mem::transmute::<*mut core::ffi::c_void, ByName>(f) };
+            let fast = stat_by_name(f, first).ok().flatten();
+            let slow = stat_open(first).ok();
+            let ok = fast.is_some() && fast == slow;
+            log::debug!(target: "lean11_timing", "time      0.0 s  wim: GetFileInformationByName {} ({})", if ok { "used" } else { "not used" }, first.display());
+            ok.then_some(f)
+        })
+    }
+
+    /// Ok(None) for reparse points (left to the open, which does not follow them).
+    fn stat_by_name(f: ByName, p: &Path) -> io::Result<Option<Stat>> {
+        let w = wide(p);
+        let mut b: StatBasic = unsafe { std::mem::zeroed() };
+        if unsafe { f(w.as_ptr(), FILE_STAT_BASIC_BY_NAME_INFO, (&mut b as *mut StatBasic).cast(), std::mem::size_of::<StatBasic>() as u32) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if b.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Ok(None);
+        }
+        Ok(Some(Stat {
+            // the 32-bit serial GetFileInformationByHandle reports is the low half
+            dev: b.volume_serial_number as u32 as u64,
+            ino: b.file_id as u64,
+            nlink: b.number_of_links as u64,
+            len: b.end_of_file as u64,
+            mtime_ns: ns(b.last_write_time),
+            ctime_ns: ns(b.change_time),
+        }))
+    }
+
+    /// Without a handle where Windows can (GetFileInformationByName reads the file record itself,
+    /// not the directory entry, so no stale sizes or times through other hard links), else one open
+    /// per file: on NTFS the open is the expensive part (HL-313).
+    pub fn stat(p: &Path) -> io::Result<Stat> {
+        if let Some(f) = by_name(p)
+            && let Ok(Some(s)) = stat_by_name(f, p)
+        {
+            return Ok(s);
+        }
+        stat_open(p)
+    }
+
+    /// One open per file: a separate `symlink_metadata` first opened it a second time.
+    fn stat_open(p: &Path) -> io::Result<Stat> {
         let f = std::fs::OpenOptions::new()
             .access_mode(FILE_READ_ATTRIBUTES)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
@@ -229,8 +328,8 @@ mod imp {
     }
 
     pub fn volume_id(p: &Path) -> Option<u64> {
-        let m = std::fs::metadata(p).ok()?;
-        stat_of(p, &m).ok().map(|s| s.dev)
+        std::fs::metadata(p).ok()?;
+        stat(p).ok().map(|s| s.dev)
     }
 
     pub fn available_memory() -> Option<u64> {
@@ -246,13 +345,9 @@ mod imp {
     }
 }
 
-pub use imp::{available_memory, fs_info, is_admin, stat_of, volume_id};
-
 /// [`stat_of`] for a path (not following a final link).
-pub fn stat(p: &Path) -> io::Result<Stat> {
-    let m = std::fs::symlink_metadata(p)?;
-    stat_of(p, &m)
-}
+pub use imp::stat;
+pub use imp::{available_memory, fs_info, is_admin, stat_of, volume_id};
 
 #[cfg(all(test, unix))]
 mod tests {

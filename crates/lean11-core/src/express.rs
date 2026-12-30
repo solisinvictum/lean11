@@ -168,7 +168,7 @@ fn expand_members(cab: &lean11_cab::Package, members: &Path, out: &Path) -> Resu
         let errors: std::sync::Mutex<Vec<(usize, anyhow::Error)>> = Default::default();
         std::thread::scope(|sc| {
             for _ in 0..threads.min(todo.len()) {
-                sc.spawn(|| {
+                sc.spawn(lean11_wim::prio::inherit(|| {
                     loop {
                         let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let Some(&i) = todo.get(k) else { return };
@@ -176,7 +176,7 @@ fn expand_members(cab: &lean11_cab::Package, members: &Path, out: &Path) -> Resu
                             errors.lock().unwrap().push((i, e));
                         }
                     }
-                });
+                }));
             }
         });
         // (the first failing file in index order, as the serial loop reported it)

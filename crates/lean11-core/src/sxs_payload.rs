@@ -249,9 +249,14 @@ impl UpdatePackage {
             PackageContent::Psfx { meta, .. } => meta.extract_all(dest),
             PackageContent::Express { dir, .. } | PackageContent::Raw { dir, .. } => {
                 fs::create_dir_all(dest)?;
+                // (linked where possible: thousands of copies cost minutes on NTFS, HL-313; the
+                // metadata is only read)
                 for e in fs::read_dir(dir)?.flatten() {
                     if e.file_type()?.is_file() {
-                        fs::copy(e.path(), dest.join(e.file_name()))?;
+                        let d = dest.join(e.file_name());
+                        if fs::hard_link(e.path(), &d).is_err() {
+                            fs::copy(e.path(), &d)?;
+                        }
                     }
                 }
                 Ok(())
@@ -282,6 +287,7 @@ impl ImageStore {
         let sxs = lean11_wim::resolve_ci(root, "Windows/WinSxS").ok_or_else(|| anyhow!("image has no WinSxS"))?;
         let mut files = HashMap::new();
         let mut installed: HashMap<String, Vec<String>> = HashMap::new();
+        let mut tops = Vec::new();
         for e in fs::read_dir(&sxs)?.flatten() {
             let name = e.file_name().to_string_lossy().to_ascii_lowercase();
             if !e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
@@ -289,7 +295,19 @@ impl ImageStore {
             }
             let Some((fam, _)) = component_family(&name) else { continue };
             installed.entry(fam).or_default().push(name.clone());
-            let mut stack = vec![(e.path(), name)];
+            tops.push((e.path(), name));
+        }
+        // newest version first, not the directory's order: that is the file system's (ext4 hashes,
+        // NTFS sorts by name, btrfs keeps creation order), and the hard link candidates follow it
+        // (NetFx3 mscorlib 10.0.26100.1 *.nlp stay compressed: the .NET rollup's 27000.398 links to
+        // the installed 27000.370, HL-313)
+        for v in installed.values_mut() {
+            v.sort_by(|a, b| version_of(b).cmp(&version_of(a)).then_with(|| a.cmp(b)));
+        }
+        // the component folders on several threads (HL-313: ~30000 folders, 180 s on one thread on NTFS)
+        let walked = crate::prefetch::par_map(&tops, |(path, name)| -> Result<Vec<(String, PathBuf)>> {
+            let mut got = Vec::new();
+            let mut stack = vec![(path.clone(), name.clone())];
             while let Some((dir, rel)) = stack.pop() {
                 for c in fs::read_dir(&dir)?.flatten() {
                     let n = c.file_name().to_string_lossy().to_ascii_lowercase();
@@ -297,10 +315,14 @@ impl ImageStore {
                     if c.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                         stack.push((c.path(), r));
                     } else {
-                        files.insert(r, c.path());
+                        got.push((r, c.path()));
                     }
                 }
             }
+            Ok(got)
+        });
+        for w in walked {
+            files.extend(w?);
         }
         Ok(ImageStore { files, installed })
     }
@@ -655,11 +677,11 @@ impl<'a> Hydrator<'a> {
             let workers = SPLIT_THREADS.min(entries.len());
             std::thread::scope(|s| {
                 for _ in 0..workers {
-                    s.spawn(|| loop {
+                    s.spawn(lean11_wim::prio::inherit(|| loop {
                         let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let Some(&i) = entries.get(k) else { break };
                         *slots[k].lock().unwrap() = Some(one(i));
-                    });
+                    }));
                 }
             });
             slots.into_iter().map(|m| m.into_inner().unwrap().expect("every entry was hydrated")).collect()
@@ -727,7 +749,7 @@ impl<'a> Hydrator<'a> {
 
     /// Installed versions of a family as hard link candidates: the version line (major.minor) of the
     /// update's component first (mscorlib 4.0.15928.130 links normidna.nlp to 4.0.15920.121, not to the
-    /// CLR 2 line 10.0.27000.370), then the image's order.
+    /// CLR 2 line 10.0.27000.370), each newest first.
     fn link_candidates(&self, fam: &str, line: Option<&str>) -> Vec<&String> {
         let mut dirs: Vec<&String> = self.store.installed.get(fam).into_iter().flatten().collect();
         if let Some(line) = line {
