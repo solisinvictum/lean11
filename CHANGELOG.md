@@ -3,19 +3,34 @@
 Release notes of every version, newest first. The release workflow publishes the section of a tag as its
 GitHub release text (a tag without a section fails the release).
 
+## v0.8.1
+
+### Faster builds on Windows
+With Windows as the host, integrating the updates into a 25H2 Lean image with `--netfx3 --updates` takes 42 min instead of 1 h 46 min with v0.8.0 on the same VM (8 cores, VirtIO disk); the whole build takes about 1 h 35 min. Every file operation costs more on Windows than on Linux, so lean11 now makes fewer of them:
+- Files are checked without opening them where Windows 11 allows it (`GetFileInformationByName`), and the checks of the image's folders run on all threads.
+- A file with several hard links is hashed once when the image is saved, not once per name.
+- An update's metadata (about 193,000 files) is extracted and listed once per build and shared between the images instead of being listed four times per image; its package manifests are read once on many threads and kept in memory.
+- The update work folder is removed in the background while the new files are merged into the image.
+- The recovery and setup images are serviced at background priority while the Windows image is serviced, so they no longer slow it down, and return to normal priority when lean11 waits for them.
+
+Linux builds take about as long as with v0.8.0. The images are the same as before: test builds on Linux were compared file by file, including security descriptors and registry hives, with the image of v0.8.0.
+
+### Tested
+Built from the 25H2 ISO (Lean, `--netfx3 --updates`) on Linux and on Windows 11 as the host, and installed in VMs: setup finishes, `DISM /ScanHealth` finds no corruption, `sfc` repairs nothing, .NET 3.5 runs, recovery is enabled, and Windows Update offers only Defender updates. The TUI was tested on Linux, macOS, Windows 10 (also the legacy console) and Windows 11.
+
+**Full Changelog**: https://github.com/solisinvictum/lean11/compare/v0.8.0...v0.8.1
+
 ## v0.8.0
 
 ### New
 - `--compress-level N` (1-100, also `compress_level` in recipes and templates) sets the level of the final compression. Lower levels compress faster and give a larger image: with the default recovery compression, `--compress-level 20` compressed a 25H2 image about a third faster (476 s instead of 706 s) for a 2 % larger ISO (7.47 instead of 7.33 GiB). Without the option nothing changes (level 50, 100 with `--compression maximum`), and recipes and templates without it stay the same.
 
 ### Faster builds
-A 25H2 Lean build with `--netfx3 --updates` is about four times as fast as with v0.7.0 on Linux: 25:30 instead of about 1 h 40 min on a 32-thread Xeon (22:06 with `--compress-level 20`). With Windows as the host (a VM with 8 cores) it takes about 1 h 35 min instead of about 7:20 h; integrating the updates there takes 42 min instead of 5:35 h. The images are the same as before: every test build was compared file by file, including security descriptors and registry hives, with the image of the previous version. Step times on Linux, v0.7.0 and now:
-- Integrating updates (4038 s to 552 s): the recovery and setup images are serviced at the same time as the Windows image, a directory listing cache no longer re-reads the component store for every new folder, component payloads are read ahead, update manifests and INF files are parsed once and shared between the images, files are written on several threads, the Windows image is extracted while the update catalog is asked and the cache is checked, and the catalog lookups and download checks run side by side.
+A 25H2 Lean build with `--netfx3 --updates` is about four times as fast as with v0.7.0 on Linux: 25:40 instead of about 1 h 40 min on a 32-thread Xeon (22:06 with `--compress-level 20`). With Windows as the host (a VM with 8 cores) it takes 4:21 h instead of about 7:20 h; integrating the updates is still the slow part there (3:15 h) and is the next thing to speed up. The images are the same as before: every test build was compared file by file, including security descriptors and registry hives, with the image of the previous version. Step times on Linux, v0.7.0 and now:
+- Integrating updates (4038 s to 655 s): the recovery and setup images are serviced at the same time as the Windows image, a directory listing cache no longer re-reads the component store for every new folder, component payloads are read ahead, update manifests and INF files are parsed once and shared between the images, files are written on several threads, the Windows image is extracted while the update catalog is asked and the cache is checked, and the catalog lookups and download checks run side by side.
 - Removing components (266 s to 32 s): the working image between the steps is stored uncompressed, and changes are appended to it instead of rewriting it.
 - Compressing (1453 s to 706 s): restored CPU prefetch hints in the LZMS compressor that were lost in its port to Rust, the integrity table and large files are processed on several threads, and two rounds of chunks are compressed at once.
 - Checksums (the ISO, the saved progress and the update cache) use a faster SHA-256 on processors without SHA instructions, and the saved progress is hashed in pieces on several threads.
-
-On Windows, where every file operation costs more, lean11 also makes fewer of them: files are checked without opening them where Windows 11 allows it (`GetFileInformationByName`), a file with several hard links is hashed once, an update's metadata (about 193,000 files) is extracted and listed once per build instead of once per image, its package manifests are read once on many threads and kept in memory, and the recovery and setup images are serviced at background priority so that they do not slow down the Windows image.
 
 The parallel steps use more memory: about 29 GB at the peak with 32 threads (13 GB with v0.7.0); lean11 starts fewer threads on smaller machines. The update catalog's UUP dump cross-check no longer holds up a build when UUP dump answers slowly.
 
