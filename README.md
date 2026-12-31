@@ -461,6 +461,17 @@ Keep the ISO to yourself: Microsoft's license does not allow redistributing Wind
 every signed-in GitHub user can download the artifacts of a run. Delete the run once you have the ISO, or use a
 private fork (artifacts of private repositories count against your storage quota).
 
+## Questions and feedback
+
+Please use the [issues](../../issues) of this repository for questions, bug reports and ideas: that is where
+I read and answer.
+
+A note on the It's FOSS community forum: there is a thread about lean11
+([Has anyone used lean11?](https://itsfoss.community/t/16794)) that I wanted to answer. My account there was
+deleted, I was not told why, and I am not allowed to sign up again. I asked the forum's support for the reason,
+but there was no answer: apparently there is no interest in answering me. So I cannot reply in that thread.
+If you came here from it, feel free to ask your question in an issue instead.
+
 ## License
 
 Copyright (C) 2026 solisinvictum
