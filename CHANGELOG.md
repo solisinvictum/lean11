@@ -10,7 +10,7 @@ GitHub release text (a tag without a section fails the release).
 - The README and the project page have a step-by-step "First run" guide for Linux, macOS and Windows.
 
 ### Checked images
-- The Windows image is checked against the chosen edition after the export and again after the final compression, before it is placed on the media: index, name, edition, architecture, version and build must match, or the build stops with the expected and the actual values (#24 by @grassified).
+- The Windows image is checked against the chosen edition after the export and again after the final compression, before it is placed on the media: build, architecture, edition ID, installation and product type, version, default language and the update revision must match, or the build stops with the expected and the actual values (#24 by @grassified).
 
 ## v0.8.1
 
