@@ -2747,6 +2747,14 @@ impl<'a> Builder<'a> {
     fn compress(&mut self) -> Result<()> {
         let dir = self.dir.join("compress");
         fs::create_dir(&dir).context("creating a fresh compression directory")?;
+        // the compressor threads are counted from the memory left: give back what the earlier stages
+        // kept (manifest texts, freed heap pages) and log the room, so a slow compression shows why
+        let gib = |b: Option<u64>| b.map_or_else(|| "?".to_string(), |b| format!("{:.1}", b as f64 / (1u64 << 30) as f64));
+        let before = lean11_wim::platform::available_memory();
+        crate::servicing::drop_mum_texts();
+        lean11_wim::platform::release_free_heap();
+        let after = lean11_wim::platform::available_memory();
+        self.log(&format!("Memory available for compression: {} GiB ({} GiB before releasing caches)", gib(after), gib(before)));
         let result = self.place_compressed_image();
         if result.is_err() && let Err(e) = self.clean_compression() {
             self.log(&format!("Could not clean up after compression: {e:#}"));

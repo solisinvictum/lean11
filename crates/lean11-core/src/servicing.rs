@@ -361,6 +361,12 @@ pub type MumTexts = Arc<HashMap<String, Arc<[u8]>>>;
 type MumSlot = Arc<std::sync::OnceLock<MumTexts>>;
 static MUM_TEXTS: std::sync::Mutex<Option<HashMap<PathBuf, (u64, MumSlot)>>> = std::sync::Mutex::new(None);
 
+/// Forget the kept package manifests (after the update stage: the compressor threads are counted from
+/// the memory left). Texts still in use stay alive until their last user drops them.
+pub fn drop_mum_texts() {
+    MUM_TEXTS.lock().unwrap_or_else(|e| e.into_inner()).take();
+}
+
 /// The package manifests (.mum) of the metadata folder `dir`, given as (file name, size) from its
 /// listing: read once on many threads and kept while the folder's .mum names and sizes stay the
 /// same (HL-313: the plans and payloads of every image read the same ~120 MB of a cumulative

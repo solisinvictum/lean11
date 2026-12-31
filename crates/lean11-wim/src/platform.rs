@@ -349,6 +349,17 @@ mod imp {
 pub use imp::stat;
 pub use imp::{available_memory, fs_info, is_admin, stat_of, volume_id};
 
+/// Hand the heap's free pages back to the system (glibc keeps them after large stages, and the
+/// compressor threads are counted from the memory left). A no-op where the allocator returns them
+/// by itself or offers no such call.
+pub fn release_free_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: malloc_trim only walks the allocator's own free lists.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     #[test]
