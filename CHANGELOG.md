@@ -3,6 +3,15 @@
 Release notes of every version, newest first. The release workflow publishes the section of a tag as its
 GitHub release text (a tag without a section fails the release).
 
+## Unreleased
+
+### Easier first start
+- Started without a command in a terminal, lean11 now opens the wizard instead of printing its help. A double-click in a file manager, Explorer or Finder used to leave a window that showed the help and then did nothing (reported on the It's FOSS community forum). In scripts and pipes `lean11` without a command still prints the help.
+- The README and the project page have a step-by-step "First run" guide for Linux, macOS and Windows.
+
+### Checked images
+- The Windows image is checked against the chosen edition after the export and again after the final compression, before it is placed on the media: index, name, edition, architecture, version and build must match, or the build stops with the expected and the actual values (#24 by @grassified).
+
 ## v0.8.1
 
 ### Faster builds on Windows

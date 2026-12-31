@@ -660,9 +660,20 @@ enum ModeArg {
     Custom,
 }
 
+/// Without a command in an interactive terminal (a double-click in a file manager, Explorer or Finder
+/// opens one) lean11 starts the wizard: printing the help would leave a window that shows the help
+/// and then does nothing, or closes at once. Elsewhere (pipes, scripts) the help stays as before.
+fn args_or_wizard(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    use std::io::IsTerminal;
+    if args.len() == 1 && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+        args.push("tui".into());
+    }
+    args
+}
+
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-    let matches = <Cli as clap::CommandFactory>::command().get_matches();
+    let matches = <Cli as clap::CommandFactory>::command().get_matches_from(args_or_wizard(std::env::args_os().collect()));
     let mut cli = <Cli as clap::FromArgMatches>::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     if let (Cmd::Build(b), Some(("build", m))) = (&mut cli.cmd, matches.subcommand()) {
         b.installer_pairs = pair_installers(m, &b.installer, &b.installer_args)?;
