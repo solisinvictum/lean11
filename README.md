@@ -110,6 +110,61 @@ compressors translated to Rust in `lean11-codecs`), the offline registry (`lean1
 the Microsoft download (`lean11-msdl`) are built in. wimlib (`wimtools` / `wimlib`) and FUSE 3 are only needed
 for the fallback `LEAN11_WIMLIB=1`, which uses `wimlib-imagex` and FUSE mounts instead (and needs root).
 
+## First run
+
+lean11 is a terminal program. Start it from a terminal, not by double-clicking it: without a command it only
+prints its help and exits, so a window opened by a double-click shows the help and then does nothing.
+
+**Linux.** Download `lean11-<version>-linux-x86_64.tar.gz`, open a terminal (Konsole, GNOME Terminal, ...) and run:
+
+```sh
+cd ~/Downloads
+tar xzf lean11-<version>-linux-x86_64.tar.gz
+cd lean11-<version>-linux-x86_64
+./lean11 tui
+```
+
+**macOS.** Download `lean11-<version>-macos-arm64.tar.gz`, open the Terminal app and run:
+
+```sh
+cd ~/Downloads
+tar xzf lean11-<version>-macos-arm64.tar.gz
+xattr -dr com.apple.quarantine lean11-<version>-macos-arm64
+cd lean11-<version>-macos-arm64
+./lean11 tui
+```
+
+If the browser already unpacked the archive, skip the `tar` line. The `xattr` line removes the quarantine flag of
+a browser download (see [Install](#install)).
+
+**Windows.** Download `lean11-<version>-windows-x64.zip`, right-click it in Explorer and choose "Extract All". Open
+the extracted folder `lean11-<version>-windows-x64`, right-click inside it, choose "Open in Terminal" and run:
+
+```powershell
+.\lean11.exe tui
+```
+
+The `./` (`.\` on Windows) is needed because the folder is not in your `PATH`. To start it as `lean11` from
+anywhere, copy the binary to a folder in your `PATH`, e.g. `~/.local/bin` on Linux.
+
+**In the wizard** the bottom line always shows the keys of the current step; Enter goes on, Esc goes back, q quits.
+
+1. **Mode:** keep "Lean11" for a normal, serviceable Windows.
+2. **Source:** press `d` to download the latest Windows 11 ISO from Microsoft (asks for the language, e.g.
+   `en-US`), or `b` to browse for an ISO you already have.
+3. **Edition:** for example Windows 11 Pro or Home.
+4. **Components, Privacy, Custom, Software, Drivers:** what to remove, which privacy settings to apply (`r`
+   selects all recommended ones), extra removals, programs and drivers. The defaults are a good start; every item
+   shows its rating and what it does.
+5. **Settings:** the output (ISO file, USB stick or both), the file name and the working folder (about 40 GiB
+   free; on an encrypted home folder see [Use](#use)).
+6. **Review:** everything that will happen; Enter starts the build.
+7. **Build:** about 30 minutes on Linux. At the end lean11 shows where the ISO is; `u` writes it to a USB stick.
+
+The same build without the wizard: `./lean11 build Win11.iso --out lean11.iso` (more examples under [Use](#use)).
+If something goes wrong, please [open an issue](../../issues) with `recipe.json` and `build.log` from the job
+folder.
+
 ## Use
 
 Building does not need root: the image is extracted into the job folder (real hard links), edited there and

@@ -33,6 +33,7 @@
       <a href="#features">Features</a>
       <a href="#screens">Screenshots</a>
       <a href="#download">Download</a>
+      <a href="#first-run">First run</a>
       <a href="#faq">FAQ</a>
       <a href="{{REPO_URL}}" class="gh">GitHub</a>
     </nav>
@@ -156,7 +157,50 @@ lean11 usb lean11.iso                             # write a bootable stick</code
   </div>
 </section>
 
-<section id="faq" class="alt">
+<section id="first-run" class="alt">
+  <div class="wrap narrow">
+    <h2>First run, step by step</h2>
+    <p class="sub">lean11 is a terminal program. Start it from a terminal, not by double-clicking it: without a command it only
+      prints its help and exits, so a window opened by a double-click shows the help and then does nothing.</p>
+    <h3>Linux</h3>
+    <p>Download <code>{{LINUX_FILE}}</code>, open a terminal (Konsole, GNOME Terminal, ...) and run:</p>
+<pre><code>cd ~/Downloads
+tar xzf {{LINUX_FILE}}
+cd lean11-{{VERSION}}-linux-x86_64
+./lean11 tui</code></pre>
+    <h3>macOS</h3>
+    <p>Download <code>{{MACOS_FILE}}</code>, open the Terminal app and run (skip the <code>tar</code> line if the browser already unpacked it;
+      <code>xattr</code> removes the quarantine flag of a browser download):</p>
+<pre><code>cd ~/Downloads
+tar xzf {{MACOS_FILE}}
+xattr -dr com.apple.quarantine lean11-{{VERSION}}-macos-arm64
+cd lean11-{{VERSION}}-macos-arm64
+./lean11 tui</code></pre>
+    <h3>Windows</h3>
+    <p>Download <code>{{WINDOWS_FILE}}</code>, right-click it in Explorer and choose "Extract All". Open the folder
+      <code>lean11-{{VERSION}}-windows-x64</code>, right-click inside it, choose "Open in Terminal" and run:</p>
+<pre><code>.\lean11.exe tui</code></pre>
+    <p>The <code>./</code> (<code>.\</code> on Windows) is needed because the folder is not in your <code>PATH</code>. To start it as
+      <code>lean11</code> from anywhere, copy the binary to a folder in your <code>PATH</code>, e.g. <code>~/.local/bin</code> on Linux.</p>
+    <h3>In the wizard</h3>
+    <p>The bottom line always shows the keys of the current step: Enter goes on, Esc goes back, q quits.</p>
+    <ol>
+      <li><b>Mode:</b> keep "Lean11" for a normal, serviceable Windows.</li>
+      <li><b>Source:</b> press <code>d</code> to download the latest Windows 11 ISO from Microsoft (asks for the language, e.g. <code>en-US</code>),
+        or <code>b</code> to browse for an ISO you already have.</li>
+      <li><b>Edition:</b> for example Windows 11 Pro or Home.</li>
+      <li><b>Components, Privacy, Custom, Software, Drivers:</b> what to remove, which privacy settings to apply (<code>r</code> selects all
+        recommended ones), extra removals, programs and drivers. The defaults are a good start; every item shows its rating and what it does.</li>
+      <li><b>Settings:</b> the output (ISO file, USB stick or both), the file name and the working folder (about 40 GiB free).</li>
+      <li><b>Review:</b> everything that will happen; Enter starts the build.</li>
+      <li><b>Build:</b> about 30 minutes on Linux. At the end lean11 shows where the ISO is; <code>u</code> writes it to a USB stick.</li>
+    </ol>
+    <p>Stuck? Please <a href="{{REPO_URL}}/issues">open an issue</a> with <code>recipe.json</code> and <code>build.log</code> from the job folder,
+      every report helps.</p>
+  </div>
+</section>
+
+<section id="faq">
   <div class="wrap narrow">
     <h2>FAQ</h2>
     <details><summary>Does Windows still get updates?</summary>
