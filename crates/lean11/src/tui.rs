@@ -119,6 +119,8 @@ enum Field {
     Installer,
     /// Arguments of the installer `App::args_idx`
     InstallerArgs,
+    /// A winget package id to add in the Software step
+    WingetId,
 }
 
 /// A row of the Drivers step.
@@ -221,6 +223,12 @@ struct App {
     priv_state: ListState,
     /// Chosen additional programs (ids of the software catalog)
     software: Vec<String>,
+    /// Packages added by their winget id (#31), after the catalog's programs
+    winget: Vec<String>,
+    /// What the winget catalog says about them: lowercase id -> (arch, lang, "name version" or the error)
+    wg_info: std::collections::HashMap<String, (String, String, std::result::Result<String, String>)>,
+    wg_tx: mpsc::Sender<(String, String, String, std::result::Result<String, String>)>,
+    wg_rx: Receiver<(String, String, String, std::result::Result<String, String>)>,
     sw_state: ListState,
     /// Drivers step (#18): own packages, virtio-win, installers
     drivers: Vec<PathBuf>,
@@ -272,6 +280,7 @@ struct App {
 impl App {
     fn new(source: Option<PathBuf>) -> Self {
         let lang = std::env::var("LANG").ok().and_then(|l| l.split('.').next().map(|s| s.replace('_', "-"))).unwrap_or_else(|| "en-US".into());
+        let (wg_tx, wg_rx) = mpsc::channel();
         let mut a = App {
             step: Step::Mode,
             mode: Mode::Lean,
@@ -320,6 +329,10 @@ impl App {
             priv_state: ListState::default().with_selected(Some(0)),
             software: Vec::new(),
             sw_state: ListState::default().with_selected(Some(0)),
+            winget: Vec::new(),
+            wg_info: std::collections::HashMap::new(),
+            wg_tx,
+            wg_rx,
             drivers: Vec::new(),
             drivers_all_images: false,
             strict_signatures: false,
@@ -436,6 +449,7 @@ impl App {
             .collect();
         // catalog order
         r.software = lean11_core::software::catalog().iter().filter(|p| self.software.contains(&p.id)).map(|p| p.id.clone()).collect();
+        r.winget = self.winget.clone();
         r.drivers = self.drivers.clone();
         r.drivers_all_images = self.drivers_all_images;
         r.strict_signatures = self.strict_signatures;
@@ -544,6 +558,67 @@ impl App {
         } else {
             self.software.push(p.id.clone());
         }
+    }
+
+    /// Architecture and language the winget packages are looked up for: the chosen edition's.
+    fn winget_target(&self) -> (String, String) {
+        let ed = self.ed_state.selected().and_then(|i| self.editions.get(i));
+        let arch = ed.map(|e| e.arch().to_string()).filter(|a| a == "arm64").unwrap_or_else(|| "x64".into());
+        let lang = ed.map(|e| e.default_language.clone()).filter(|l| !l.is_empty()).unwrap_or_else(|| "en-US".into());
+        (arch, lang)
+    }
+
+    /// Looks the winget packages up in the background (again when the edition's arch or language changed).
+    fn resolve_winget(&mut self) {
+        let (arch, lang) = self.winget_target();
+        for id in &self.winget {
+            let key = id.to_ascii_lowercase();
+            if self.wg_info.get(&key).is_some_and(|(a, l, _)| *a == arch && *l == lang) {
+                continue;
+            }
+            self.wg_info.insert(key.clone(), (arch.clone(), lang.clone(), Err("looking it up in the winget catalog…".into())));
+            let (tx, id, arch, lang) = (self.wg_tx.clone(), id.clone(), arch.clone(), lang.clone());
+            std::thread::spawn(move || {
+                let r = lean11_msdl::winget::Index::load(&mut |_| {})
+                    .and_then(|index| {
+                        let i = lean11_msdl::winget::resolve(&index, &[id.as_str()], &arch, &lang)?;
+                        let mut s = format!("{} {} ({} {})", i.name, i.version, i.kind, i.architecture);
+                        if !i.dependencies.is_empty() {
+                            let deps: Vec<&str> = i.dependencies.iter().map(|d| d.id.as_str()).collect();
+                            s.push_str(&format!(", installs {} first", deps.join(", ")));
+                        }
+                        Ok(s)
+                    })
+                    .map_err(|e| format!("{e:#}"));
+                tx.send((key, arch, lang, r)).ok();
+            });
+        }
+    }
+
+    /// Adds a winget package typed in the Software step.
+    fn add_winget(&mut self, text: &str) {
+        let id = text.trim();
+        if id.is_empty() {
+            return;
+        }
+        if let Err(e) = lean11_core::software::check_winget_id(id) {
+            self.message = Some(format!("{e:#}"));
+            return;
+        }
+        if self.winget.iter().any(|w| w.eq_ignore_ascii_case(id)) {
+            self.message = Some(format!("{id} is added already."));
+            return;
+        }
+        if let Some(p) = lean11_core::software::catalog().iter().find(|p| p.winget.iter().any(|w| w.eq_ignore_ascii_case(id))) {
+            self.message = Some(format!("{id} is in the catalog: tick {} in the list instead.", p.name));
+            return;
+        }
+        self.make_custom();
+        self.winget.push(id.to_string());
+        // the cursor stays on the add row for the next one
+        self.sw_state.select(Some(lean11_core::software::catalog().len() + self.winget.len()));
+        // poll() looks it up
+        self.message = Some(format!("Added {id}; it runs as SYSTEM at the end of setup, so add only packages you trust."));
     }
 
     /// A changed preset becomes Custom and keeps Core's removals if they were on.
@@ -695,6 +770,7 @@ impl App {
         self.template_actions = None;
         self.privacy = r.privacy;
         self.software = r.software;
+        self.winget = r.winget;
         self.expert_ack = r.expert_acknowledged;
         self.step = Step::Review;
         self.auto_inventory();
@@ -717,6 +793,10 @@ impl App {
         }
         self.privacy = r.privacy;
         self.software = r.software.clone();
+        self.winget = r.winget.clone();
+        if !r.winget.is_empty() {
+            notes.push(format!("adds winget packages {} (run as SYSTEM at the end of setup; see Software)", r.winget.join(", ")));
+        }
         self.compression = r.compression;
         self.compress_level = r.compress_level;
         self.local_account = r.local_account;
@@ -941,6 +1021,25 @@ impl App {
 
     /// Asks before erasing the USB stick, then builds.
     fn begin_build(&mut self) {
+        // a winget package the lookup refused would stop the build at staging: say so now
+        let failed: Vec<(String, String)> = self
+            .winget
+            .iter()
+            .filter_map(|id| match self.wg_info.get(&id.to_ascii_lowercase()) {
+                Some((_, _, Err(e))) if !e.ends_with('…') => Some((id.clone(), e.clone())),
+                _ => None,
+            })
+            .collect();
+        if let Some((id, e)) = failed.first() {
+            // look them up again, the failure may have been the network
+            for (id, _) in &failed {
+                self.wg_info.remove(&id.to_ascii_lowercase());
+            }
+            self.resolve_winget();
+            self.message = Some(format!("{id} cannot be installed: {e}. Remove it with d, or build again after the new lookup."));
+            self.step = Step::Software;
+            return;
+        }
         if self.usb_out > 0 {
             match &self.usb_dev {
                 None => {
@@ -1073,6 +1172,14 @@ impl App {
 
     fn poll(&mut self) {
         self.auto_update_preview();
+        // looks up added or loaded packages, again for another edition
+        self.resolve_winget();
+        while let Ok((key, arch, lang, r)) = self.wg_rx.try_recv() {
+            // a result for an id removed meanwhile or another edition is dropped
+            if self.wg_info.get(&key).is_some_and(|(a, l, _)| *a == arch && *l == lang) {
+                self.wg_info.insert(key, (arch, lang, r));
+            }
+        }
         if let Some(rx) = &self.inv_task
             && let Ok((key, r)) = rx.try_recv()
         {
@@ -1365,6 +1472,7 @@ impl App {
                     }
                 }
             }
+            Field::WingetId => self.add_winget(&text),
         }
     }
 
@@ -1846,15 +1954,31 @@ impl App {
                 }
                 _ => {}
             },
-            Step::Software => match code {
-                KeyCode::Up => self.sw_state.select_previous(),
-                KeyCode::Down => self.sw_state.select_next(),
-                KeyCode::Home => self.sw_state.select_first(),
-                KeyCode::End => self.sw_state.select_last(),
-                KeyCode::Char(' ') => self.toggle_software(),
-                KeyCode::Enter | KeyCode::Right => self.step = Step::Drivers,
-                _ => {}
-            },
+            Step::Software => {
+                let n = lean11_core::software::catalog().len();
+                let sel = self.sw_state.selected().unwrap_or(0);
+                let on_add = sel == n + self.winget.len();
+                match code {
+                    KeyCode::Up => self.sw_state.select_previous(),
+                    KeyCode::Down => self.sw_state.select(Some((sel + 1).min(n + self.winget.len()))),
+                    KeyCode::Home => self.sw_state.select_first(),
+                    KeyCode::End => self.sw_state.select(Some(n + self.winget.len())),
+                    KeyCode::Char(' ') | KeyCode::Char('a') | KeyCode::Enter if on_add => self.editing = Some((Field::WingetId, String::new())),
+                    KeyCode::Char('a') => {
+                        self.sw_state.select(Some(n + self.winget.len()));
+                        self.editing = Some((Field::WingetId, String::new()));
+                    }
+                    KeyCode::Char(' ') => self.toggle_software(),
+                    KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace if (n..n + self.winget.len()).contains(&sel) => {
+                        let id = self.winget.remove(sel - n);
+                        self.wg_info.remove(&id.to_ascii_lowercase());
+                        self.make_custom();
+                        self.message = Some(format!("Removed {id}."));
+                    }
+                    KeyCode::Enter | KeyCode::Right => self.step = Step::Drivers,
+                    _ => {}
+                }
+            }
             Step::Drivers => match code {
                 KeyCode::Up => self.drv_state.select_previous(),
                 KeyCode::Down => self.drv_state.select_next(),
@@ -2232,7 +2356,7 @@ fn render(f: &mut Frame, app: &mut App) {
         Step::Software => {
             let [list_area, desc] = Layout::vertical([Constraint::Fill(1), Constraint::Length(6)]).areas(body);
             let catalog = lean11_core::software::catalog();
-            let items: Vec<ListItem> = catalog
+            let mut items: Vec<ListItem> = catalog
                 .iter()
                 .map(|p| {
                     ListItem::new(Line::from(vec![
@@ -2242,10 +2366,44 @@ fn render(f: &mut Frame, app: &mut App) {
                     ]))
                 })
                 .collect();
-            let title = format!(" Software: {} selected, installed at the end of setup ", app.software.len());
+            for id in &app.winget {
+                let (state, style) = match app.wg_info.get(&id.to_ascii_lowercase()).map(|(_, _, r)| r) {
+                    Some(Ok(s)) => (s.clone(), Style::new().dark_gray()),
+                    Some(Err(e)) if e.ends_with('…') => (e.clone(), Style::new().dark_gray()),
+                    Some(Err(e)) => (format!("ERROR {e}"), Style::new().red()),
+                    None => (String::new(), Style::new()),
+                };
+                items.push(ListItem::new(Line::from(vec![
+                    Span::raw("[x] "),
+                    Span::raw(format!("{:<20}", "winget")).dark_gray(),
+                    Span::raw(format!("{id}  ")),
+                    Span::styled(state, style),
+                ])));
+            }
+            items.push(ListItem::new(Line::from("+ Add a winget package by its id".bold())));
+            let title = format!(" Software: {} selected, installed at the end of setup ", app.software.len() + app.winget.len());
             let list = List::new(items).block(Block::bordered().title(title)).highlight_symbol("▶ ").highlight_style(Style::new().fg(Color::Cyan));
             f.render_stateful_widget(list, list_area, &mut app.sw_state);
-            let d: Vec<Line> = match app.sw_state.selected().and_then(|i| catalog.get(i)) {
+            let sel = app.sw_state.selected().unwrap_or(0);
+            let d: Vec<Line> = match catalog.get(sel) {
+                None if sel < catalog.len() + app.winget.len() => {
+                    let id = &app.winget[sel - catalog.len()];
+                    let state = match app.wg_info.get(&id.to_ascii_lowercase()) {
+                        Some((arch, lang, Ok(s))) => format!("{s}, for {arch} {lang}"),
+                        Some((_, _, Err(e))) => e.clone(),
+                        None => String::new(),
+                    };
+                    vec![
+                        Line::from(vec![Span::raw(id.clone()).bold(), Span::raw("   winget package, d removes it").dark_gray()]),
+                        Line::raw(state),
+                        Line::from("Latest version from the winget catalog with its dependencies, checked by SHA-256 at build time; runs as SYSTEM at the end of setup.".dark_gray()),
+                    ]
+                }
+                None => vec![
+                    Line::from("Add a winget package by its id".bold()),
+                    Line::raw("Any package of the winget catalog (winget.run, winstall.app, `winget search`), e.g. 7zip.7zip or Microsoft.PowerToys."),
+                    Line::from("Only machine-wide installers with a silent switch work. They run as SYSTEM at the end of setup: add only packages you trust.".dark_gray()),
+                ],
                 Some(p) => vec![
                     Line::from(vec![Span::raw(p.name.clone()).bold(), Span::raw(format!("   {}", p.id)).dark_gray()]),
                     Line::raw(p.description.clone()),
@@ -2260,7 +2418,6 @@ fn render(f: &mut Frame, app: &mut App) {
                         .dark_gray(),
                     ),
                 ],
-                None => Vec::new(),
             };
             f.render_widget(Paragraph::new(d).wrap(Wrap { trim: true }).block(Block::bordered()), desc);
         }
@@ -2392,6 +2549,9 @@ fn render(f: &mut Frame, app: &mut App) {
                 let names: Vec<&str> = r.software.iter().filter_map(|id| lean11_core::software::program(id)).map(|p| p.name.as_str()).collect();
                 lines.push(Line::from(vec!["Software:    ".into(), Span::raw(names.join(", "))]));
             }
+            if !r.winget.is_empty() {
+                lines.push(Line::from(vec!["winget:      ".into(), Span::raw(r.winget.join(", ")), " (run as SYSTEM)".dark_gray()]));
+            }
             if r.has_drivers() || !r.installers.is_empty() {
                 let mut parts = Vec::new();
                 if !r.drivers.is_empty() {
@@ -2509,7 +2669,7 @@ fn render(f: &mut Frame, app: &mut App) {
         Step::Components => "↑↓ move   Space toggle   t/x load/save template   Enter next   Esc back",
         Step::Privacy => "↑↓ move   Space toggle   r recommended   s strict   n none   / filter   t/x template   Enter next   Esc back",
         Step::Custom => "l reload   Tab kind   / filter   Space remove/disable/none   Enter next   Esc back",
-        Step::Software => "↑↓ move   Space toggle   t/x load/save template   Enter next   Esc back",
+        Step::Software => "↑↓ move   Space toggle   a add winget package   d remove it   t/x load/save template   Enter next   Esc back",
         Step::Drivers => "↑↓ move   Space add/change/edit   d remove   b virtio ISO   t/x template   Enter next   Esc back",
         Step::Settings => "↑↓ move   Space change/edit   t/x load/save template   Enter next   Esc back",
         Step::Build if app.usb_out == 0 && app.build.as_ref().is_some_and(|b| matches!(b.result, Some(Ok(_)))) => "u write the ISO to a USB stick   q quit",
@@ -2658,6 +2818,7 @@ fn render(f: &mut Frame, app: &mut App) {
             Field::VirtioSha => "sha256 of the virtio-win ISO (64 hex digits, empty = not pinned)",
             Field::Installer => "Installer (EXE or MSI)",
             Field::InstallerArgs => "Installer arguments (empty = known vendor switches, MSI /qn /norestart; other EXEs need them)",
+            Field::WingetId => "winget package id, e.g. 7zip.7zip (runs as SYSTEM at the end of setup)",
         };
         let shown = if matches!(field, Field::Password) { "•".repeat(text.chars().count()) } else { text.clone() };
         popup(f, title, &format!("{shown}▏\n\nEnter accept, Esc cancel"));
@@ -2829,6 +2990,53 @@ mod tests {
         assert_eq!(fit("abc", 5), "abc  ");
         assert_eq!(fit("abcdef", 4), "abc…");
         assert_eq!(UnicodeWidthStr::width(fit("服务主机本地系统", 7).as_str()), 7);
+    }
+
+    #[test]
+    fn winget_packages_in_the_software_step() {
+        let mut app = App::new(None);
+        app.step = Step::Software;
+        let n = lean11_core::software::catalog().len();
+        let typed = |app: &mut App, s: &str| {
+            app.key(KeyCode::Char('a'), KeyModifiers::NONE);
+            for c in s.chars() {
+                app.key(KeyCode::Char(c), KeyModifiers::NONE);
+            }
+            app.key(KeyCode::Enter, KeyModifiers::NONE);
+        };
+        typed(&mut app, "7zip.7zip");
+        assert_eq!(app.winget, ["7zip.7zip"]);
+        assert_eq!(app.mode, Mode::Custom);
+        for bad in ["bad/id", "7ZIP.7zip", "Deskflow.Deskflow"] {
+            typed(&mut app, bad);
+            assert_eq!(app.winget.len(), 1, "{bad} was taken");
+            assert!(app.message.is_some());
+        }
+        typed(&mut app, "Microsoft.PowerToys");
+        assert_eq!(app.recipe_with(false).winget, ["7zip.7zip", "Microsoft.PowerToys"]);
+        // the add row is last; Enter there opens the input, elsewhere it goes on
+        assert_eq!(app.sw_state.selected(), Some(n + 2));
+        let backend = ratatui::backend::TestBackend::new(140, 50);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let screen: String = terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        assert!(screen.contains("Add a winget package"), "{screen}");
+        app.sw_state.select(Some(n));
+        app.key(KeyCode::Char('d'), KeyModifiers::NONE);
+        assert_eq!(app.winget, ["Microsoft.PowerToys"]);
+        // d on a catalog row removes nothing
+        app.sw_state.select(Some(0));
+        app.key(KeyCode::Char('d'), KeyModifiers::NONE);
+        assert_eq!(app.winget.len(), 1);
+        app.key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.step == Step::Drivers);
+        // a refused package stops the build before it starts and leads back to the Software step
+        app.wg_info.insert("microsoft.powertoys".into(), ("x64".into(), "en-US".into(), Err("no machine-wide installer".into())));
+        app.step = Step::Review;
+        app.begin_build();
+        assert!(app.step == Step::Software);
+        assert!(app.message.as_deref().is_some_and(|m| m.contains("cannot be installed")), "{:?}", app.message);
+        assert!(app.build.is_none());
     }
 
     #[test]

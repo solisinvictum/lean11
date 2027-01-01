@@ -394,10 +394,13 @@ enum SoftwareCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Resolve programs in the winget catalog: version, installer, URL and SHA-256 (no download)
+    /// Resolve programs in the winget catalog: version, installer, URL, SHA-256 and dependencies (no download)
     Resolve {
-        /// Comma separated ids (default: all)
+        /// Comma separated ids (default: all, or none when --winget is given)
         ids: Option<String>,
+        /// Also resolve winget packages by their id, e.g. 7zip.7zip (repeatable or comma separated)
+        #[arg(long, value_delimiter = ',', value_name = "ID")]
+        winget: Vec<String>,
         #[arg(long, default_value = "x64")]
         arch: String,
         #[arg(long, default_value = "en-US")]
@@ -557,6 +560,11 @@ struct BuildArgs {
     /// Add programs, installed at the end of setup (comma separated ids, see `lean11 software list`)
     #[arg(long, value_delimiter = ',', value_name = "IDS")]
     software: Vec<String>,
+    /// Add winget packages by their id (e.g. 7zip.7zip; repeatable or comma separated), installed like --software
+    /// with their winget dependencies. Only machine-wide installers with a silent switch work; they run as SYSTEM at
+    /// the end of setup, so add only packages you trust
+    #[arg(long, value_delimiter = ',', value_name = "ID")]
+    winget: Vec<String>,
     /// Volume label (default: the source's)
     #[arg(long)]
     label: Option<String>,
@@ -1337,6 +1345,11 @@ fn build(a: BuildArgs) -> Result<()> {
             if lean11_core::software::program(id).is_none() { anyhow::bail!("unknown software {id} (see `lean11 software list`)"); }
             if !r.software.contains(id) { r.software.push(id.clone()); }
         }
+        for id in &a.winget {
+            let id = id.trim();
+            lean11_core::software::check_winget_id(id).context("--winget")?;
+            if !r.winget.iter().any(|w| w.eq_ignore_ascii_case(id)) { r.winget.push(id.to_string()); }
+        }
         // --privacy replaces the template's selection, --privacy-enable/-disable change it
         let mut privacy = match &a.privacy {
             Some(p) => lean11_core::privacy::preset(p)?,
@@ -2091,13 +2104,16 @@ fn software_cmd(cmd: SoftwareCmd) -> Result<()> {
                 }
             }
         }
-        SoftwareCmd::Resolve { ids, arch, lang } => {
+        SoftwareCmd::Resolve { ids, winget, arch, lang } => {
+            let winget: Vec<String> = winget.iter().map(|w| w.trim().to_string()).collect();
+            software::validate_winget(&winget)?;
             let list: Vec<&software::Program> = match ids {
                 Some(s) => s.split(',').map(|id| software::program(id.trim()).ok_or_else(|| anyhow::anyhow!("unknown software {id}"))).collect::<Result<_>>()?,
-                None => software::catalog().iter().collect(),
+                None if winget.is_empty() => software::catalog().iter().collect(),
+                None => Vec::new(),
             };
-            // the winget index only when a winget program is listed
-            let index = if list.iter().any(|p| p.kind == software::ProgramKind::Winget) {
+            // the winget index only when a winget package is listed
+            let index = if !winget.is_empty() || list.iter().any(|p| p.kind == software::ProgramKind::Winget) {
                 Some(lean11_msdl::winget::Index::load(&mut |m| eprintln!("{m}"))?)
             } else {
                 None
@@ -2121,10 +2137,29 @@ fn software_cmd(cmd: SoftwareCmd) -> Result<()> {
                 let ids: Vec<&str> = p.winget.iter().map(String::as_str).collect();
                 let Some(index) = &index else { continue };
                 match lean11_msdl::winget::resolve(index, &ids, &arch, &lang) {
-                    Ok(i) => println!("{:<12} {} {} [{} {}] {}\n             args: {}  sha256 {}", p.id, i.id, i.version, i.kind, i.architecture, i.url, i.args, i.sha256),
+                    Ok(i) => {
+                        println!("{:<12} {} {} [{} {}] {}\n             args: {}  sha256 {}", p.id, i.id, i.version, i.kind, i.architecture, i.url, i.args, i.sha256);
+                        failed += print_winget_dependencies(index, &i, &arch, &lang);
+                    }
                     Err(e) => {
                         failed += 1;
                         println!("{:<12} ERROR {e:#}", p.id)
+                    }
+                }
+            }
+            for w in &winget {
+                let Some(index) = &index else { continue };
+                if let Some(p) = software::catalog().iter().find(|p| p.winget.iter().any(|c| c.eq_ignore_ascii_case(w))) {
+                    println!("{w}: in the catalog as {} (--software {})", p.name, p.id);
+                }
+                match lean11_msdl::winget::resolve(index, &[w.as_str()], &arch, &lang) {
+                    Ok(i) => {
+                        println!("{} {} {} [{} {}] {}\n             args: {}  sha256 {}", i.id, i.name, i.version, i.kind, i.architecture, i.url, i.args, i.sha256);
+                        failed += print_winget_dependencies(index, &i, &arch, &lang);
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        println!("{w} ERROR {e:#}")
                     }
                 }
             }
@@ -2134,6 +2169,36 @@ fn software_cmd(cmd: SoftwareCmd) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Prints what a resolved winget installer needs (resolving each dependency and checking its minimum
+/// version, as a build does) and returns how many of them fail.
+fn print_winget_dependencies(index: &lean11_msdl::winget::Index, ins: &lean11_msdl::winget::Installer, arch: &str, lang: &str) -> usize {
+    let mut failed = 0;
+    for note in &ins.notes {
+        println!("             note: needs {note}");
+    }
+    for d in &ins.dependencies {
+        let min = d.min_version.as_deref().map(|m| format!(" >= {m}")).unwrap_or_default();
+        let checked = lean11_core::software::check_winget_id(&d.id).and_then(|_| lean11_msdl::winget::resolve(index, &[d.id.as_str()], arch, lang));
+        match checked {
+            Ok(r) if d.min_version.as_deref().is_some_and(|m| lean11_msdl::winget::version_cmp(&r.version, m) == std::cmp::Ordering::Less) => {
+                failed += 1;
+                println!("             needs {}{min}: ERROR the winget catalog has {} only", d.id, r.version);
+            }
+            Ok(r) => {
+                println!("             needs {}{min}: {} [{} {}], installed first", d.id, r.version, r.kind, r.architecture);
+                for second in &r.dependencies {
+                    println!("               warning: {} needs {} too, lean11 adds dependencies one level deep only", r.id, second.id);
+                }
+            }
+            Err(e) => {
+                failed += 1;
+                println!("             needs {}{min}: ERROR {e:#}", d.id);
+            }
+        }
+    }
+    failed
 }
 
 fn privacy_cmd(cmd: PrivacyCmd) -> Result<()> {

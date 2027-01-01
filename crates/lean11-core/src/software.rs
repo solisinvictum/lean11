@@ -14,12 +14,14 @@
 //! `Start-Process` / `msiexec` as one command line (CreateProcess, no shell); control characters are
 //! rejected. The install script limits the folder to SYSTEM and Administrators before anything runs.
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 const DATA: &str = include_str!("../data/software.toml");
 /// Scoop's official installer script.
@@ -98,6 +100,167 @@ pub fn validate(ids: &[String]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Longest winget package id taken (winget's schema allows 128).
+const MAX_WINGET_ID: usize = 128;
+
+/// Checks a winget package id given by the user or named as a dependency: `Publisher.Package` style,
+/// only letters, digits and `. _ + -` (no `{lang}` placeholder, no path or URL characters).
+pub fn check_winget_id(id: &str) -> Result<()> {
+    if id.is_empty() || id.len() > MAX_WINGET_ID {
+        bail!("winget id {id:?}: must be 1 to {MAX_WINGET_ID} characters");
+    }
+    if let Some(c) = id.chars().find(|c| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))) {
+        bail!("winget id {id:?} contains {c:?}; ids look like Publisher.Package (letters, digits, . _ + -)");
+    }
+    if !id.contains('.') || id.starts_with('.') || id.ends_with('.') || id.contains("..") {
+        bail!("winget id {id:?}: ids look like Publisher.Package");
+    }
+    Ok(())
+}
+
+/// Checks the user's winget ids: valid, none twice (ids are case-insensitive).
+pub fn validate_winget(ids: &[String]) -> Result<()> {
+    let mut seen = std::collections::BTreeSet::new();
+    for id in ids {
+        check_winget_id(id)?;
+        if !seen.insert(id.to_ascii_lowercase()) {
+            bail!("winget package {id:?} is given twice");
+        }
+    }
+    Ok(())
+}
+
+/// `Staged.id` of a package added by its winget id (own choice or dependency): safe in file names.
+fn winget_staged_id(winget_id: &str) -> String {
+    let lower = winget_id.to_ascii_lowercase();
+    let s: String = lower.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect();
+    if s == lower {
+        format!("winget-{s}")
+    } else {
+        // _ and + both became _: a hash of the id keeps A_B.C and A+B.C apart
+        let h = hex::encode(&Sha256::digest(lower.as_bytes())[..4]);
+        format!("winget-{s}-{h}")
+    }
+}
+
+/// One step of the software plan, in install order.
+#[derive(Debug)]
+enum Step {
+    /// A winget installer: a catalog program, a package given by its id or a dependency.
+    Winget { ins: Box<lean11_msdl::winget::Installer>, id: String, name: String, extra_args: String, needed_by: Option<String> },
+    Other(&'static Program),
+}
+
+/// Orders the selection: catalog programs, then the user's winget ids, each preceded by the winget
+/// packages it depends on (one level; deeper ones are reported, except for packages the user chose
+/// himself, whose dependencies are always added). A package appears once: the first program needing it
+/// gets it installed before itself, later ones find it there. `resolve` maps winget ids (first match
+/// wins) to an installer.
+fn plan(
+    ids: &[String],
+    winget_ids: &[String],
+    resolve: &mut dyn FnMut(&[&str]) -> Result<lean11_msdl::winget::Installer>,
+    log: &mut dyn FnMut(&str),
+) -> Result<Vec<Step>> {
+    let mut p = Planner { steps: Vec::new(), have: HashMap::new(), chosen: HashSet::new(), resolve, log };
+    let mut roots: Vec<(Option<&'static Program>, &str)> = Vec::new();
+    for id in ids {
+        let prog = program(id).ok_or_else(|| anyhow!("unknown software {id}"))?;
+        p.chosen.extend(prog.winget.iter().map(|w| w.to_ascii_lowercase()));
+        roots.push((Some(prog), id));
+    }
+    p.chosen.extend(winget_ids.iter().map(|w| w.to_ascii_lowercase()));
+    roots.extend(winget_ids.iter().map(|w| (None, w.as_str())));
+    for (prog, key) in roots {
+        let (ins, id, name, extra_args) = match prog {
+            Some(prog) if prog.kind != ProgramKind::Winget => {
+                p.steps.push(Step::Other(prog));
+                continue;
+            }
+            Some(prog) => {
+                let ids: Vec<&str> = prog.winget.iter().map(String::as_str).collect();
+                let ins = (p.resolve)(&ids).with_context(|| format!("cannot resolve {}", prog.name))?;
+                (ins, prog.id.clone(), prog.name.clone(), prog.extra_args.clone())
+            }
+            None => {
+                let ins = (p.resolve)(&[key]).with_context(|| format!("cannot resolve winget package {key}"))?;
+                let name = ins.name.clone();
+                (ins, winget_staged_id(key), name, String::new())
+            }
+        };
+        if p.have.contains_key(&ins.id.to_ascii_lowercase()) {
+            (p.log)(&format!("{} ({}): already added, skipped", name, ins.id));
+            continue;
+        }
+        // planned before its dependencies: a package naming itself or a cycle does not add it twice
+        p.have.insert(ins.id.to_ascii_lowercase(), ins.version.clone());
+        if prog.is_none() {
+            p.have.insert(key.to_ascii_lowercase(), ins.version.clone());
+        }
+        p.dependencies(&ins, &name, 0)?;
+        p.steps.push(Step::Winget { ins: Box::new(ins), id, name, extra_args, needed_by: None });
+    }
+    Ok(p.steps)
+}
+
+/// State of [`plan`].
+struct Planner<'a> {
+    steps: Vec<Step>,
+    /// lowercase winget id -> version of what is planned
+    have: HashMap<String, String>,
+    /// lowercase winget ids the user chose (own ids and the catalog's)
+    chosen: HashSet<String>,
+    resolve: &'a mut dyn FnMut(&[&str]) -> Result<lean11_msdl::winget::Installer>,
+    log: &'a mut dyn FnMut(&str),
+}
+
+/// How deep dependencies of chosen packages are followed (they are planned before their dependencies,
+/// so cycles end anyway; this bounds a long chain).
+const MAX_DEPENDENCY_DEPTH: usize = 8;
+
+impl Planner<'_> {
+    /// Plans the dependencies of `ins` (planned as `name`) before it and checks their minimum versions.
+    fn dependencies(&mut self, ins: &lean11_msdl::winget::Installer, name: &str, depth: usize) -> Result<()> {
+        use lean11_msdl::winget::version_cmp;
+        for note in &ins.notes {
+            (self.log)(&format!("warning: {name} names {note}"));
+        }
+        for dep in &ins.dependencies {
+            check_winget_id(&dep.id).with_context(|| format!("dependency of {name}"))?;
+            let key = dep.id.to_ascii_lowercase();
+            let version = match self.have.get(&key) {
+                Some(v) => v.clone(),
+                None => {
+                    let d = (self.resolve)(&[dep.id.as_str()]).with_context(|| format!("cannot resolve {}, which {name} needs", dep.id))?;
+                    let v = d.version.clone();
+                    self.have.insert(key.clone(), v.clone());
+                    self.have.insert(d.id.to_ascii_lowercase(), v.clone());
+                    // the first level always; deeper only for packages the user chose (he gets what he asked for)
+                    let follow = depth < MAX_DEPENDENCY_DEPTH && (self.chosen.contains(&key) || self.chosen.contains(&d.id.to_ascii_lowercase()));
+                    if follow {
+                        self.dependencies(&d, &d.name, depth + 1)?;
+                    } else {
+                        for second in &d.dependencies {
+                            if !self.have.contains_key(&second.id.to_ascii_lowercase()) {
+                                (self.log)(&format!("warning: {} (needed by {name}) needs {} too; lean11 adds dependencies one level deep only", d.id, second.id));
+                            }
+                        }
+                    }
+                    let (id, dname) = (winget_staged_id(&d.id), d.name.clone());
+                    self.steps.push(Step::Winget { id, name: dname, extra_args: String::new(), needed_by: Some(name.to_string()), ins: Box::new(d) });
+                    v
+                }
+            };
+            if let Some(min) = &dep.min_version
+                && version_cmp(&version, min) == std::cmp::Ordering::Less
+            {
+                bail!("{name} needs {} {min} or newer, the winget catalog has {version}", dep.id);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// One staged installer as recorded in `software.json` and the build report.
@@ -317,9 +480,19 @@ pub const SETUPCOMPLETE_LINE: &str = "powershell.exe -NoProfile -ExecutionPolicy
 /// Resolves, downloads and stages the selection into the image's `Windows\Setup\Files\Software`
 /// (`files`), writes the list and the scripts. Returns what was staged.
 /// `local` are installers already on disk (virtio guest programs), checked against their sha256
-/// and installed first.
-pub fn stage(ids: &[String], local: &[(Staged, PathBuf)], arch: &str, lang: &str, files: &Path, log: &mut dyn FnMut(&str)) -> Result<Vec<Staged>> {
+/// and installed first. `winget_ids` are packages the user names by winget id, after the catalog's
+/// programs; winget dependencies go right before the first program needing them (see `plan`).
+pub fn stage(
+    ids: &[String],
+    winget_ids: &[String],
+    local: &[(Staged, PathBuf)],
+    arch: &str,
+    lang: &str,
+    files: &Path,
+    log: &mut dyn FnMut(&str),
+) -> Result<Vec<Staged>> {
     validate(ids)?;
+    validate_winget(winget_ids)?;
     fs::create_dir_all(files)?;
     let mut staged = Vec::new();
     for (st, path) in local {
@@ -333,22 +506,24 @@ pub fn stage(ids: &[String], local: &[(Staged, PathBuf)], arch: &str, lang: &str
         log(&format!("{} {} ({})", st.name, st.version, st.file));
         staged.push(st.clone());
     }
-    let needs_index = ids.iter().any(|id| program(id).is_some_and(|p| p.kind == ProgramKind::Winget));
+    let needs_index = !winget_ids.is_empty() || ids.iter().any(|id| program(id).is_some_and(|p| p.kind == ProgramKind::Winget));
     let index = if needs_index { Some(lean11_msdl::winget::Index::load(log)?) } else { None };
-    for id in ids {
-        let p = program(id).ok_or_else(|| anyhow!("unknown software {id}"))?;
-        match p.kind {
-            ProgramKind::Winget => {
-                let ids: Vec<&str> = p.winget.iter().map(String::as_str).collect();
-                let ins = lean11_msdl::winget::resolve(index.as_ref().unwrap(), &ids, arch, lang)
-                    .with_context(|| format!("cannot resolve {}", p.name))?;
+    let steps = {
+        let mut resolve = |w: &[&str]| lean11_msdl::winget::resolve(index.as_ref().expect("winget index loaded"), w, arch, lang);
+        plan(ids, winget_ids, &mut resolve, log)?
+    };
+    for step in steps {
+        let p = match step {
+            Step::Winget { ins, id, name, extra_args, needed_by } => {
+                let ins = *ins;
                 let path = lean11_msdl::winget::download(&ins, log)?;
                 fs::copy(&path, lean11_wim::resolve_or_new(files, &ins.file_name)?).with_context(|| format!("cannot stage {}", ins.file_name))?;
-                let args = if p.extra_args.is_empty() { ins.args.clone() } else { format!("{} {}", ins.args, p.extra_args) };
-                log(&format!("{} {} ({}, {} installer, {})", p.name, ins.version, ins.id, ins.kind, ins.architecture));
+                let args = if extra_args.is_empty() { ins.args.clone() } else { format!("{} {extra_args}", ins.args) };
+                let why = needed_by.map(|n| format!(", needed by {n}")).unwrap_or_default();
+                log(&format!("{name} {} ({}, {} installer, {}{why})", ins.version, ins.id, ins.kind, ins.architecture));
                 staged.push(Staged {
-                    id: p.id.clone(),
-                    name: p.name.clone(),
+                    id,
+                    name,
                     version: ins.version,
                     winget_id: ins.id,
                     url: ins.url,
@@ -357,7 +532,12 @@ pub fn stage(ids: &[String], local: &[(Staged, PathBuf)], arch: &str, lang: &str
                     args,
                     file: ins.file_name,
                 });
+                continue;
             }
+            Step::Other(p) => p,
+        };
+        match p.kind {
+            ProgramKind::Winget => unreachable!("winget programs are planned as Step::Winget"),
             ProgramKind::Github => {
                 let ins = lean11_msdl::github::resolve(&p.github, &p.asset, &p.name, &p.args)
                     .with_context(|| format!("cannot resolve {}", p.name))?;
@@ -509,7 +689,8 @@ foreach ($s in $list) {
         if ($w -eq 'timeout') { Log "$($s.name): timed out after 30 min, its processes were stopped"; continue }
         $p.WaitForExit()
         $note = if ($w -and $w -ne 'done') { ", still running: $w" } else { '' }
-        if ($p.ExitCode -in 0, 1641, 3010) { Log "$($s.name): done (exit $($p.ExitCode)$note)" }
+        # 1638: a newer version is installed already (VC++ redistributables say so)
+        if ($p.ExitCode -in 0, 1638, 1641, 3010) { Log "$($s.name): done (exit $($p.ExitCode)$note)" }
         else { Log "$($s.name): failed with exit code $($p.ExitCode)$note" }
     } catch {
         Log "$($s.name): $_"
@@ -558,6 +739,104 @@ mod tests {
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), c.len(), "duplicate software ids");
+    }
+
+    fn fake(id: &str, version: &str, deps: &[(&str, Option<&str>)]) -> lean11_msdl::winget::Installer {
+        lean11_msdl::winget::Installer {
+            id: id.into(),
+            name: format!("{id} name"),
+            publisher: String::new(),
+            license: String::new(),
+            version: version.into(),
+            architecture: "x64".into(),
+            kind: "msi".into(),
+            url: String::new(),
+            sha256: String::new(),
+            args: String::new(),
+            file_name: format!("{id}.msi"),
+            dependencies: deps.iter().map(|(i, m)| lean11_msdl::winget::Dependency { id: i.to_string(), min_version: m.map(str::to_string) }).collect(),
+            notes: Vec::new(),
+        }
+    }
+
+    /// A tiny catalog: Deskflow and B need the VC++ runtime (B an older minimum), VC needs X (second level).
+    fn fake_resolve(ids: &[&str]) -> Result<lean11_msdl::winget::Installer> {
+        let vc = "Microsoft.VCRedist.2015+.x64";
+        Ok(match ids[0].to_ascii_lowercase().as_str() {
+            "deskflow.deskflow" => fake("Deskflow.Deskflow", "1.27.0", &[(vc, Some("14.44.35208.0"))]),
+            "b.b" => fake("B.B", "1.0", &[(vc, Some("14.0"))]),
+            "too.new" => fake("Too.New", "1.0", &[(vc, Some("99.0"))]),
+            "microsoft.vcredist.2015+.x64" => fake(vc, "14.52.37029.0", &[("X.Y", None)]),
+            "7zip.7zip" => fake("7zip.7zip", "25.01", &[]),
+            "x.y" => fake("X.Y", "1", &[]),
+            "self.self" => fake("Self.Self", "1", &[("Self.Self", None)]),
+            "cy.a" => fake("Cy.A", "1", &[("Cy.B", None)]),
+            "cy.b" => fake("Cy.B", "1", &[("Cy.A", None)]),
+            other => bail!("the winget catalog has none of {other}"),
+        })
+    }
+
+    fn order(steps: &[Step]) -> Vec<String> {
+        steps
+            .iter()
+            .map(|s| match s {
+                Step::Winget { ins, .. } => ins.id.clone(),
+                Step::Other(p) => p.id.clone(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn dependencies_once_and_first() {
+        let mut logs = Vec::new();
+        let w = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let steps = plan(&[], &w(&["7zip.7zip", "Deskflow.Deskflow", "B.B", "deskflow.deskflow"]), &mut fake_resolve, &mut |m| logs.push(m.to_string())).unwrap();
+        assert_eq!(order(&steps), ["7zip.7zip", "Microsoft.VCRedist.2015+.x64", "Deskflow.Deskflow", "B.B"]);
+        let Step::Winget { id, needed_by, .. } = &steps[1] else { panic!() };
+        assert!(id.starts_with("winget-microsoft.vcredist.2015_.x64-"), "{id}");
+        assert_ne!(winget_staged_id("A+B.C"), winget_staged_id("A_B.C"));
+        assert_eq!(winget_staged_id("7zip.7zip"), "winget-7zip.7zip");
+        assert_eq!(needed_by.as_deref(), Some("Deskflow.Deskflow name"));
+        assert!(logs.iter().any(|l| l.contains("needs X.Y too")), "{logs:?}");
+        // an explicitly chosen dependency is not added twice
+        // whatever the order: a chosen package added as a dependency first still gets its own dependencies
+        let steps = plan(&[], &w(&["Deskflow.Deskflow", "Microsoft.VCRedist.2015+.x64"]), &mut fake_resolve, &mut |_| {}).unwrap();
+        assert_eq!(order(&steps), ["X.Y", "Microsoft.VCRedist.2015+.x64", "Deskflow.Deskflow"]);
+        // a package naming itself or a cycle: each package once
+        let steps = plan(&[], &w(&["Self.Self"]), &mut fake_resolve, &mut |_| {}).unwrap();
+        assert_eq!(order(&steps), ["Self.Self"]);
+        let steps = plan(&[], &w(&["Cy.A", "Cy.B"]), &mut fake_resolve, &mut |_| {}).unwrap();
+        assert_eq!(order(&steps), ["Cy.B", "Cy.A"]);
+        let steps = plan(&[], &w(&["Microsoft.VCRedist.2015+.x64", "Deskflow.Deskflow"]), &mut fake_resolve, &mut |_| {}).unwrap();
+        // chosen itself, its own dependencies come along (one level from every chosen package)
+        assert_eq!(order(&steps), ["X.Y", "Microsoft.VCRedist.2015+.x64", "Deskflow.Deskflow"]);
+    }
+
+    #[test]
+    fn minimum_version_and_unknown_ids_fail() {
+        let e = plan(&[], &["Too.New".into()], &mut fake_resolve, &mut |_| {}).unwrap_err();
+        assert!(format!("{e:#}").contains("99.0 or newer"), "{e:#}");
+        assert!(plan(&[], &["No.Such".into()], &mut fake_resolve, &mut |_| {}).is_err());
+    }
+
+    #[test]
+    fn catalog_programs_come_first_and_keep_their_ids() {
+        let steps = plan(&["scoop".into(), "notepadplusplus".into()], &["7zip.7zip".into()], &mut |ids| Ok(fake(ids[0], "1", &[])), &mut |_| {}).unwrap();
+        assert_eq!(order(&steps), ["scoop", "Notepad++.Notepad++", "7zip.7zip"]);
+        let Step::Winget { id, .. } = &steps[1] else { panic!() };
+        assert_eq!(id, "notepadplusplus");
+    }
+
+    #[test]
+    fn winget_ids_are_checked() {
+        for ok in ["Deskflow.Deskflow", "Microsoft.VCRedist.2015+.x64", "7zip.7zip", "Notepad++.Notepad++", "A_B.C-D"] {
+            check_winget_id(ok).unwrap();
+        }
+        for bad in ["", "NoDot", ".A", "A.", "A..B", "A/B.C", "A.B\\C", "A.{lang}", "A.B C", "A.B\n", "..", "A.".repeat(70).as_str()] {
+            assert!(check_winget_id(bad).is_err(), "{bad:?}");
+        }
+        assert!(validate_winget(&["A.B".into(), "a.b".into()]).is_err());
+        validate_winget(&["A.B".into(), "C.D".into()]).unwrap();
     }
 
     #[test]

@@ -303,8 +303,8 @@ The ratings live in `crates/lean11-core/data/knowledge.toml`; format: [docs/KNOW
 ### Additional software
 
 Programs can be added to the image and are installed silently and machine-wide at the end of setup: Google Chrome,
-Firefox, LibreWolf, Opera, Brave, Vivaldi, Thunderbird, Betterbird, VLC, IrfanView, GIMP, UniGetUI, Chocolatey,
-Scoop and Vibepollo. The build takes the latest version from the winget catalog (the same source Windows' `winget`
+Firefox, LibreWolf, Opera, Brave, Vivaldi, Thunderbird, Betterbird, VLC, IrfanView, GIMP, Deskflow, UniGetUI,
+Chocolatey, Scoop and Vibepollo. The build takes the latest version from the winget catalog (the same source Windows' `winget`
 uses), downloads the installer from the vendor and checks its SHA-256; setup checks it again before running it.
 Vibepollo is not in winget: it comes from its latest stable GitHub release, checked against the SHA-256 GitHub
 records for the file. Firefox,
@@ -318,7 +318,24 @@ lean11 software resolve --lang de-DE         # versions, installers and URLs the
 lean11 build Win11.iso --mode custom --software firefox,vlc,gimp --out apps.iso
 ```
 
-In the TUI the Software step comes after Custom. Additional software builds as Custom.
+Any other package of the winget catalog can be added by its id with `--winget` (repeatable or comma-separated;
+find ids with `winget search`, winget.run or winstall.app):
+
+```sh
+lean11 software resolve --winget 7zip.7zip --winget Microsoft.PowerToys   # check them first
+lean11 build Win11.iso --mode custom --software vlc --winget 7zip.7zip,Microsoft.PowerToys --out apps.iso
+```
+
+- Only packages with a machine-wide installer and a silent switch work (MSI, Inno, NSIS, WiX, Burn, or an EXE whose
+  manifest gives the switches). Per-user-only installers, MSIX, ZIP and portable packages are refused with the reason.
+- Dependencies the manifest names (the Visual C++ runtime, for example) are resolved too, checked against the
+  minimum version, and installed once before the packages that need them.
+- The packages run as SYSTEM at the end of setup and nobody reviews them for you: add only packages you trust.
+  The installer is still bound by the SHA-256 of the winget manifest.
+
+In the TUI the Software step comes after Custom; its last row adds a winget package by its id (`a`, `d` removes
+one), and the step shows the version and installer it resolved or why a package does not work. Additional software
+builds as Custom.
 
 ### Drivers
 

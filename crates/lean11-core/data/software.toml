@@ -164,6 +164,13 @@ winget = ["Notepad++.Notepad++"]
 description = "Text and source code editor with syntax highlighting, tabs, macros and plugins. Open source."
 
 [[program]]
+id = "deskflow"
+name = "Deskflow"
+category = "Utilities"
+winget = ["Deskflow.Deskflow"]
+description = "Share one mouse and keyboard between several computers over the network (Synergy/Barrier successor). Open source."
+
+[[program]]
 id = "windirstat"
 name = "WinDirStat"
 category = "Utilities"

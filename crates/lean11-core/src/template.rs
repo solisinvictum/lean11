@@ -31,6 +31,9 @@ pub struct Template {
     /// Additional programs (ids of `data/software.toml`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub software: Vec<String>,
+    /// Packages from the winget catalog by id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub winget: Vec<String>,
     /// Custom actions; on another image they are matched by name without version (see
     /// `inventory::adapt`).
     #[serde(default)]
@@ -101,6 +104,7 @@ impl Template {
             options: r.options.clone(),
             privacy: r.privacy.clone(),
             software: r.software.clone(),
+            winget: r.winget.clone(),
             actions: r.actions.clone(),
             compression: r.compression,
             compress_level: r.compress_level,
@@ -134,7 +138,7 @@ impl Template {
 
     /// Whether the template brings drivers or programs that run as kernel or SYSTEM code.
     pub fn has_driver_inputs(&self) -> bool {
-        !self.drivers.is_empty() || self.virtio.is_some() || !self.installers.is_empty()
+        !self.drivers.is_empty() || self.virtio.is_some() || !self.installers.is_empty() || !self.winget.is_empty()
     }
 
     /// Puts the template's choice into a recipe (source, edition, output and working options stay).
@@ -180,6 +184,14 @@ impl Template {
             })
             .cloned()
             .collect();
+        r.winget = Vec::new();
+        for id in &self.winget {
+            if crate::software::check_winget_id(id).is_err() {
+                notes.push(format!("invalid winget id {id:?} left out"));
+            } else if !r.winget.iter().any(|w| w.eq_ignore_ascii_case(id)) {
+                r.winget.push(id.clone());
+            }
+        }
         r.actions = self.actions.clone();
         r.adapt_actions = !self.actions.is_empty();
         r.compression = self.compression;
@@ -390,5 +402,23 @@ mod tests {
         let notes = t.apply(&mut r);
         assert_eq!(notes.len(), 2, "{notes:?}");
         assert!(!r.options.iter().any(|o| o == "no-such-option"));
+    }
+
+    #[test]
+    fn winget_ids_travel_and_are_checked() {
+        let mut r = recipe_for(Mode::Custom, PathBuf::from("x.iso"), PathBuf::from("y.iso"));
+        // without own packages the field is left out, so older lean11 versions load the template
+        assert!(!serde_json::to_string(&Template::from_recipe(&r)).unwrap().contains("winget"));
+        r.winget = vec!["Deskflow.Deskflow".into(), "7zip.7zip".into()];
+        let t = Template::from_recipe(&r);
+        assert_eq!(t.mode, Mode::Custom);
+        let mut back: Template = serde_json::from_str(&serde_json::to_string(&t).unwrap()).unwrap();
+        back.winget.push("bad/id".into());
+        back.winget.push("deskflow.deskflow".into());
+        let mut n = recipe_for(Mode::Lean, PathBuf::from("x.iso"), PathBuf::from("y.iso"));
+        let notes = back.apply(&mut n);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(n.winget, r.winget);
+        assert_eq!(n.mode, Mode::Custom);
     }
 }

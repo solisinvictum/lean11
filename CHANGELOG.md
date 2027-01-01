@@ -3,11 +3,16 @@
 Release notes of every version, newest first. The release workflow publishes the section of a tag as its
 GitHub release text (a tag without a section fails the release).
 
-## Unreleased
+## v0.9.0
 
 ### Easier first start
 - Started without a command in a terminal, lean11 now opens the wizard instead of printing its help. A double-click in a file manager, Explorer or Finder used to leave a window that showed the help and then did nothing (reported on the It's FOSS community forum). In scripts and pipes `lean11` without a command still prints the help.
 - The README and the project page have a step-by-step "First run" guide for Linux, macOS and Windows.
+
+### Any winget package
+- `--winget <id>` adds any package of the winget catalog by its id, besides the built-in list; `lean11 software resolve --winget <id>` shows the version and installer the build would take, or why a package does not work (no machine-wide or silent installer). In the TUI the Software step has a row to add them. They run as SYSTEM at the end of setup, so add only packages you trust (#31 by @GameSoul7Eugene).
+- Dependencies a package names in its winget manifest, such as the Visual C++ runtime, are installed once before it, at the minimum version it asks for. LibreOffice now gets its runtime this way.
+- Deskflow (keyboard and mouse sharing) is in the built-in list.
 
 ### Checked images
 - The Windows image is checked against the chosen edition after the export and again after the final compression, before it is placed on the media: build, architecture, edition ID, installation and product type, version, default language and the update revision must match, or the build stops with the expected and the actual values (#24 by @grassified).

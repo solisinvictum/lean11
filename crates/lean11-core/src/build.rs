@@ -77,6 +77,9 @@ pub struct Recipe {
     /// Additional programs (ids of `data/software.toml`), installed at the end of setup.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub software: Vec<String>,
+    /// Packages from the winget catalog by id (`Publisher.Package`), installed like the catalog's programs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub winget: Vec<String>,
     /// The user accepted choices rated `breaks` (setup or Windows fails with them).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub breaking_acknowledged: bool,
@@ -145,7 +148,7 @@ impl Recipe {
     /// Whether the build stages installers for the end of setup (catalog programs, virtio guest
     /// programs, the user's installers).
     pub fn stages_software(&self) -> bool {
-        !self.software.is_empty() || !self.virtio_tools().is_empty() || !self.installers.is_empty()
+        !self.software.is_empty() || !self.winget.is_empty() || !self.virtio_tools().is_empty() || !self.installers.is_empty()
     }
 
     /// The virtio guest programs of this recipe.
@@ -234,6 +237,7 @@ impl Recipe {
             || self.ssh_authorized_key.is_some()
             || !self.privacy.is_empty()
             || !self.software.is_empty()
+            || !self.winget.is_empty()
         {
             self.core = self.is_core();
             self.mode = Mode::Custom;
@@ -261,11 +265,12 @@ impl Recipe {
             if !self.privacy.is_empty() {
                 bail!("Privacy settings are part of Custom.");
             }
-            if !self.software.is_empty() {
+            if !self.software.is_empty() || !self.winget.is_empty() {
                 bail!("Additional software is part of Custom.");
             }
         }
         crate::software::validate(&self.software)?;
+        crate::software::validate_winget(&self.winget)?;
         let breaking = crate::knowledge::breaking_choices(self, None);
         if !breaking.is_empty() && !self.breaking_acknowledged {
             bail!("These choices break setup or Windows (red): {}. Accept with --accept-breaking.", breaking.join(", "));
@@ -2129,17 +2134,17 @@ impl<'a> Builder<'a> {
             // the user's installers after the guest programs, before the catalog's programs
             .chain(self.job.installers.iter().map(|p| (p.staged.clone(), p.path.clone())))
             .collect::<Vec<_>>();
-        if ids.is_empty() && local.is_empty() {
+        if ids.is_empty() && local.is_empty() && self.job.recipe.winget.is_empty() {
             return Ok(());
         }
         let lang = self.job.image.as_ref().map(|i| i.default_language.clone()).filter(|l| !l.is_empty()).unwrap_or_else(|| "en-US".into());
-        let names: Vec<String> = local.iter().map(|(s, _)| s.id.clone()).chain(ids.iter().cloned()).collect();
+        let names: Vec<String> = local.iter().map(|(s, _)| s.id.clone()).chain(ids.iter().cloned()).chain(self.job.recipe.winget.iter().cloned()).collect();
         self.log(&format!("Adding software ({}), language {lang}", names.join(", ")));
         lean11_wim::resolve_ci(root, "Windows").ok_or_else(|| anyhow!("image has no Windows directory"))?;
         // one lookup: parts missing in the image (Setup\Files without SSH) are created below
         let dir = lean11_wim::resolve_or_new(root, "Windows/Setup/Files/Software")?;
         fs::create_dir_all(&dir)?;
-        let staged = crate::software::stage(&ids, &local, arch, &lang, &dir, &mut |m| self.log(&format!("   {m}")))?;
+        let staged = crate::software::stage(&ids, &self.job.recipe.winget.clone(), &local, arch, &lang, &dir, &mut |m| self.log(&format!("   {m}")))?;
         add_setupcomplete(root, crate::software::SETUPCOMPLETE_LINE)?;
         for st in &staged {
             self.op(
@@ -3114,6 +3119,7 @@ pub fn recipe_for(mode: Mode, source: PathBuf, output: PathBuf) -> Recipe {
         privacy: Vec::new(),
         adapt_actions: false,
         software: Vec::new(),
+        winget: Vec::new(),
         breaking_acknowledged: false,
         no_iso: false,
         setup_answers: unattend::SetupAnswers::default(),

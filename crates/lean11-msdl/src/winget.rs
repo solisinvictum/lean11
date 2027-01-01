@@ -193,6 +193,39 @@ struct ManifestInstaller {
     installer_url: String,
     installer_sha256: String,
     installer_switches: Option<Switches>,
+    /// Replaces the manifest's dependencies for this installer when present.
+    dependencies: Option<Dependencies>,
+    /// The entry must not be used on these OS architectures (the VC++ x64 redistributable lists x64 and
+    /// arm64 on its x86 entry).
+    #[serde(rename = "UnsupportedOSArchitectures", default)]
+    unsupported_os_architectures: Vec<String>,
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Dependencies {
+    #[serde(default)]
+    windows_features: Vec<String>,
+    #[serde(default)]
+    windows_libraries: Vec<String>,
+    #[serde(default)]
+    package_dependencies: Vec<PackageDependency>,
+    #[serde(default)]
+    external_dependencies: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct PackageDependency {
+    package_identifier: String,
+    minimum_version: Option<String>,
+}
+
+/// A winget package an installer needs installed before it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Dependency {
+    pub id: String,
+    pub min_version: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -207,6 +240,7 @@ struct Manifest {
     scope: Option<String>,
     installer_locale: Option<String>,
     installer_switches: Option<Switches>,
+    dependencies: Option<Dependencies>,
     #[serde(default)]
     installers: Vec<ManifestInstaller>,
 }
@@ -228,6 +262,39 @@ pub struct Installer {
     pub args: String,
     /// File name in the image.
     pub file_name: String,
+    /// winget packages to install first (the installer's own list, else the manifest's).
+    pub dependencies: Vec<Dependency>,
+    /// Requirements lean11 does not resolve (Windows features, libraries, external programs).
+    pub notes: Vec<String>,
+}
+
+/// Compares two version strings the way winget does: dot-separated parts, each a number (any length,
+/// missing counts as 0) followed by an optional suffix; at the same number a part without a suffix is
+/// newer than one with (1.0.0 > 1.0.0-beta), two suffixes compare case-insensitively. A missing part
+/// counts as 0: 14.44.35208.0 < 14.52.37029.0, 1.10 > 1.9, 1.2 == 1.2.0.0.
+pub fn version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    fn part(p: &str) -> (&str, String) {
+        let n = p.bytes().take_while(u8::is_ascii_digit).count();
+        let digits = p[..n].trim_start_matches('0');
+        (digits, p[n..].to_ascii_lowercase())
+    }
+    let pa: Vec<&str> = a.trim().split('.').collect();
+    let pb: Vec<&str> = b.trim().split('.').collect();
+    for i in 0..pa.len().max(pb.len()) {
+        let ((nx, sx), (ny, sy)) = (part(pa.get(i).copied().unwrap_or("0")), part(pb.get(i).copied().unwrap_or("0")));
+        // numbers without leading zeros: the longer one is bigger, else digit by digit
+        let o = nx.len().cmp(&ny.len()).then_with(|| nx.cmp(ny)).then_with(|| match (sx.is_empty(), sy.is_empty()) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            (false, false) => sx.cmp(&sy),
+        });
+        if o != Ordering::Equal {
+            return o;
+        }
+    }
+    Ordering::Equal
 }
 
 /// Default silent arguments per installer type (winget's own defaults).
@@ -305,6 +372,11 @@ pub fn resolve(index: &Index, ids: &[&str], arch: &str, lang: &str) -> Result<In
     }
     let pkg = pkg.ok_or_else(|| anyhow!("the winget catalog has none of {}", tried.join(", ")))?;
     let m = manifest(&pkg)?;
+    pick(&m, &pkg.name, arch, lang)
+}
+
+/// Picks the best machine-wide installer for `arch` from a manifest.
+fn pick(m: &Manifest, fallback_name: &str, arch: &str, lang: &str) -> Result<Installer> {
     let arch = match arch.to_ascii_lowercase().as_str() {
         "amd64" | "x86_64" | "x64" => "x64",
         "arm64" | "aarch64" => "arm64",
@@ -328,6 +400,9 @@ pub fn resolve(index: &Index, ids: &[&str], arch: &str, lang: &str) -> Result<In
             continue;
         }
         let Some(ar) = arch_rank(i.architecture.as_deref().unwrap_or("neutral")) else { continue };
+        if i.unsupported_os_architectures.iter().any(|a| a.eq_ignore_ascii_case(arch)) {
+            continue;
+        }
         let scope = i.scope.clone().or(m.scope.clone());
         // per-user installers run in SYSTEM's profile from SetupComplete: useless
         let sr = match scope.as_deref() {
@@ -348,19 +423,25 @@ pub fn resolve(index: &Index, ids: &[&str], arch: &str, lang: &str) -> Result<In
             best = Some((key, i.clone(), kind));
         }
     }
-    let (_, ins, kind) = best.ok_or_else(|| anyhow!("{} {} has no machine-wide {arch} installer winget can run silently", pkg.id, m.package_version))?;
+    let id = &m.package_identifier;
+    let (_, ins, kind) = best.ok_or_else(|| anyhow!("{id} {} has no machine-wide {arch} installer winget can run silently", m.package_version))?;
     let sw = ins.installer_switches.clone().unwrap_or_default();
     let top = m.installer_switches.clone().unwrap_or_default();
     let silent = sw.silent.or(top.silent).or_else(|| default_silent(&kind).map(str::to_string)).ok_or_else(|| {
-        anyhow!("{} {}: the {kind} installer has no known silent switch", pkg.id, m.package_version)
+        anyhow!("{id} {}: the {kind} installer has no known silent switch", m.package_version)
     })?;
     let args = [Some(silent), sw.custom.or(top.custom)].into_iter().flatten().collect::<Vec<_>>().join(" ");
     let kind = if kind == "wix" { "msi".to_string() } else { kind };
     let ext = if kind == "msi" { "msi" } else { "exe" };
     let safe: String = m.package_identifier.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect();
+    let deps = ins.dependencies.clone().or(m.dependencies.clone()).unwrap_or_default();
+    let mut notes = Vec::new();
+    for (what, list) in [("Windows feature", &deps.windows_features), ("Windows library", &deps.windows_libraries), ("external dependency", &deps.external_dependencies)] {
+        notes.extend(list.iter().map(|x| format!("{what} {x} (not added by lean11)")));
+    }
     Ok(Installer {
         id: m.package_identifier.clone(),
-        name: m.package_name.clone().unwrap_or(pkg.name.clone()),
+        name: m.package_name.clone().unwrap_or_else(|| fallback_name.to_string()),
         publisher: m.publisher.clone().unwrap_or_default(),
         license: m.license.clone().unwrap_or_default(),
         version: m.package_version.clone(),
@@ -370,6 +451,12 @@ pub fn resolve(index: &Index, ids: &[&str], arch: &str, lang: &str) -> Result<In
         sha256: ins.installer_sha256.to_ascii_lowercase(),
         args,
         file_name: format!("{safe}-{}.{ext}", m.package_version.replace(|c: char| !c.is_ascii_alphanumeric() && c != '.', "_")),
+        dependencies: deps
+            .package_dependencies
+            .iter()
+            .map(|d| Dependency { id: d.package_identifier.clone(), min_version: d.minimum_version.clone() })
+            .collect(),
+        notes,
     })
 }
 
@@ -445,5 +532,112 @@ mod tests {
         assert!(locale_rank(Some("de"), "de-DE") < locale_rank(Some("en-US"), "de-DE"));
         assert!(locale_rank(Some("de-DE"), "de-DE") < locale_rank(Some("de"), "de-DE"));
         assert!(locale_rank(None, "de-DE") < locale_rank(Some("fr"), "de-DE"));
+    }
+
+    #[test]
+    fn versions_compare_numerically() {
+        use std::cmp::Ordering::*;
+        assert_eq!(version_cmp("14.44.35208.0", "14.52.37029.0"), Less);
+        assert_eq!(version_cmp("1.10", "1.9"), Greater);
+        assert_eq!(version_cmp("1.2", "1.2.0.0"), Equal);
+        assert_eq!(version_cmp("2.0", "10.0"), Less);
+        assert_eq!(version_cmp("1.0.0-beta", "1.0.0"), Less);
+        assert_eq!(version_cmp("1.0.0-beta", "1.0.0-RC"), Less);
+        assert_eq!(version_cmp("99999999999999999999", "100000000000000000000"), Less);
+        assert_eq!(version_cmp("1.007", "1.7"), Equal);
+        // a total order: no cycles between numbers and suffixed parts
+        let v = ["1.0.2", "1.0.10", "1.0.1a", "1.0.1", "1.0"];
+        for a in v {
+            for b in v {
+                for c in v {
+                    if version_cmp(a, b) == Less && version_cmp(b, c) == Less {
+                        assert_eq!(version_cmp(a, c), Less, "{a} < {b} < {c}");
+                    }
+                }
+            }
+        }
+        assert_eq!(version_cmp("1.0.1a", "1.0.2"), Less);
+    }
+
+    // shaped like Deskflow.Deskflow 1.27.0: installer-level dependencies per architecture
+    const DESKFLOW: &str = r#"
+PackageIdentifier: Deskflow.Deskflow
+PackageVersion: 1.27.0
+PackageName: Deskflow
+InstallerType: wix
+Scope: machine
+Dependencies:
+  WindowsFeatures: [Should-Be-Replaced]
+Installers:
+- Architecture: x64
+  InstallerUrl: https://example.invalid/deskflow-x64.msi
+  InstallerSha256: AAAA
+  Dependencies:
+    PackageDependencies:
+    - PackageIdentifier: Microsoft.VCRedist.2015+.x64
+      MinimumVersion: 14.44.35208.0
+- Architecture: arm64
+  InstallerUrl: https://example.invalid/deskflow-arm64.msi
+  InstallerSha256: BBBB
+  Dependencies:
+    PackageDependencies:
+    - PackageIdentifier: Microsoft.VCRedist.2015+.arm64
+      MinimumVersion: 14.44.35208.0
+"#;
+
+    #[test]
+    fn installer_dependencies_replace_the_manifests() {
+        let m: Manifest = yaml_serde::from_str(DESKFLOW).unwrap();
+        let x = pick(&m, "Deskflow", "x64", "de-DE").unwrap();
+        assert_eq!(x.kind, "msi");
+        assert_eq!(x.dependencies, vec![Dependency { id: "Microsoft.VCRedist.2015+.x64".into(), min_version: Some("14.44.35208.0".into()) }]);
+        assert!(x.notes.is_empty(), "installer-level dependencies replace the manifest's: {:?}", x.notes);
+        let a = pick(&m, "Deskflow", "arm64", "de-DE").unwrap();
+        assert_eq!(a.dependencies[0].id, "Microsoft.VCRedist.2015+.arm64");
+    }
+
+    #[test]
+    fn manifest_dependencies_and_notes() {
+        let m: Manifest = yaml_serde::from_str(
+            r#"
+PackageIdentifier: A.B
+PackageVersion: 1.0
+InstallerType: inno
+Dependencies:
+  WindowsFeatures: [NetFx3]
+  PackageDependencies:
+  - PackageIdentifier: C.D
+Installers:
+- Architecture: x86
+  InstallerUrl: https://example.invalid/a.exe
+  InstallerSha256: CCCC
+"#,
+        )
+        .unwrap();
+        let i = pick(&m, "A", "x64", "en-US").unwrap();
+        assert_eq!(i.dependencies, vec![Dependency { id: "C.D".into(), min_version: None }]);
+        assert_eq!(i.notes.len(), 1);
+        assert!(i.notes[0].contains("NetFx3"));
+    }
+
+    #[test]
+    fn unsupported_os_architectures_skip_the_entry() {
+        // shaped like Microsoft.VCRedist.2015+.x64: the x86 entry must not be used on x64 or arm64
+        let m: Manifest = yaml_serde::from_str(
+            r#"
+PackageIdentifier: Microsoft.VCRedist.2015+.x64
+PackageVersion: 14.52.37029.0
+InstallerType: burn
+Scope: machine
+Installers:
+- Architecture: x86
+  InstallerUrl: https://example.invalid/x86.exe
+  InstallerSha256: DDDD
+  UnsupportedOSArchitectures: [x64, arm64]
+"#,
+        )
+        .unwrap();
+        assert!(pick(&m, "VC", "x64", "en-US").is_err());
+        assert!(pick(&m, "VC", "arm64", "en-US").is_err());
     }
 }

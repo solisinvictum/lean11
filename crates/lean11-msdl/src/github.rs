@@ -83,6 +83,8 @@ pub fn resolve(repo: &str, pattern: &str, name: &str, args: &str) -> Result<Inst
         url: a.browser_download_url,
         sha256: sha,
         args: args.to_string(),
+        dependencies: Vec::new(),
+        notes: Vec::new(),
         file_name: format!("{safe}-{}.{ext}", version.replace(|c: char| !c.is_ascii_alphanumeric() && c != '.', "_")),
     })
 }
